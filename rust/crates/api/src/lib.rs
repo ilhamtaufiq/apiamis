@@ -83,6 +83,7 @@ pub mod notify;
 pub mod output;
 pub mod pagination;
 pub mod php;
+pub mod penilaian_penyedia;
 pub mod pekerjaan;
 pub mod pekerjaan_by;
 pub mod pekerjaan_checklist_pdf;
@@ -469,6 +470,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/lapangan-post/{id}", axum::routing::delete(lapangan_post::destroy))
         .route("/api/spam-tender-referensi/terapkan-anggaran", post(spam_tender_referensi::terapkan_anggaran))
+        .route("/api/penilaian-penyedia", get(penilaian_penyedia::index))
         .route("/api/spam-terbangun/staging", get(spam_terbangun_staging::index))
         .route("/api/spam-terbangun/staging/apply", post(spam_terbangun_staging::apply))
         .route("/api/spam-terbangun/staging/{id}/map", post(spam_terbangun_staging::map_row))
