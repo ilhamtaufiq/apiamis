@@ -1,8 +1,8 @@
 //! Penilaian penyedia oleh PPK (`GET /api/penilaian-penyedia`).
 //!
 //! Data diambil dari dashboard publik INAPROC "Rincian Penilaian Penyedia oleh Instansi" (Metabase).
-//! Server mengambil data itu paling sering sekali per jam lalu menyimpannya di memori. Nama paket Arumanis
-//! dicocokkan dengan nama paket INAPROC setelah dinormalisasi (huruf kecil, tanda baca dihapus, spasi dirapikan).
+//! Server mengambil data itu paling sering sekali per jam lalu menyimpannya di memori. Paket Arumanis dicocokkan
+//! hanya lewat kode paket: kode paket dari kontrak harus sama dengan kode paket INAPROC.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -56,16 +56,6 @@ pub struct FilterIndex {
     pub refresh: Option<bool>,
 }
 
-/// Normalisasi nama paket untuk pencocokan: huruf kecil, selain huruf dan angka menjadi spasi, spasi dirapikan.
-pub fn normalisasi_nama(teks: &str) -> String {
-    let bersih: String = teks
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect();
-    bersih.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Status satu paket dari baris INAPROC yang cocok. Ada yang sudah dinilai berarti sudah.
 pub fn tentukan_status(cocok: &[&BarisInaproc]) -> &'static str {
     if cocok.is_empty() {
@@ -78,34 +68,21 @@ pub fn tentukan_status(cocok: &[&BarisInaproc]) -> &'static str {
     }
 }
 
-/// Hasil pencocokan satu paket: dengan kode paket dulu, nama paket sebagai cadangan.
+/// Hasil pencocokan satu paket: hanya lewat kode paket.
 #[derive(Debug, PartialEq)]
 pub struct Pencocokan<'a> {
-    pub cara: &'static str, // "kode", "nama", atau "" bila tidak cocok
     pub baris: Vec<&'a BarisInaproc>,
 }
 
-/// Cocokkan satu paket. Kode paket dari kontrak diutamakan. Bila tidak ada kode yang cocok, pakai nama yang sudah dirapikan.
-pub fn cocokkan<'a>(
-    kode_paket: &[String],
-    nama_paket: &str,
-    by_kode: &HashMap<String, Vec<&'a BarisInaproc>>,
-    by_nama: &HashMap<String, Vec<&'a BarisInaproc>>,
-) -> Pencocokan<'a> {
-    let dari_kode: Vec<&BarisInaproc> = kode_paket
+/// Cocokkan satu paket dengan baris INAPROC yang kode paketnya sama dengan salah satu kode kontraknya.
+pub fn cocokkan<'a>(kode_paket: &[String], by_kode: &HashMap<String, Vec<&'a BarisInaproc>>) -> Pencocokan<'a> {
+    let baris = kode_paket
         .iter()
         .filter_map(|k| by_kode.get(k))
         .flatten()
         .copied()
         .collect();
-    if !dari_kode.is_empty() {
-        return Pencocokan { cara: "kode", baris: dari_kode };
-    }
-    let dari_nama = by_nama.get(&normalisasi_nama(nama_paket)).cloned().unwrap_or_default();
-    if !dari_nama.is_empty() {
-        return Pencocokan { cara: "nama", baris: dari_nama };
-    }
-    Pencocokan { cara: "", baris: Vec::new() }
+    Pencocokan { baris }
 }
 
 fn teks(v: Option<&Value>) -> String {
@@ -291,27 +268,20 @@ pub async fn index(
     }
 
     let mut by_kode: HashMap<String, Vec<&BarisInaproc>> = HashMap::new();
-    let mut by_nama: HashMap<String, Vec<&BarisInaproc>> = HashMap::new();
     for b in &simpanan.baris {
         by_kode.entry(b.kode_paket.trim().to_string()).or_default().push(b);
-        by_nama.entry(normalisasi_nama(&b.nama_paket)).or_default().push(b);
     }
 
     let mut cocok_kode: HashSet<String> = HashSet::new();
-    let mut cocok_nama: HashSet<String> = HashSet::new();
     let mut ringkasan = [0i64; 3]; // belum, sudah, tidak_ditemukan
     let mut data = Vec::new();
     for r in &paket {
         let id: i64 = r.try_get("id").map_err(internal)?;
         let nama: String = r.try_get("nama").map_err(internal)?;
         let kode = kode_per_paket.get(&id).cloned().unwrap_or_default();
-        let hasil = cocokkan(&kode, &nama, &by_kode, &by_nama);
+        let hasil = cocokkan(&kode, &by_kode);
         for b in &hasil.baris {
-            if hasil.cara == "kode" {
-                cocok_kode.insert(b.kode_paket.trim().to_string());
-            } else {
-                cocok_nama.insert(normalisasi_nama(&b.nama_paket));
-            }
+            cocok_kode.insert(b.kode_paket.trim().to_string());
         }
         let cocok = hasil.baris.clone();
         let status = tentukan_status(&cocok);
@@ -338,7 +308,7 @@ pub async fn index(
         data.push(json!({
             "pekerjaan_id": id,
             "nama_paket": nama,
-            "cocok_via": if hasil.cara.is_empty() { Value::Null } else { json!(hasil.cara) },
+            "cocok_via": if cocok.is_empty() { Value::Null } else { json!("kode") },
             "status": status,
             "skor": rujukan.and_then(|b| b.skor),
             "tanggal_penilaian": rujukan.and_then(|b| b.tanggal.clone()),
@@ -347,14 +317,13 @@ pub async fn index(
         }));
     }
 
-    // Baris INAPROC yang tidak terpakai oleh paket Arumanis mana pun.
+    // Baris INAPROC yang kode paketnya tidak dimiliki paket Arumanis mana pun.
     let hanya_inaproc = simpanan
         .baris
         .iter()
-        .filter(|b| !cocok_kode.contains(b.kode_paket.trim()) && !cocok_nama.contains(&normalisasi_nama(&b.nama_paket)))
+        .filter(|b| !cocok_kode.contains(b.kode_paket.trim()))
         .count();
-    let via_kode = data.iter().filter(|d| d["cocok_via"] == "kode").count();
-    let via_nama = data.iter().filter(|d| d["cocok_via"] == "nama").count();
+    let via_kode = data.iter().filter(|d| !d["cocok_via"].is_null()).count();
 
     Ok(Json(json!({
         "tahun": tahun,
@@ -367,7 +336,6 @@ pub async fn index(
             "tidak_ditemukan": ringkasan[2],
             "hanya_di_inaproc": hanya_inaproc,
             "cocok_via_kode": via_kode,
-            "cocok_via_nama": via_nama,
         },
         "data": data,
     }))
@@ -390,35 +358,21 @@ mod tests {
     }
 
     #[test]
-    fn normalisasi_abaikan_tanda_baca_dan_spasi() {
-        assert_eq!(
-            normalisasi_nama("Pembangunan TPT RW. 10 dan 13 Desa Ciranjang Kec.Ciranjang.."),
-            normalisasi_nama("Pembangunan  TPT RW 10 dan 13 Desa Ciranjang Kec Ciranjang")
-        );
-    }
-
-    #[test]
-    fn kode_diutamakan_lalu_nama() {
-        let a = baris("Paket A", "Belum Dinilai");
-        let b = BarisInaproc { kode_paket: "999".into(), ..baris("Lain", "Sudah Dinilai") };
+    fn cocok_hanya_lewat_kode() {
+        let b = BarisInaproc { kode_paket: "999".into(), ..baris("Paket A", "Sudah Dinilai") };
         let mut by_kode: HashMap<String, Vec<&BarisInaproc>> = HashMap::new();
         by_kode.insert("999".into(), vec![&b]);
-        let mut by_nama: HashMap<String, Vec<&BarisInaproc>> = HashMap::new();
-        by_nama.insert(normalisasi_nama("Paket A"), vec![&a]);
 
-        // kode cocok: dipakai walau nama berbeda
-        let p = cocokkan(&["999".into()], "Nama Beda", &by_kode, &by_nama);
-        assert_eq!(p.cara, "kode");
+        let p = cocokkan(&["999".into()], &by_kode);
         assert_eq!(tentukan_status(&p.baris), "sudah_dinilai");
 
-        // kode tidak cocok: pakai nama
-        let p = cocokkan(&["000".into()], "Paket  A.", &by_kode, &by_nama);
-        assert_eq!(p.cara, "nama");
-
-        // tidak ada yang cocok
-        let p = cocokkan(&[], "Tidak Ada", &by_kode, &by_nama);
-        assert_eq!(p.cara, "");
+        // nama sama tetapi kode berbeda: tidak cocok
+        let p = cocokkan(&["000".into()], &by_kode);
         assert_eq!(tentukan_status(&p.baris), "tidak_ditemukan");
+
+        // tanpa kode kontrak: tidak cocok
+        let p = cocokkan(&[], &by_kode);
+        assert!(p.baris.is_empty());
     }
 
     #[test]
