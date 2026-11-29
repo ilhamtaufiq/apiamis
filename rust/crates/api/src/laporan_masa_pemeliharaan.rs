@@ -50,6 +50,26 @@ pub fn status_masa(akhir: NaiveDate, hari_ini: NaiveDate) -> &'static str {
     }
 }
 
+/// Paket aktif tahun ini yang tidak punya BASTP ber-nomor. Urutan mengikuti `semua` (nama paket).
+pub fn belum_bastp_bernomor(semua: &[(i64, String)], bernomor: &std::collections::HashSet<i64>) -> Vec<(i64, String)> {
+    semua
+        .iter()
+        .filter(|(id, _)| !bernomor.contains(id))
+        .cloned()
+        .collect()
+}
+
+const SQL_PAKET_AKTIF: &str = "SELECT CAST(p.id AS SIGNED) AS id, p.nama_paket \
+     FROM tbl_pekerjaan p JOIN tbl_kegiatan kg ON kg.id = p.kegiatan_id \
+     WHERE (? IS NULL OR kg.tahun_anggaran = ?) AND (p.status IS NULL OR p.status != 'canceled') \
+     ORDER BY p.nama_paket";
+
+const SQL_BASTP_BERNOMOR: &str = "SELECT DISTINCT CAST(kp.pekerjaan_id AS SIGNED) AS pekerjaan_id \
+     FROM tbl_document_registers r \
+     JOIN tbl_document_types t ON t.id = r.type_id AND UPPER(t.code) = 'BASTP' \
+     JOIN kontrak_pekerjaan kp ON kp.kontrak_id = r.kontrak_id \
+     WHERE r.nomor IS NOT NULL AND TRIM(r.nomor) != ''";
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
@@ -66,12 +86,32 @@ pub async fn index(
     let masa = settings.masa_pemeliharaan_hari;
     let hari_ini = Utc::now().date_naive();
     let rows = rekap(&state.pool, masa, hari_ini, tahun.as_deref()).await.map_err(internal)?;
+    let belum = belum_bastp(&state.pool, tahun.as_deref()).await.map_err(internal)?;
     Ok(Json(json!({
         "tahun": tahun,
         "masa_pemeliharaan_hari": masa,
         "data": rows,
+        "belum_bastp": belum.iter().map(|(id, nama)| json!({ "pekerjaan_id": id, "nama_paket": nama })).collect::<Vec<_>>(),
     }))
     .into_response())
+}
+
+async fn belum_bastp(pool: &MySqlPool, tahun: Option<&str>) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    let semua: Vec<(i64, String)> = sqlx::query(SQL_PAKET_AKTIF)
+        .bind(tahun)
+        .bind(tahun)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get::<i64, _>("id")?, r.try_get::<Option<String>, _>("nama_paket")?.unwrap_or_default())))
+        .collect::<Result<_, sqlx::Error>>()?;
+    let bernomor: std::collections::HashSet<i64> = sqlx::query(SQL_BASTP_BERNOMOR)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|r| r.try_get::<i64, _>("pekerjaan_id"))
+        .collect::<Result<_, _>>()?;
+    Ok(belum_bastp_bernomor(&semua, &bernomor))
 }
 
 async fn rekap(
@@ -103,6 +143,14 @@ mod tests {
 
     fn tgl(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn belum_bastp_hanya_paket_tanpa_nomor() {
+        let semua = vec![(1, "A".to_string()), (2, "B".to_string()), (3, "C".to_string())];
+        let bernomor: std::collections::HashSet<i64> = [2].into_iter().collect();
+        let belum = belum_bastp_bernomor(&semua, &bernomor);
+        assert_eq!(belum, vec![(1, "A".to_string()), (3, "C".to_string())]);
     }
 
     #[test]
