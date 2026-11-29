@@ -26,7 +26,7 @@ pub struct FilterTahun {
 }
 
 /// Paket dengan BASTP, dibatasi tahun anggaran kegiatan (sama dengan daftar pekerjaan).
-const SQL_BASTP: &str = "SELECT CAST(p.id AS SIGNED) AS pekerjaan_id, p.nama_paket, r.nomor, r.tanggal \
+const SQL_BASTP: &str = "SELECT CAST(k.id AS SIGNED) AS kontrak_id, k.kode_paket, CAST(p.id AS SIGNED) AS pekerjaan_id, p.nama_paket, r.nomor, r.tanggal \
      FROM tbl_document_registers r \
      JOIN tbl_document_types t ON t.id = r.type_id AND UPPER(t.code) = 'BASTP' \
      JOIN tbl_kontrak k ON k.id = r.kontrak_id \
@@ -34,19 +34,56 @@ const SQL_BASTP: &str = "SELECT CAST(p.id AS SIGNED) AS pekerjaan_id, p.nama_pak
      JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
      JOIN tbl_kegiatan kg ON kg.id = p.kegiatan_id \
      WHERE r.tanggal IS NOT NULL AND (? IS NULL OR kg.tahun_anggaran = ?) \
-     ORDER BY r.tanggal, p.nama_paket, r.id";
+     ORDER BY r.tanggal, k.id, p.nama_paket, r.id";
 
-/// Satu item per kunci. Bila kunci muncul lagi, item terakhir yang dipakai (urutan dari SQL: tanggal naik).
-pub fn satu_per_kunci<T>(items: Vec<(i64, T)>) -> Vec<(i64, T)> {
+/// Satu baris hasil query BASTP: kontrak, paket di dalamnya, dan dokumen BASTP-nya.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarisBastp {
+    pub kontrak_id: i64,
+    pub kode_kontrak: Option<String>,
+    pub pekerjaan_id: i64,
+    pub nama_paket: Option<String>,
+    pub nomor: Option<String>,
+    pub tanggal: NaiveDate,
+}
+
+/// Satu kontrak dengan BASTP terbaru dan semua paket di dalamnya (konsolidasi bisa banyak paket).
+#[derive(Clone, Debug, PartialEq)]
+pub struct KelompokKontrak {
+    pub kontrak_id: i64,
+    pub kode_kontrak: Option<String>,
+    pub nomor: Option<String>,
+    pub tanggal: NaiveDate,
+    pub paket: Vec<(i64, String)>,
+}
+
+/// Kelompokkan baris per kontrak. BASTP yang dipakai adalah yang tanggalnya paling baru (baris terakhir menang).
+/// Paket di dalam kontrak dikumpulkan tanpa duplikat, urutan kemunculan dipertahankan.
+pub fn kelompokkan_per_kontrak(baris: &[BarisBastp]) -> Vec<KelompokKontrak> {
     let mut indeks: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
-    let mut hasil: Vec<(i64, T)> = Vec::new();
-    for (kunci, nilai) in items {
-        match indeks.get(&kunci) {
-            Some(&i) => hasil[i] = (kunci, nilai),
+    let mut hasil: Vec<KelompokKontrak> = Vec::new();
+    for b in baris {
+        let i = match indeks.get(&b.kontrak_id) {
+            Some(&i) => i,
             None => {
-                indeks.insert(kunci, hasil.len());
-                hasil.push((kunci, nilai));
+                indeks.insert(b.kontrak_id, hasil.len());
+                hasil.push(KelompokKontrak {
+                    kontrak_id: b.kontrak_id,
+                    kode_kontrak: None,
+                    nomor: None,
+                    tanggal: b.tanggal,
+                    paket: Vec::new(),
+                });
+                hasil.len() - 1
             }
+        };
+        let k = &mut hasil[i];
+        k.kode_kontrak = b.kode_kontrak.clone();
+        k.nomor = b.nomor.clone();
+        k.tanggal = b.tanggal;
+        let nama = b.nama_paket.clone().unwrap_or_default();
+        if !k.paket.iter().any(|(id, _)| *id == b.pekerjaan_id) {
+            k.paket.push((b.pekerjaan_id, nama));
         }
     }
     hasil
@@ -137,26 +174,29 @@ async fn rekap(
     tahun: Option<&str>,
 ) -> Result<Vec<Value>, sqlx::Error> {
     let rows = sqlx::query(SQL_BASTP).bind(tahun).bind(tahun).fetch_all(pool).await?;
-    let mut items = Vec::with_capacity(rows.len());
+    let mut baris = Vec::with_capacity(rows.len());
     for r in &rows {
-        let pid: i64 = r.try_get("pekerjaan_id")?;
-        let nama: Option<String> = r.try_get("nama_paket")?;
-        let nomor: Option<String> = r.try_get("nomor")?;
-        let tanggal: NaiveDate = r.try_get("tanggal")?;
-        items.push((pid, (nama, nomor, tanggal)));
+        baris.push(BarisBastp {
+            kontrak_id: r.try_get("kontrak_id")?,
+            kode_kontrak: r.try_get("kode_paket")?,
+            pekerjaan_id: r.try_get("pekerjaan_id")?,
+            nama_paket: r.try_get("nama_paket")?,
+            nomor: r.try_get("nomor")?,
+            tanggal: r.try_get("tanggal")?,
+        });
     }
-    // Satu baris per paket, dengan BASTP terbaru. Paket konsolidasi tetap muncul per paket.
-    satu_per_kunci(items)
+    kelompokkan_per_kontrak(&baris)
         .into_iter()
-        .map(|(pid, (nama, nomor, tanggal))| {
-            let akhir = akhir_masa(tanggal, masa);
+        .map(|k| {
+            let akhir = akhir_masa(k.tanggal, masa);
             Ok(json!({
-                "pekerjaan_id": pid,
-                "nama_paket": nama,
-                "nomor_bastp": nomor,
-                "tanggal_bastp": tanggal.format("%Y-%m-%d").to_string(),
+                "kontrak_id": k.kontrak_id,
+                "kode_kontrak": k.kode_kontrak,
+                "nomor_bastp": k.nomor,
+                "tanggal_bastp": k.tanggal.format("%Y-%m-%d").to_string(),
                 "tanggal_akhir": akhir.format("%Y-%m-%d").to_string(),
                 "status": status_masa(akhir, hari_ini),
+                "paket": k.paket.iter().map(|(id, nama)| json!({ "pekerjaan_id": id, "nama_paket": nama })).collect::<Vec<_>>(),
             }))
         })
         .collect()
@@ -166,14 +206,32 @@ async fn rekap(
 mod tests {
     use super::*;
 
+    fn tgl_parse(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
     fn tgl(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
     }
 
     #[test]
-    fn satu_per_kunci_ambil_yang_terakhir() {
-        let hasil = satu_per_kunci(vec![(1, "lama"), (2, "x"), (1, "baru")]);
-        assert_eq!(hasil, vec![(1, "baru"), (2, "x")]);
+    fn kelompokkan_satu_kontrak_banyak_paket() {
+        let b = |k: i64, p: i64, nomor: &str, tgl: &str| BarisBastp {
+            kontrak_id: k,
+            kode_kontrak: Some(format!("K{k}")),
+            pekerjaan_id: p,
+            nama_paket: Some(format!("P{p}")),
+            nomor: Some(nomor.into()),
+            tanggal: tgl_parse(tgl),
+        };
+        let hasil = kelompokkan_per_kontrak(&[
+            b(1, 10, "lama", "2026-01-01"),
+            b(1, 11, "baru", "2026-03-01"),
+            b(2, 20, "x", "2026-02-01"),
+        ]);
+        assert_eq!(hasil.len(), 2);
+        assert_eq!(hasil[0].nomor.as_deref(), Some("baru"), "BASTP terbaru dipakai");
+        assert_eq!(hasil[0].paket.len(), 2, "kedua paket konsolidasi ada di satu kontrak");
     }
 
     #[test]
