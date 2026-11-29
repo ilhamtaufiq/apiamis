@@ -30,11 +30,27 @@ const SQL_BASTP: &str = "SELECT CAST(p.id AS SIGNED) AS pekerjaan_id, p.nama_pak
      FROM tbl_document_registers r \
      JOIN tbl_document_types t ON t.id = r.type_id AND UPPER(t.code) = 'BASTP' \
      JOIN tbl_kontrak k ON k.id = r.kontrak_id \
-     JOIN kontrak_pekerjaan kp ON kp.kontrak_id = k.id \
+     JOIN (SELECT kontrak_id, pekerjaan_id FROM kontrak_pekerjaan UNION SELECT id, id_pekerjaan FROM tbl_kontrak WHERE id_pekerjaan IS NOT NULL) kp ON kp.kontrak_id = k.id \
      JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
      JOIN tbl_kegiatan kg ON kg.id = p.kegiatan_id \
      WHERE r.tanggal IS NOT NULL AND (? IS NULL OR kg.tahun_anggaran = ?) \
      ORDER BY r.tanggal, p.nama_paket, r.id";
+
+/// Satu item per kunci. Bila kunci muncul lagi, item terakhir yang dipakai (urutan dari SQL: tanggal naik).
+pub fn satu_per_kunci<T>(items: Vec<(i64, T)>) -> Vec<(i64, T)> {
+    let mut indeks: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    let mut hasil: Vec<(i64, T)> = Vec::new();
+    for (kunci, nilai) in items {
+        match indeks.get(&kunci) {
+            Some(&i) => hasil[i] = (kunci, nilai),
+            None => {
+                indeks.insert(kunci, hasil.len());
+                hasil.push((kunci, nilai));
+            }
+        }
+    }
+    hasil
+}
 
 /// Akhir masa pemeliharaan dari tanggal BASTP dan lama masa dalam hari.
 pub fn akhir_masa(bastp: NaiveDate, masa_hari: i64) -> NaiveDate {
@@ -67,7 +83,7 @@ const SQL_PAKET_AKTIF: &str = "SELECT CAST(p.id AS SIGNED) AS id, p.nama_paket \
 const SQL_BASTP_BERNOMOR: &str = "SELECT DISTINCT CAST(kp.pekerjaan_id AS SIGNED) AS pekerjaan_id \
      FROM tbl_document_registers r \
      JOIN tbl_document_types t ON t.id = r.type_id AND UPPER(t.code) = 'BASTP' \
-     JOIN kontrak_pekerjaan kp ON kp.kontrak_id = r.kontrak_id \
+     JOIN (SELECT kontrak_id, pekerjaan_id FROM kontrak_pekerjaan UNION SELECT id, id_pekerjaan FROM tbl_kontrak WHERE id_pekerjaan IS NOT NULL) kp ON kp.kontrak_id = r.kontrak_id \
      WHERE r.nomor IS NOT NULL AND TRIM(r.nomor) != ''";
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -121,14 +137,23 @@ async fn rekap(
     tahun: Option<&str>,
 ) -> Result<Vec<Value>, sqlx::Error> {
     let rows = sqlx::query(SQL_BASTP).bind(tahun).bind(tahun).fetch_all(pool).await?;
-    rows.iter()
-        .map(|r| {
-            let tanggal: NaiveDate = r.try_get("tanggal")?;
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let pid: i64 = r.try_get("pekerjaan_id")?;
+        let nama: Option<String> = r.try_get("nama_paket")?;
+        let nomor: Option<String> = r.try_get("nomor")?;
+        let tanggal: NaiveDate = r.try_get("tanggal")?;
+        items.push((pid, (nama, nomor, tanggal)));
+    }
+    // Satu baris per paket, dengan BASTP terbaru. Paket konsolidasi tetap muncul per paket.
+    satu_per_kunci(items)
+        .into_iter()
+        .map(|(pid, (nama, nomor, tanggal))| {
             let akhir = akhir_masa(tanggal, masa);
             Ok(json!({
-                "pekerjaan_id": r.try_get::<i64, _>("pekerjaan_id")?,
-                "nama_paket": r.try_get::<Option<String>, _>("nama_paket")?,
-                "nomor_bastp": r.try_get::<Option<String>, _>("nomor")?,
+                "pekerjaan_id": pid,
+                "nama_paket": nama,
+                "nomor_bastp": nomor,
                 "tanggal_bastp": tanggal.format("%Y-%m-%d").to_string(),
                 "tanggal_akhir": akhir.format("%Y-%m-%d").to_string(),
                 "status": status_masa(akhir, hari_ini),
@@ -143,6 +168,12 @@ mod tests {
 
     fn tgl(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn satu_per_kunci_ambil_yang_terakhir() {
+        let hasil = satu_per_kunci(vec![(1, "lama"), (2, "x"), (1, "baru")]);
+        assert_eq!(hasil, vec![(1, "baru"), (2, "x")]);
     }
 
     #[test]
