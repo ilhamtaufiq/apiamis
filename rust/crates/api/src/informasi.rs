@@ -231,6 +231,16 @@ pub async fn store(
     let data = ambil(&state.pool, hasil.last_insert_id() as i64, true)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    // Lounge memakai event ini untuk memuat ulang daftar pengumuman tanpa polling.
+    state
+        .lounge
+        .publish(json!({
+            "type": "informasi_created",
+            "target_type": "informasi",
+            "target_id": hasil.last_insert_id() as i64,
+            "actor_id": user.user_id,
+        }))
+        .await;
     Ok((StatusCode::CREATED, Json(json!({ "data": data }))).into_response())
 }
 
@@ -261,6 +271,15 @@ pub async fn update(
     .map_err(internal)?;
     // Dibaca ulang untuk memastikan baris ada. Tidak memakai rows_affected, karena 0 juga berarti nilainya sama.
     let data = ambil(&state.pool, id, true).await?.ok_or_else(ApiError::not_found)?;
+    state
+        .lounge
+        .publish(json!({
+            "type": "informasi_updated",
+            "target_type": "informasi",
+            "target_id": id,
+            "actor_id": user.user_id,
+        }))
+        .await;
     Ok(Json(json!({ "data": data })))
 }
 
@@ -280,6 +299,15 @@ pub async fn destroy(
     if hasil.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    state
+        .lounge
+        .publish(json!({
+            "type": "informasi_deleted",
+            "target_type": "informasi",
+            "target_id": id,
+            "actor_id": user.user_id,
+        }))
+        .await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

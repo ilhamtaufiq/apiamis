@@ -42,6 +42,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0018_spam_tender_referensi", include_str!("../../../migrations/0018_spam_tender_referensi.sql")),
     ("0019_foto_caption", include_str!("../../../migrations/0019_foto_caption.sql")),
     ("0020_lapangan_post", include_str!("../../../migrations/0020_lapangan_post.sql")),
+    ("0021_lounge", include_str!("../../../migrations/0021_lounge.sql")),
 ];
 
 const LOCK_NAME: &str = "apiamis_migrate";

@@ -147,6 +147,7 @@ pub mod spam_import;
 pub mod spam_terbangun_staging;
 pub mod spam_tender_referensi;
 pub mod lapangan_post;
+pub mod lounge;
 pub mod spam_integration;
 pub mod spam_kelembagaan;
 pub mod spam_units;
@@ -208,6 +209,8 @@ pub struct AppState {
     pub limiter: std::sync::Arc<ratelimit::Limiter>,
     /// Cookie sesi (`arumanis_session`) yang dulu dikelola BFF.
     pub session: session::SessionCookie,
+    /// Kanal event real-time Lounge (long-poll).
+    pub lounge: std::sync::Arc<lounge::LoungeHub>,
 }
 
 impl AppState {
@@ -217,6 +220,7 @@ impl AppState {
             app_url,
             limiter: std::sync::Arc::new(ratelimit::Limiter::default()),
             session: session::SessionCookie::from_env(),
+            lounge: lounge::LoungeHub::new(),
         }
     }
 }
@@ -469,6 +473,17 @@ pub fn app(config: &Config, state: AppState) -> Router {
             get(lapangan_post::index).post(lapangan_post::store).layer(DefaultBodyLimit::max(lapangan_post::BODY_LIMIT)),
         )
         .route("/api/lapangan-post/{id}", axum::routing::delete(lapangan_post::destroy))
+        // Lounge: story bebas, like, dan komentar. Tanpa rate limit khusus.
+        .route(
+            "/api/lounge/story",
+            get(lounge::index).post(lounge::store).layer(DefaultBodyLimit::max(lounge::BODY_LIMIT)),
+        )
+        .route("/api/lounge/story/{id}", axum::routing::delete(lounge::destroy))
+        .route("/api/lounge/like", post(lounge::toggle_like))
+        .route("/api/lounge/counts", get(lounge::counts))
+        .route("/api/lounge/events", get(lounge::events))
+        .route("/api/lounge/comment", get(lounge::comment_index).post(lounge::comment_store))
+        .route("/api/lounge/comment/{id}", axum::routing::delete(lounge::comment_destroy))
         .route("/api/spam-tender-referensi/terapkan-anggaran", post(spam_tender_referensi::terapkan_anggaran))
         .route("/api/penilaian-penyedia", get(penilaian_penyedia::index))
         .route("/api/spam-terbangun/staging", get(spam_terbangun_staging::index))

@@ -62,6 +62,8 @@ pub const MUTATION_RESOURCE_PREFIXES: &[&str] = &[
     "/survey-tugas",
     "/checklist-items",
     "/pekerjaan-checklist",
+    // Lounge: setiap pengguna boleh membagikan story serta memberi like/komentar.
+    "/lounge",
     "/pengawas",
     "/master-fase-pekerjaan",
     "/signature-libraries",
