@@ -183,6 +183,8 @@ pub struct PekerjaanFilter {
     pub kegiatan_id: Option<String>,
     pub nama_sub_kegiatan: Option<String>,
     pub sub_bidang: Option<String>,
+    /// Kode bidang dinas (`AMS`, `PKP`, `BANGTAH`) — filter dashboard arumanis+.
+    pub bidang: Option<String>,
     pub search: Option<String>,
     /// `status` selain `all`; `active` berarti tanpa yang dibatalkan.
     pub status: Option<String>,
@@ -213,6 +215,7 @@ impl PekerjaanFilter {
             kegiatan_id: nonempty("kegiatan_id"),
             nama_sub_kegiatan: filled("nama_sub_kegiatan"),
             sub_bidang: filled("sub_bidang"),
+            bidang: filled("bidang"),
             search: filled("search")
                 .map(|s| php_trim(&s).to_string())
                 .filter(|s| !s.is_empty()),
@@ -266,6 +269,14 @@ impl PekerjaanFilter {
         if let Some(v) = &self.sub_bidang {
             sql.push_str(
                 " AND p.kegiatan_id IN (SELECT id FROM tbl_kegiatan WHERE sub_bidang = ?)",
+            );
+            b.push(v.clone());
+        }
+        if let Some(v) = &self.bidang {
+            // Bidang bisa tersimpan di paket atau di kegiatannya (data lama: hanya kegiatan).
+            sql.push_str(
+                " AND COALESCE(p.bidang_id, (SELECT k.bidang_id FROM tbl_kegiatan k WHERE k.id = p.kegiatan_id)) \
+                 = (SELECT id FROM bidang WHERE kode = ?)",
             );
             b.push(v.clone());
         }
@@ -1066,6 +1077,17 @@ mod tests {
         assert!(f.sub_bidang.is_none());
         assert!(f.status.is_none());
         assert_eq!(f.is_konsultan, Some(false));
+    }
+
+    #[test]
+    fn filter_bidang_memakai_kode_dan_fallback_kegiatan() {
+        let mut q = HashMap::new();
+        q.insert("bidang".to_string(), "PKP".to_string());
+        let f = PekerjaanFilter::from_query(&q);
+        let (sql, binds) = f.where_clause();
+        assert!(sql.contains("SELECT id FROM bidang WHERE kode = ?"));
+        assert!(sql.contains("COALESCE(p.bidang_id"));
+        assert_eq!(binds, vec!["PKP".to_string()]);
     }
 
     #[test]
