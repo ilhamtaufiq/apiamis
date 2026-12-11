@@ -1,0 +1,305 @@
+//! `GET /api/plus/ringkasan` — satu request untuk dashboard **arumanis+**.
+//!
+//! Mengelompokkan paket per **bidang dinas** (`bidang_id`, migrasi `0022_bidang`):
+//! AMS, PKP, BANGTAH. Bidang tanpa paket tetap tampil dengan angka nol.
+//!
+//! Aturan hitung:
+//! - Paket aktif: status bukan `canceled`, tahun anggaran kegiatan.
+//! - Progres fisik & realisasi keuangan: nilai **terbaru per paket**
+//!   (`tanggal`, lalu `id`), sehingga satu paket tidak dihitung berkali-kali.
+
+use axum::{
+    extract::{RawQuery, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::{Datelike, NaiveDate, Utc};
+use serde_json::{json, Value};
+use shared::ApiError;
+use sqlx::{MySqlPool, Row};
+
+use crate::{
+    capaian_bidang::persen,
+    dashboard::{rows, Bind},
+    php,
+    require_auth,
+    AppState,
+};
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+/// Satu baris riwayat progres: paket, bidang, tanggal, id riwayat, nilai.
+pub type Riwayat = (i64, i64, Option<NaiveDate>, i64, f64);
+
+/// Nilai terbaru per paket (tanggal lalu id). `None` tanggal dianggap paling awal.
+pub fn terbaru_per_paket(rows: &[Riwayat]) -> std::collections::HashMap<i64, &Riwayat> {
+    let mut peta: std::collections::HashMap<i64, &Riwayat> = std::collections::HashMap::new();
+    for r in rows {
+        match peta.get(&r.0) {
+            None => {
+                peta.insert(r.0, r);
+            }
+            Some(lama) => {
+                if (r.2, r.3) > (lama.2, lama.3) {
+                    peta.insert(r.0, r);
+                }
+            }
+        }
+    }
+    peta
+}
+
+/// Jumlah nilai terbaru per bidang (SP2D bila baris keuangan, persen bila fisik).
+pub fn jumlah_terbaru_per_bidang(rows: &[Riwayat]) -> std::collections::HashMap<i64, f64> {
+    let mut hasil: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+    for r in terbaru_per_paket(rows).values() {
+        *hasil.entry(r.1).or_insert(0.0) += r.4;
+    }
+    hasil
+}
+
+/// Rata-rata persen terbaru per bidang (paket tanpa riwayat tidak dihitung).
+pub fn rata_terbaru_per_bidang(rows: &[Riwayat]) -> std::collections::HashMap<i64, f64> {
+    let mut jumlah: std::collections::HashMap<i64, (f64, i64)> = std::collections::HashMap::new();
+    for r in terbaru_per_paket(rows).values() {
+        let e = jumlah.entry(r.1).or_insert((0.0, 0));
+        e.0 += r.4;
+        e.1 += 1;
+    }
+    jumlah
+        .into_iter()
+        .map(|(b, (total, n))| (b, if n > 0 { total / n as f64 } else { 0.0 }))
+        .collect()
+}
+
+/// `GET /api/plus/ringkasan?tahun=2026`
+pub async fn ringkasan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ApiError> {
+    require_auth(&state, &headers).await?;
+    let p = php::Params::parse(raw.as_deref());
+    let tahun = p
+        .get("tahun")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| Utc::now().year().to_string());
+
+    let body = build(&state.pool, &tahun).await.map_err(internal)?;
+    Ok(Json(body).into_response())
+}
+
+async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
+    let bind = [Bind::Text(tahun.to_string())];
+
+    let bidang_rows = sqlx::query(
+        "SELECT id, kode, nama, warna, urutan FROM bidang WHERE is_active = 1 ORDER BY urutan, id",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let paket_rows = rows(
+        pool,
+        "SELECT COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS bidang_id, \
+         COUNT(*) AS paket, \
+         CAST(SUM(CASE WHEN (EXISTS (SELECT 1 FROM tbl_kontrak WHERE tbl_kontrak.id_pekerjaan = tbl_pekerjaan.id) \
+            OR EXISTS (SELECT 1 FROM kontrak_pekerjaan WHERE kontrak_pekerjaan.pekerjaan_id = tbl_pekerjaan.id)) \
+            THEN 1 ELSE 0 END) AS SIGNED) AS berkontrak, \
+         CAST(SUM(tbl_pekerjaan.pagu) AS DOUBLE) AS pagu \
+         FROM tbl_pekerjaan INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
+         WHERE (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
+           AND tbl_kegiatan.tahun_anggaran = ? \
+         GROUP BY COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0)",
+        &bind,
+    )
+    .await?;
+
+    let kegiatan_rows = rows(
+        pool,
+        "SELECT COALESCE(bidang_id, 0) AS bidang_id, COUNT(*) AS kegiatan, \
+         CAST(SUM(pagu) AS DOUBLE) AS pagu_kegiatan \
+         FROM tbl_kegiatan WHERE tahun_anggaran = ? GROUP BY COALESCE(bidang_id, 0)",
+        &bind,
+    )
+    .await?;
+
+    let fisik_rows = rows(
+        pool,
+        "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
+         CAST(COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS SIGNED) AS bidang_id, \
+         h.tanggal AS tgl, CAST(h.id AS SIGNED) AS hid, CAST(h.persen AS DOUBLE) AS nilai \
+         FROM pekerjaan_progress_estimasi_history h \
+         INNER JOIN tbl_pekerjaan ON tbl_pekerjaan.id = h.pekerjaan_id \
+         INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
+         WHERE h.tipe = 'realisasi' AND h.jenis = 'fisik' \
+           AND (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
+           AND tbl_kegiatan.tahun_anggaran = ?",
+        &bind,
+    )
+    .await?;
+
+    let keuangan_rows = rows(
+        pool,
+        "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
+         CAST(COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS SIGNED) AS bidang_id, \
+         h.tanggal AS tgl, CAST(h.id AS SIGNED) AS hid, CAST(h.nilai AS DOUBLE) AS nilai \
+         FROM pekerjaan_progress_estimasi_history h \
+         INNER JOIN tbl_pekerjaan ON tbl_pekerjaan.id = h.pekerjaan_id \
+         INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
+         WHERE h.tipe = 'realisasi' AND h.jenis = 'keuangan' \
+           AND (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
+           AND tbl_kegiatan.tahun_anggaran = ?",
+        &bind,
+    )
+    .await?;
+
+    let mut paket: std::collections::HashMap<i64, (i64, i64, f64)> =
+        std::collections::HashMap::new();
+    for r in &paket_rows {
+        paket.insert(
+            r.try_get("bidang_id")?,
+            (
+                r.try_get("paket")?,
+                r.try_get("berkontrak")?,
+                r.try_get::<Option<f64>, _>("pagu")?.unwrap_or(0.0),
+            ),
+        );
+    }
+    let mut kegiatan: std::collections::HashMap<i64, (i64, f64)> =
+        std::collections::HashMap::new();
+    for r in &kegiatan_rows {
+        kegiatan.insert(
+            r.try_get("bidang_id")?,
+            (
+                r.try_get("kegiatan")?,
+                r.try_get::<Option<f64>, _>("pagu_kegiatan")?.unwrap_or(0.0),
+            ),
+        );
+    }
+
+    let mut baris_fisik: Vec<Riwayat> = Vec::with_capacity(fisik_rows.len());
+    for r in &fisik_rows {
+        baris_fisik.push((
+            r.try_get("pid")?,
+            r.try_get("bidang_id")?,
+            r.try_get("tgl")?,
+            r.try_get("hid")?,
+            r.try_get::<Option<f64>, _>("nilai")?.unwrap_or(0.0),
+        ));
+    }
+    let mut baris_keuangan: Vec<Riwayat> = Vec::with_capacity(keuangan_rows.len());
+    for r in &keuangan_rows {
+        baris_keuangan.push((
+            r.try_get("pid")?,
+            r.try_get("bidang_id")?,
+            r.try_get("tgl")?,
+            r.try_get("hid")?,
+            r.try_get::<Option<f64>, _>("nilai")?.unwrap_or(0.0),
+        ));
+    }
+
+    let sp2d = jumlah_terbaru_per_bidang(&baris_keuangan);
+    let progres = rata_terbaru_per_bidang(&baris_fisik);
+
+    let mut data: Vec<Value> = Vec::with_capacity(bidang_rows.len());
+    let (mut t_paket, mut t_berkontrak, mut t_pagu, mut t_sp2d, mut t_kegiatan) =
+        (0i64, 0i64, 0.0f64, 0.0f64, 0i64);
+
+    for r in &bidang_rows {
+        let id: u64 = r.try_get::<u8, _>("id").map(u64::from)?;
+        let key = id as i64;
+        let (jml, kontrak, pagu) = paket.get(&key).copied().unwrap_or((0, 0, 0.0));
+        let (jml_kegiatan, pagu_kegiatan) = kegiatan.get(&key).copied().unwrap_or((0, 0.0));
+        let nilai = sp2d.get(&key).copied().unwrap_or(0.0);
+        let fisik = progres.get(&key).copied().unwrap_or(0.0);
+
+        t_paket += jml;
+        t_berkontrak += kontrak;
+        t_pagu += pagu;
+        t_sp2d += nilai;
+        t_kegiatan += jml_kegiatan;
+
+        data.push(json!({
+            "kode": r.try_get::<String, _>("kode")?,
+            "nama": r.try_get::<String, _>("nama")?,
+            "warna": r.try_get::<String, _>("warna")?,
+            "urutan": r.try_get::<i8, _>("urutan").unwrap_or(0),
+            "kegiatan": jml_kegiatan,
+            "pagu_kegiatan": pagu_kegiatan,
+            "paket": jml,
+            "berkontrak": kontrak,
+            "belum_berkontrak": (jml - kontrak).max(0),
+            "pagu": pagu,
+            "sp2d": nilai,
+            "persen_keuangan": persen(nilai, pagu),
+            "progres_fisik": php::round(fisik, 1),
+        }));
+    }
+
+    Ok(json!({
+        "tahun": tahun,
+        "bidang": data,
+        "total": {
+            "paket": t_paket,
+            "berkontrak": t_berkontrak,
+            "kegiatan": t_kegiatan,
+            "pagu": t_pagu,
+            "sp2d": t_sp2d,
+            "persen_keuangan": persen(t_sp2d, t_pagu),
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(y: i32, m: u32, d: u32) -> Option<NaiveDate> {
+        NaiveDate::from_ymd_opt(y, m, d)
+    }
+
+    #[test]
+    fn terbaru_per_paket_memakai_tanggal_lalu_id() {
+        let rows = vec![
+            (1, 1, t(2026, 1, 1), 9, 10.0),
+            (1, 1, t(2026, 1, 1), 12, 25.0), // tanggal sama, id lebih besar
+            (1, 1, t(2026, 2, 1), 3, 80.0),
+        ];
+        assert_eq!(terbaru_per_paket(&rows)[&1].4, 80.0);
+    }
+
+    #[test]
+    fn jumlah_keuangan_dipecah_per_bidang() {
+        let rows = vec![
+            (1, 1, t(2026, 1, 1), 1, 100.0),
+            (2, 2, t(2026, 1, 1), 2, 40.0),
+            (3, 2, t(2026, 1, 1), 3, 60.0),
+        ];
+        let hasil = jumlah_terbaru_per_bidang(&rows);
+        assert_eq!(hasil[&1], 100.0);
+        assert_eq!(hasil[&2], 100.0);
+    }
+
+    #[test]
+    fn rata_fisik_mengabaikan_paket_tanpa_riwayat() {
+        let rows = vec![
+            (1, 1, t(2026, 1, 1), 1, 40.0),
+            (2, 1, t(2026, 1, 1), 2, 60.0),
+            (3, 2, t(2026, 1, 1), 3, 10.0),
+        ];
+        let hasil = rata_terbaru_per_bidang(&rows);
+        assert_eq!(hasil[&1], 50.0);
+        assert_eq!(hasil[&2], 10.0);
+    }
+
+    #[test]
+    fn bidang_kosong_tidak_panik() {
+        assert!(jumlah_terbaru_per_bidang(&[]).is_empty());
+        assert!(rata_terbaru_per_bidang(&[]).is_empty());
+        assert_eq!(persen(0.0, 0.0), 0.0);
+    }
+}

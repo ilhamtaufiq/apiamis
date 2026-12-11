@@ -93,6 +93,7 @@ pub mod pekerjaan_download;
 pub mod pekerjaan_import;
 pub mod menu_permissions;
 pub mod peripaan;
+pub mod plus;
 pub mod peripaan_kml;
 pub mod api_keys_admin;
 pub mod public_key;
@@ -1158,6 +1159,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
             delete(notifications::delete_broadcast),
         )
         .route("/api/dashboard/stats", get(dashboard::stats))
+        .route("/api/plus/ringkasan", get(plus::ringkasan))
         .route("/api/dashboard/capaian-bidang", get(capaian_bidang::capaian_bidang))
         .route("/api/dashboard/analytics", get(analytics::stats))
         .route("/api/dashboard/progres-mvp", get(dashboard_progres::progres_mvp))
