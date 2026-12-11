@@ -462,6 +462,216 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
     }))
 }
 
+/// `GET /api/plus/pekerjaan/{id}` — data halaman detail paket untuk arumanis+.
+pub async fn pekerjaan_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> Result<Response, ApiError> {
+    require_auth(&state, &headers).await?;
+    let body = build_detail(&state.pool, id).await.map_err(internal)?;
+    match body {
+        Some(v) => Ok(Json(v).into_response()),
+        None => Err(ApiError::new(StatusCode::NOT_FOUND, "Pekerjaan tidak ditemukan")),
+    }
+}
+
+async fn build_detail(pool: &MySqlPool, id: u64) -> Result<Option<Value>, sqlx::Error> {
+    use sqlx::Row as _;
+
+    let paket = sqlx::query(
+        "SELECT p.id, p.nama_paket, CAST(p.pagu AS DOUBLE) AS pagu, p.status, p.is_konsultan, \
+         COALESCE(k.tahun_anggaran, '-') AS tahun, COALESCE(k.nama_sub_kegiatan, '-') AS sub_kegiatan, \
+         COALESCE(k.sub_bidang, '-') AS sub_bidang, COALESCE(b.kode, '-') AS kode_bidang, \
+         COALESCE(b.nama, '-') AS nama_bidang, COALESCE(kc.n_kec, '-') AS kecamatan, \
+         COALESCE(d.n_desa, '-') AS desa, COALESCE(pg.nama, '-') AS pengawas, \
+         p.catatan, p.kecamatan_id, p.kegiatan_id \
+         FROM tbl_pekerjaan p \
+         LEFT JOIN tbl_kegiatan k ON k.id = p.kegiatan_id \
+         LEFT JOIN bidang b ON b.id = COALESCE(p.bidang_id, k.bidang_id) \
+         LEFT JOIN tbl_kecamatan kc ON kc.id = p.kecamatan_id \
+         LEFT JOIN tbl_desa d ON d.id = p.desa_id \
+         LEFT JOIN pengawas pg ON pg.id = p.pengawas_id \
+         WHERE p.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = paket else { return Ok(None) };
+
+    let kontrak = sqlx::query(
+        "SELECT CAST(k.id AS SIGNED) AS id, CAST(k.nilai_kontrak AS DOUBLE) AS nilai, \
+         k.tgl_spk, k.tgl_spmk, k.tgl_selesai, COALESCE(py.nama, '-') AS penyedia \
+         FROM tbl_kontrak k \
+         LEFT JOIN tbl_penyedia py ON py.id = k.id_penyedia \
+         WHERE k.id_pekerjaan = ? ORDER BY k.tgl_spk IS NULL, k.tgl_spk DESC, k.id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+
+    let fisik_rows = rows(
+        pool,
+        "SELECT h.tipe AS tipe, h.tanggal AS tgl, CAST(h.persen AS DOUBLE) AS nilai \
+         FROM pekerjaan_progress_estimasi_history h \
+         WHERE h.pekerjaan_id = ? AND h.jenis = 'fisik' AND h.tipe IN ('rencana','realisasi') \
+         ORDER BY h.tanggal, h.id",
+        &[Bind::Int(id as i64)],
+    )
+    .await?;
+    let mut rencana_pct = 0.0;
+    let mut realisasi_pct = 0.0;
+    let mut kurva_paket: Vec<Value> = Vec::new();
+    for r in &fisik_rows {
+        let tipe: String = r.try_get("tipe")?;
+        let nilai: f64 = r.try_get::<Option<f64>, _>("nilai")?.unwrap_or(0.0);
+        let bulan: Option<NaiveDate> = r.try_get("tgl").ok();
+        if tipe == "rencana" { rencana_pct = nilai } else { realisasi_pct = nilai }
+        if let Some(t) = bulan {
+            kurva_paket.push(json!({
+                "bulan": t.month(),
+                "tipe": tipe,
+                "nilai": php::round(nilai, 1),
+            }));
+        }
+    }
+
+    let keuangan_rows = rows(
+        pool,
+        "SELECT h.nomor_sp2d AS nomor, h.tanggal AS tgl, CAST(h.nilai AS DOUBLE) AS nilai, h.persen AS persen \
+         FROM pekerjaan_progress_estimasi_history h \
+         WHERE h.pekerjaan_id = ? AND h.jenis = 'keuangan' AND h.tipe = 'realisasi' \
+         ORDER BY h.tanggal, h.id",
+        &[Bind::Int(id as i64)],
+    )
+    .await?;
+    let mut terbayar = 0.0;
+    let mut termin: Vec<Value> = Vec::new();
+    for r in &keuangan_rows {
+        let nilai: f64 = r.try_get::<Option<f64>, _>("nilai")?.unwrap_or(0.0);
+        terbayar += nilai;
+        termin.push(json!({
+            "nomor": r.try_get::<Option<String>, _>("nomor")?.unwrap_or_default(),
+            "tanggal": r.try_get::<Option<NaiveDate>, _>("tgl")?.map(|d| d.to_string()),
+            "nilai": nilai,
+        }));
+    }
+
+    let foto_rows = rows(
+        pool,
+        "SELECT CAST(m.id AS SIGNED) AS media_id, m.file_name AS file, f.keterangan AS keterangan, \
+         f.created_at AS dibuat \
+         FROM tbl_foto f \
+         INNER JOIN media m ON m.model_type = CONCAT('App', CHAR(92), 'Models', CHAR(92), 'Foto') AND m.model_id = f.id \
+         WHERE f.pekerjaan_id = ? ORDER BY f.id DESC LIMIT 12",
+        &[Bind::Int(id as i64)],
+    )
+    .await?;
+    let foto: Vec<Value> = foto_rows
+        .iter()
+        .map(|r| {
+            let media_id: i64 = r.try_get("media_id").unwrap_or(0);
+            let file: String = r.try_get("file").unwrap_or_default();
+            json!({
+                "media_id": media_id,
+                "url": format!("/storage/{media_id}/{file}"),
+                "keterangan": r.try_get::<Option<String>, _>("keterangan").ok().flatten(),
+            })
+        })
+        .collect();
+
+    let berkas_rows = rows(
+        pool,
+        "SELECT COALESCE(jenis_dokumen, 'Lainnya') AS jenis, COUNT(*) AS jumlah \
+         FROM tbl_berkas WHERE pekerjaan_id = ? GROUP BY jenis_dokumen ORDER BY jumlah DESC",
+        &[Bind::Int(id as i64)],
+    )
+    .await?;
+    let berkas: Vec<Value> = berkas_rows
+        .iter()
+        .map(|r| json!({
+            "jenis": r.try_get::<String, _>("jenis").unwrap_or_default(),
+            "jumlah": r.try_get::<i64, _>("jumlah").unwrap_or(0),
+        }))
+        .collect();
+
+    let terkait_rows = rows(
+        pool,
+        "SELECT p2.id, p2.nama_paket, \
+         CAST(COALESCE(d2.n_desa, '-') AS CHAR) AS desa, \
+         CAST(COALESCE(kc2.n_kec, '-') AS CHAR) AS kecamatan, \
+         CAST(COALESCE((SELECT h2.persen FROM pekerjaan_progress_estimasi_history h2 \
+            WHERE h2.pekerjaan_id = p2.id AND h2.jenis='fisik' AND h2.tipe='realisasi' \
+            ORDER BY h2.tanggal DESC, h2.id DESC LIMIT 1), 0) AS DOUBLE) AS fisik \
+         FROM tbl_pekerjaan p2 \
+         LEFT JOIN tbl_desa d2 ON d2.id = p2.desa_id \
+         LEFT JOIN tbl_kecamatan kc2 ON kc2.id = p2.kecamatan_id \
+         WHERE p2.id <> ? AND (p2.kecamatan_id = ? OR p2.kegiatan_id = ?) \
+           AND (p2.status IS NULL OR p2.status <> 'canceled') \
+         ORDER BY p2.id DESC LIMIT 3",
+        &[
+            Bind::Int(id as i64),
+            Bind::Int(row.try_get::<Option<i64>, _>("kecamatan_id")?.unwrap_or(0)),
+            Bind::Int(row.try_get::<Option<i64>, _>("kegiatan_id")?.unwrap_or(0)),
+        ],
+    )
+    .await?;
+    let terkait: Vec<Value> = terkait_rows
+        .iter()
+        .map(|r| json!({
+            "id": r.try_get::<i64, _>("id").unwrap_or(0),
+            "nama": r.try_get::<String, _>("nama_paket").unwrap_or_default(),
+            "desa": r.try_get::<String, _>("desa").unwrap_or_default(),
+            "kecamatan": r.try_get::<String, _>("kecamatan").unwrap_or_default(),
+            "fisik": r.try_get::<Option<f64>, _>("fisik").ok().flatten().unwrap_or(0.0),
+        }))
+        .collect();
+
+    let pagu: f64 = row.try_get::<Option<f64>, _>("pagu")?.unwrap_or(0.0);
+    let (nilai_kontrak, penyedia, tgl_spk, tgl_selesai) = match &kontrak {
+        Some(k) => (
+            k.try_get::<Option<f64>, _>("nilai")?.unwrap_or(0.0),
+            k.try_get::<String, _>("penyedia")?,
+            k.try_get::<Option<NaiveDate>, _>("tgl_spk")?.map(|d| d.to_string()),
+            k.try_get::<Option<NaiveDate>, _>("tgl_selesai")?.map(|d| d.to_string()),
+        ),
+        None => (0.0, "-".to_string(), None, None),
+    };
+
+    Ok(Some(json!({
+        "id": id,
+        "nama": row.try_get::<String, _>("nama_paket")?,
+        "pagu": pagu,
+        "status": row.try_get::<Option<String>, _>("status")?.unwrap_or_default(),
+        "is_konsultan": row.try_get::<Option<i8>, _>("is_konsultan")?.unwrap_or(0) != 0,
+        "tahun": row.try_get::<String, _>("tahun")?,
+        "sub_kegiatan": row.try_get::<String, _>("sub_kegiatan")?,
+        "sub_bidang": row.try_get::<String, _>("sub_bidang")?,
+        "kode_bidang": row.try_get::<String, _>("kode_bidang")?,
+        "nama_bidang": row.try_get::<String, _>("nama_bidang")?,
+        "kecamatan": row.try_get::<String, _>("kecamatan")?,
+        "desa": row.try_get::<String, _>("desa")?,
+        "pengawas": row.try_get::<String, _>("pengawas")?,
+        "catatan": row.try_get::<Option<String>, _>("catatan")?.unwrap_or_default(),
+        "kontrak": {
+            "nilai": nilai_kontrak,
+            "penyedia": penyedia,
+            "tgl_spk": tgl_spk,
+            "tgl_selesai": tgl_selesai,
+        },
+        "fisik": php::round(realisasi_pct, 1),
+        "rencana": php::round(rencana_pct, 1),
+        "keuangan": persen(terbayar, if nilai_kontrak > 0.0 { nilai_kontrak } else { pagu }),
+        "terbayar": terbayar,
+        "termin": termin,
+        "kurva": kurva_paket,
+        "foto": foto,
+        "berkas": berkas,
+        "terkait": terkait,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

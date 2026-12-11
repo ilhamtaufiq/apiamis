@@ -1161,6 +1161,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/dashboard/stats", get(dashboard::stats))
         .route("/api/plus/ringkasan", get(plus::ringkasan))
+        .route("/api/plus/pekerjaan/{id}", get(plus::pekerjaan_detail))
         .route("/api/bidang/pemetaan", get(bidang::pemetaan))
         .route("/api/dashboard/capaian-bidang", get(capaian_bidang::capaian_bidang))
         .route("/api/dashboard/analytics", get(analytics::stats))
