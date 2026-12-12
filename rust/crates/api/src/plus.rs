@@ -505,8 +505,11 @@ async fn build_detail(pool: &MySqlPool, id: u64) -> Result<Option<Value>, sqlx::
          k.tgl_spk, k.tgl_spmk, k.tgl_selesai, COALESCE(py.nama, '-') AS penyedia \
          FROM tbl_kontrak k \
          LEFT JOIN tbl_penyedia py ON py.id = k.id_penyedia \
-         WHERE k.id_pekerjaan = ? ORDER BY k.tgl_spk IS NULL, k.tgl_spk DESC, k.id DESC LIMIT 1",
+         WHERE k.id_pekerjaan = ? \
+            OR k.id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp WHERE kp.pekerjaan_id = ?) \
+         ORDER BY k.tgl_spk IS NULL, k.tgl_spk DESC, k.id DESC LIMIT 1",
     )
+    .bind(id)
     .bind(id)
     .fetch_optional(pool)
     .await?;
