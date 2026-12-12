@@ -685,14 +685,44 @@ pub fn raw_url_encode(value: &str) -> String {
     out
 }
 
-/// `normalizeOAuthCallbackUrl`: `pengawas://...` atau URL http(s) dengan host, tanpa `/` akhir.
+/// Callback OAuth hanya ke origin sah ekosistem (allowlist yang sama dengan
+/// CORS) atau deep-link mobile `pengawas://oauth-callback`; URL asing ditolak
+/// agar token di fragment tidak bisa dipanen lewat open-redirect.
 pub fn normalize_callback_url(value: Option<&str>) -> Option<String> {
     let trimmed = value?.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("pengawas://") || is_http_url(trimmed) {
-        return Some(trimmed.trim_end_matches('/').to_string());
+    let normalized = trimmed.trim_end_matches('/');
+    if normalized == "pengawas://oauth-callback"
+        || normalized.starts_with("pengawas://oauth-callback/")
+        || normalized.starts_with("pengawas://oauth-callback?")
+    {
+        return Some(normalized.to_string());
+    }
+    // Lebih sempit dari CORS: hanya portal + panel + dev lokal yang boleh
+    // menerima token; origin CORS lain (ami/bun/sipd-lite/...) tidak ikut.
+    const CALLBACK_ORIGINS: &[&str] = &[
+        "https://arumanis.cianjur.space",
+        "https://pengawasan.arumanis.cianjur.space",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://localhost:5173",
+        "https://127.0.0.1:5173",
+        "http://arumanis.test",
+        "https://arumanis.test",
+        "http://bun.test",
+        "https://bun.test",
+    ];
+    if is_http_url(normalized) && CALLBACK_ORIGINS.iter().any(|origin| {
+        normalized == *origin
+            || normalized
+                .strip_prefix(origin)
+                .is_some_and(|rest| rest.starts_with(['/', '?', '#']))
+    }) {
+        return Some(normalized.to_string());
     }
     None
 }
@@ -1026,8 +1056,41 @@ mod tests {
             Some("pengawas://oauth-callback".to_string())
         );
         assert_eq!(
+            normalize_callback_url(Some("https://arumanis.cianjur.space/cb/")),
+            Some("https://arumanis.cianjur.space/cb".to_string())
+        );
+        assert_eq!(
+            normalize_callback_url(Some(
+                "https://pengawasan.arumanis.cianjur.space/login"
+            )),
+            Some("https://pengawasan.arumanis.cianjur.space/login".to_string())
+        );
+        assert_eq!(
+            normalize_callback_url(Some("http://localhost:5173/cb")),
+            Some("http://localhost:5173/cb".to_string())
+        );
+        // Origin asing / mirip tapi beda host: ditolak (open-redirect).
+        assert_eq!(
             normalize_callback_url(Some("https://ami.example.test/cb/")),
-            Some("https://ami.example.test/cb".to_string())
+            None
+        );
+        assert_eq!(
+            normalize_callback_url(Some("https://arumanis.cianjur.space.evil.test/cb")),
+            None
+        );
+        assert_eq!(
+            normalize_callback_url(Some("https://evil.test@arumanis.cianjur.space/cb")),
+            None
+        );
+        assert_eq!(normalize_callback_url(Some("pengawas://evil")), None);
+        // Origin CORS lain tidak boleh menerima token.
+        assert_eq!(
+            normalize_callback_url(Some("https://ami.cianjur.space/cb")),
+            None
+        );
+        assert_eq!(
+            normalize_callback_url(Some("https://arumanis.cianjur.space@evil.test/cb")),
+            None
         );
         assert_eq!(normalize_callback_url(Some("javascript:alert(1)")), None);
         assert_eq!(normalize_callback_url(Some("ftp://x.example.test")), None);
