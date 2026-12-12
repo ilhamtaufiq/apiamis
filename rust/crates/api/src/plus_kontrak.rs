@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{Datelike, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use serde_json::json;
 use shared::ApiError;
 use sqlx::Row;
@@ -145,8 +145,8 @@ pub async fn index(
                 "id": r.try_get::<i64, _>("id").unwrap_or(0),
                 "spk": r.try_get::<String, _>("spk").unwrap_or_default(),
                 "penyedia": r.try_get::<String, _>("penyedia").unwrap_or_default(),
-                "tgl_spk": r.try_get::<Option<String>, _>("tgl_spk").ok().flatten(),
-                "tgl_selesai": r.try_get::<Option<String>, _>("tgl_selesai").ok().flatten(),
+                "tgl_spk": r.try_get::<Option<NaiveDate>, _>("tgl_spk").ok().flatten().map(|d| d.to_string()),
+                "tgl_selesai": r.try_get::<Option<NaiveDate>, _>("tgl_selesai").ok().flatten().map(|d| d.to_string()),
                 "nilai": r.try_get::<Option<f64>, _>("nilai").ok().flatten().unwrap_or(0.0),
                 "paket": r.try_get::<i64, _>("paket").unwrap_or(0),
                 "bidang": r.try_get::<String, _>("bidang").unwrap_or_default(),
