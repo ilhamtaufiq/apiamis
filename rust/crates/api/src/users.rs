@@ -6,7 +6,7 @@ use sqlx::MySqlPool;
 
 use crate::auth_routes::user_resource;
 
-/// User dengan roles, permissions, dan avatar. `None` bila user tidak ada.
+/// User dengan roles, permissions, bidangs efektif, dan avatar. `None` bila user tidak ada.
 pub async fn resource(
     pool: &MySqlPool,
     app_url: &str,
@@ -17,6 +17,7 @@ pub async fn resource(
     };
     let roles = auth::login::roles_of(pool, user_id).await?;
     let permissions = auth::login::permissions_of(pool, user_id).await?;
+    let bidangs = crate::bidang::bidangs_of_user(pool, user_id, &roles).await?;
     let avatar = auth::login::avatar_media(pool, user_id).await?;
     let avatar_url = avatar.and_then(|(media_id, disk, file_name)| {
         (disk == "public").then(|| {
@@ -26,5 +27,5 @@ pub async fn resource(
             )
         })
     });
-    Ok(Some(user_resource(&user, &roles, &permissions, avatar_url)))
+    Ok(Some(user_resource(&user, &roles, &permissions, avatar_url, &bidangs)))
 }
