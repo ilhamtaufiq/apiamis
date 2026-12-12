@@ -1,7 +1,12 @@
 //! Endpoint baca `/api/public/v1/*` untuk layanan lain (mis. arsgis), dilindungi kunci API `X-API-Key`
 //! (lihat `public_key`). Bukan untuk pengguna: tidak ada peran, hanya scope per endpoint.
 //!
-//! - `GET /api/public/v1/spam-units` (scope `spam-units:read`): sama dengan `GET /api/spam-units`.
+//! - `GET /api/public/v1/spam-units` (scope `spam-units:read`): sama dengan `GET /api/spam-units`, ditambah
+//!   field turunan existing SPM per unit agar arsgis bisa menampilkan data existing seperti portal:
+//!   `anggaran_total` (jumlah `budgets[].nilai_kontrak`), `capaian_per_tahun[]` (gabungan
+//!   `achievements` dan `budgets` per tahun), `tahun_dibangun` (dari `tahun_pembangunan`), dan
+//!   `lokasi` (nama desa dan kecamatan). Aditif saja: field lama dan envelope tidak berubah.
+//!   `tbl_unit_spam` tidak punya kolom status/lokasi detail, jadi keduanya tidak dikirim.
 //! - `GET /api/public/v1/peripaan` (scope `peripaan:read`): daftar peta perpipaan per pekerjaan, ditambah
 //!   `unit_spam_ids` (unit SPAM yang tertaut ke pekerjaannya). Nama pengunggah dibuang.
 //!
@@ -10,7 +15,7 @@
 //!
 //! Berkas KMZ/KML diambil lewat `file_url` pada daftar (alamat `/storage/...` dengan nama UUID).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::{
     extract::{Query, State},
@@ -22,7 +27,7 @@ use serde_json::{json, Value};
 use shared::ApiError;
 use sqlx::Row;
 
-use crate::{peripaan, public_key, spam_units, AppState};
+use crate::{format::number_like_php, peripaan, public_key, spam_units, AppState};
 
 /// Batas `per_page` untuk daftar publik, supaya satu permintaan tidak bisa menarik seluruh tabel.
 const MAX_PER_PAGE: i64 = 200;
@@ -51,7 +56,132 @@ pub async fn spam_units_index(
     public_key::authenticate(&state.pool, &headers, "spam-units:read").await?;
     let per = clamp_per_page(query.get("per_page").map(String::as_str), 15, MAX_PER_PAGE);
     query.insert("per_page".into(), per.to_string());
-    spam_units::index_impl(&state, &query).await
+    let mut body = spam_units::index_data(&state, &query).await?;
+    enrich_spam_units(&mut body);
+    Ok(Json(body).into_response())
+}
+
+/// Angka dari nilai JSON (angka atau string angka), selain itu 0.
+fn num(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Bilangan bulat dari nilai JSON (angka atau string angka), selain itu 0.
+fn int(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Teks tak-kosong dari nilai JSON (string di-trim, angka ditulis apa adanya).
+fn text(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Capaian dan anggaran satu tahun, hasil gabungan `achievements` dan `budgets`.
+#[derive(Default)]
+struct CapaianTahun {
+    sr: i64,
+    kk: i64,
+    jiwa: i64,
+    bjp: i64,
+    bjp_jiwa: i64,
+    anggaran: f64,
+    sumber: BTreeSet<String>,
+    sumber_dana: BTreeSet<String>,
+}
+
+/// Menambahkan field turunan existing SPM pada tiap baris `data` daftar unit SPAM.
+///
+/// Sumbernya hanya field yang sudah ada di respons yang sama, tanpa query tambahan:
+/// `anggaran_total` dari `budgets[].nilai_kontrak` (`tbl_spam_budgets`),
+/// `capaian_per_tahun` dari `achievements` (`tbl_spam_achievements`: `jumlah_sr/kk/jiwa`,
+/// `jumlah_bjp_kk` sebagai `bjp`, `jumlah_bjp_jiwa`, `sumber`) digabung anggaran per tahun
+/// (`budgets[].tahun`/`sumber_dana`), `tahun_dibangun` dari `tahun_pembangunan`
+/// (`tbl_unit_spam`), dan `lokasi` dari `desa.n_desa` + `desa.kecamatan.n_kec`.
+/// `catatan` capaian tidak ikut disalin ke field baru.
+fn enrich_spam_units(body: &mut Value) {
+    let Some(items) = body.get_mut("data").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        let Some(obj) = item.as_object_mut() else { continue };
+
+        let mut per_tahun: BTreeMap<String, CapaianTahun> = BTreeMap::new();
+        if let Some(rows) = obj.get("achievements").and_then(Value::as_array) {
+            for row in rows {
+                let Some(tahun) = text(row.get("tahun")) else { continue };
+                let c = per_tahun.entry(tahun).or_default();
+                c.sr += int(row.get("jumlah_sr"));
+                c.kk += int(row.get("jumlah_kk"));
+                c.jiwa += int(row.get("jumlah_jiwa"));
+                c.bjp += int(row.get("jumlah_bjp_kk"));
+                c.bjp_jiwa += int(row.get("jumlah_bjp_jiwa"));
+                if let Some(s) = text(row.get("sumber")) {
+                    c.sumber.insert(s);
+                }
+            }
+        }
+        let mut anggaran_total = 0.0;
+        if let Some(rows) = obj.get("budgets").and_then(Value::as_array) {
+            for row in rows {
+                let nilai = num(row.get("nilai_kontrak"));
+                anggaran_total += nilai;
+                let Some(tahun) = text(row.get("tahun")) else { continue };
+                let c = per_tahun.entry(tahun).or_default();
+                c.anggaran += nilai;
+                if let Some(s) = text(row.get("sumber_dana")) {
+                    c.sumber_dana.insert(s);
+                }
+            }
+        }
+        let capaian_per_tahun: Vec<Value> = per_tahun
+            .into_iter()
+            .map(|(tahun, c)| {
+                json!({
+                    "tahun": tahun,
+                    "sr": c.sr,
+                    "kk": c.kk,
+                    "jiwa": c.jiwa,
+                    "bjp": c.bjp,
+                    "bjp_jiwa": c.bjp_jiwa,
+                    "anggaran": number_like_php(c.anggaran),
+                    "sumber": c.sumber.into_iter().collect::<Vec<_>>(),
+                    "sumber_dana": c.sumber_dana.into_iter().collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+
+        let tahun_dibangun = text(obj.get("tahun_pembangunan"));
+        let desa = obj.get("desa");
+        let nama_desa = text(desa.and_then(|d| d.get("n_desa")));
+        let nama_kecamatan =
+            text(desa.and_then(|d| d.get("kecamatan")).and_then(|k| k.get("n_kec")));
+        let lokasi = match (nama_desa, nama_kecamatan) {
+            (Some(d), Some(k)) => Some(format!("{d}, {k}")),
+            (Some(d), None) => Some(d),
+            (None, Some(k)) => Some(k),
+            (None, None) => None,
+        };
+
+        obj.insert("anggaran_total".into(), number_like_php(anggaran_total));
+        obj.insert("capaian_per_tahun".into(), json!(capaian_per_tahun));
+        obj.insert("tahun_dibangun".into(), json!(tahun_dibangun));
+        obj.insert("lokasi".into(), json!(lokasi));
+    }
 }
 
 /// `GET /api/public/v1/peripaan?pekerjaan_id=&per_page=&include=geojson`.
@@ -195,5 +325,74 @@ mod tests {
         assert_eq!(clamp_per_page(Some("abc"), 50, 200), 50);
         assert_eq!(clamp_per_page(Some(" 25 "), 50, 200), 25);
         assert_eq!(clamp_per_page(None, 500, 200), 200);
+    }
+
+    #[test]
+    fn spam_units_existing_fields_are_additive() {
+        let mut body = json!({
+            "success": true,
+            "data": [{
+                "id": 7,
+                "name": "SPAM Desa Contoh",
+                "tahun_pembangunan": "2019",
+                "desa": { "n_desa": "Contoh", "kecamatan": { "n_kec": "Uji" } },
+                "achievements": [
+                    { "tahun": "2024", "sumber": "integrasi", "jumlah_sr": 10, "jumlah_kk": 12,
+                      "jumlah_jiwa": 40, "jumlah_bjp_kk": 3, "jumlah_bjp_jiwa": 9, "catatan": "internal" },
+                    { "tahun": "2024", "sumber": "manual", "jumlah_sr": 2, "jumlah_kk": 2,
+                      "jumlah_jiwa": 5, "jumlah_bjp_kk": 1, "jumlah_bjp_jiwa": 4 },
+                    { "tahun": "2019", "sumber": "manual", "jumlah_sr": 50, "jumlah_kk": 50,
+                      "jumlah_jiwa": 150, "jumlah_bjp_kk": 0, "jumlah_bjp_jiwa": 0 }
+                ],
+                "budgets": [
+                    { "tahun": "2024", "nilai_kontrak": 300_000_000, "sumber_dana": "DAK" },
+                    { "tahun": "2019", "nilai_kontrak": 900_000_000.0, "sumber_dana": "APBD" },
+                    { "tahun": "2024", "nilai_kontrak": 50_000_000, "sumber_dana": "APBD" }
+                ]
+            }],
+            "meta": { "total": 1 }
+        });
+        enrich_spam_units(&mut body);
+
+        // Envelope dan field lama tidak berubah.
+        assert_eq!(body["success"], json!(true));
+        assert_eq!(body["meta"]["total"], json!(1));
+        let unit = &body["data"][0];
+        assert_eq!(unit["name"], json!("SPAM Desa Contoh"));
+        assert_eq!(unit["tahun_pembangunan"], json!("2019"));
+
+        assert_eq!(unit["anggaran_total"], json!(1_250_000_000));
+        assert_eq!(unit["tahun_dibangun"], json!("2019"));
+        assert_eq!(unit["lokasi"], json!("Contoh, Uji"));
+        assert_eq!(
+            unit["capaian_per_tahun"],
+            json!([
+                { "tahun": "2019", "sr": 50, "kk": 50, "jiwa": 150, "bjp": 0, "bjp_jiwa": 0,
+                  "anggaran": 900_000_000, "sumber": ["manual"], "sumber_dana": ["APBD"] },
+                { "tahun": "2024", "sr": 12, "kk": 14, "jiwa": 45, "bjp": 4, "bjp_jiwa": 13,
+                  "anggaran": 350_000_000, "sumber": ["integrasi", "manual"],
+                  "sumber_dana": ["APBD", "DAK"] }
+            ])
+        );
+        // Catatan internal capaian tidak disalin ke field baru.
+        assert!(!unit["capaian_per_tahun"].to_string().contains("internal"));
+    }
+
+    #[test]
+    fn spam_units_existing_fields_handle_missing_relations() {
+        let mut body = json!({
+            "data": [{ "id": 1, "tahun_pembangunan": "", "desa": null }]
+        });
+        enrich_spam_units(&mut body);
+        let unit = &body["data"][0];
+        assert_eq!(unit["anggaran_total"], json!(0));
+        assert_eq!(unit["capaian_per_tahun"], json!([]));
+        assert_eq!(unit["tahun_dibangun"], Value::Null);
+        assert_eq!(unit["lokasi"], Value::Null);
+
+        // Bentuk tak terduga dibiarkan apa adanya, tanpa panik.
+        let mut odd = json!({ "data": "bukan array" });
+        enrich_spam_units(&mut odd);
+        assert_eq!(odd, json!({ "data": "bukan array" }));
     }
 }
