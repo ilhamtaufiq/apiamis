@@ -5,6 +5,9 @@
 //!
 //! Tahun anggaran kontrak diambil dari `id_kegiatan`; bila kosong (data impor lama)
 //! jatuh ke tahun kegiatan paket di pivot `kontrak_pekerjaan`.
+//!
+//! Akses ter-scope per bidang: admin semua, user lain hanya kontrak yang punya
+//! paket di bidang penugasannya, `?bidang=` di luar izin 403, belum ditugaskan 403.
 
 use std::collections::HashMap;
 
@@ -21,7 +24,6 @@ use sqlx::Row;
 
 use crate::{
     dashboard::{rows, Bind},
-    require_auth,
     AppState,
 };
 
@@ -45,7 +47,7 @@ pub async fn index(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let (_actor, access) = crate::bidang::require_bidang_access(&state, &headers).await?;
 
     let tahun = query
         .get("tahun")
@@ -95,6 +97,23 @@ pub async fn index(
                 .into(),
         );
         binds.push(Bind::Text(kode.to_string()));
+        // `?bidang=` di luar penugasan ditolak 403 (admin bebas).
+        access.check_kode(kode)?;
+    }
+
+    // Scoping non-admin: kontrak hanya tampil bila punya paket (pivot
+    // `kontrak_pekerjaan` atau `id_pekerjaan` langsung) di bidang penugasan.
+    if !access.is_admin {
+        let placeholders = vec!["?"; access.bidangs.len()].join(",");
+        where_parts.push(format!(
+            "EXISTS (SELECT 1 FROM tbl_pekerjaan px \
+               LEFT JOIN tbl_kegiatan kgx ON kgx.id = px.kegiatan_id \
+              WHERE (px.id = k.id_pekerjaan \
+                     OR px.id IN (SELECT kpx.pekerjaan_id FROM kontrak_pekerjaan kpx \
+                                   WHERE kpx.kontrak_id = k.id)) \
+                AND COALESCE(px.bidang_id, kgx.bidang_id) IN ({placeholders}))"
+        ));
+        binds.extend(access.ids().into_iter().map(Bind::Int));
     }
 
     let where_sql = format!(" WHERE {}", where_parts.join(" AND "));
@@ -114,11 +133,23 @@ pub async fn index(
         .and_then(|r| r.try_get::<Option<f64>, _>("nilai").ok().flatten())
         .unwrap_or(0.0);
 
+    // Label bidang & hitungan paket untuk non-admin hanya dari bidangnya,
+    // supaya kontrak lintas bidang tidak membocorkan bidang lain.
+    let (join_frag, join_binds, paket_expr) = if access.is_admin {
+        (String::new(), Vec::new(), "kp.pekerjaan_id")
+    } else {
+        let placeholders = vec!["?"; access.bidangs.len()].join(",");
+        (
+            format!(" AND b.id IN ({placeholders})"),
+            access.ids().into_iter().map(Bind::Int).collect::<Vec<_>>(),
+            "CASE WHEN b.id IS NOT NULL THEN kp.pekerjaan_id END",
+        )
+    };
     let list_sql = format!(
         "SELECT CAST(k.id AS SIGNED) AS id, COALESCE(NULLIF(k.spk, ''), '-') AS spk, \
          k.tgl_spk, k.tgl_selesai, CAST(COALESCE(k.nilai_kontrak, 0) AS DOUBLE) AS nilai, \
          COALESCE(NULLIF(py.nama, ''), '-') AS penyedia, \
-         CAST(COUNT(DISTINCT kp.pekerjaan_id) AS SIGNED) AS paket, \
+         CAST(COUNT(DISTINCT {paket_expr}) AS SIGNED) AS paket, \
          COALESCE(MIN(b.kode), '-') AS bidang, \
          CAST((SELECT COUNT(*) FROM tbl_kontrak_addendums a WHERE a.kontrak_id = k.id) AS SIGNED) AS addendum \
          FROM tbl_kontrak k \
@@ -126,12 +157,14 @@ pub async fn index(
          LEFT JOIN kontrak_pekerjaan kp ON kp.kontrak_id = k.id \
          LEFT JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
          LEFT JOIN tbl_kegiatan kg ON kg.id = p.kegiatan_id \
-         LEFT JOIN bidang b ON b.id = COALESCE(p.bidang_id, kg.bidang_id){where_sql} \
+         LEFT JOIN bidang b ON b.id = COALESCE(p.bidang_id, kg.bidang_id){join_frag}{where_sql} \
          GROUP BY k.id, k.spk, k.tgl_spk, k.tgl_selesai, k.nilai_kontrak, py.nama \
          ORDER BY k.tgl_spk IS NULL, k.tgl_spk DESC, k.id DESC \
          LIMIT ? OFFSET ?"
     );
-    let mut list_binds = binds.clone();
+    // Bind join muncul sebelum bind WHERE di teks SQL.
+    let mut list_binds = join_binds;
+    list_binds.extend(binds.clone());
     list_binds.push(Bind::Int(PER_PAGE));
     list_binds.push(Bind::Int((page - 1) * PER_PAGE));
     let list = rows(&state.pool, &list_sql, &list_binds)

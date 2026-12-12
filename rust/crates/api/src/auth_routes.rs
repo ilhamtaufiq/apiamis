@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::{desa::internal, maintenance, AppState};
+use crate::{bidang::BidangInfo, desa::internal, maintenance, AppState};
 use axum::http::header;
 use shared::ApiError;
 
@@ -25,6 +25,7 @@ pub fn user_resource(
     roles: &[(u64, String)],
     permissions: &[(u64, String)],
     avatar_url: Option<String>,
+    bidangs: &[BidangInfo],
 ) -> Value {
     let named = |items: &[(u64, String)]| -> Vec<Value> {
         items
@@ -47,6 +48,9 @@ pub fn user_resource(
         "pangkat_golongan": user.pangkat_golongan,
         "roles": named(roles),
         "permissions": named(permissions),
+        // Bidang efektif arumanis+: admin semua bidang aktif, user lain
+        // penugasannya, [] bila belum ditugaskan.
+        "bidangs": bidangs.iter().map(BidangInfo::json).collect::<Vec<_>>(),
         "is_protected_from_deletion": is_protected_from_deletion(&user.email),
         "created_at": carbon_json(user.created_at),
         "updated_at": carbon_json(user.updated_at),
@@ -175,12 +179,13 @@ pub async fn login(
     let result = async {
         let roles = login::roles_of(&state.pool, user.id).await?;
         let permissions = login::permissions_of(&state.pool, user.id).await?;
+        let bidangs = crate::bidang::bidangs_of_user(&state.pool, user.id, &roles).await?;
         let avatar = login::avatar_media(&state.pool, user.id).await?;
         let token = login::create_token(&state.pool, user.id, "auth-token").await?;
-        Ok::<_, sqlx::Error>((roles, permissions, avatar, token))
+        Ok::<_, sqlx::Error>((roles, permissions, bidangs, avatar, token))
     }
     .await;
-    let (roles, permissions, avatar, token) = match result {
+    let (roles, permissions, bidangs, avatar, token) = match result {
         Ok(v) => v,
         Err(e) => return internal(e).into_response(),
     };
@@ -197,7 +202,7 @@ pub async fn login(
 
     // Token hanya di cookie httpOnly; body tidak lagi memuatnya (lihat K9).
     let mut response = Json(json!({
-        "user": user_resource(&user, &roles, &permissions, avatar_url),
+        "user": user_resource(&user, &roles, &permissions, avatar_url, &bidangs),
     }))
     .into_response();
     if let Some(cookie) = state.session.set_header(&token) {
@@ -317,7 +322,7 @@ mod tests {
 
     #[test]
     fn user_resource_has_laravel_keys_and_nested_roles() {
-        let v = user_resource(&sample(), &[(2, "pengawas".to_string())], &[], None);
+        let v = user_resource(&sample(), &[(2, "pengawas".to_string())], &[], None, &[]);
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
@@ -325,6 +330,7 @@ mod tests {
             vec![
                 "avatar",
                 "avatar_url",
+                "bidangs",
                 "created_at",
                 "email",
                 "email_verified_at",
@@ -343,6 +349,7 @@ mod tests {
             ]
         );
         assert_eq!(v["roles"], json!([{ "id": 2, "name": "pengawas" }]));
+        assert_eq!(v["bidangs"], json!([]));
         assert_eq!(v["is_protected_from_deletion"], false);
     }
 

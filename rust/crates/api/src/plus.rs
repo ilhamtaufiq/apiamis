@@ -3,6 +3,11 @@
 //! Mengelompokkan paket per **bidang dinas** (`bidang_id`, migrasi `0022_bidang`):
 //! AMS, PKP, BANGTAH. Bidang tanpa paket tetap tampil dengan angka nol.
 //!
+//! Akses ter-scope per bidang (lihat `bidang::require_bidang_access`): admin
+//! semua bidang, user lain hanya bidang penugasannya (semua widget gabungan
+//! ikut tersaring), belum ditugaskan 403. `?bidang=KODE`/`?bidang_id=` yang
+//! sah mempersempit ringkasan ke satu bidang; di luar izin 403.
+//!
 //! Aturan hitung:
 //! - Paket aktif: status bukan `canceled`, tahun anggaran kegiatan.
 //! - Progres fisik & realisasi keuangan: nilai **terbaru per paket**
@@ -20,16 +25,27 @@ use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 
 use crate::{
+    bidang::BidangAccess,
     capaian_bidang::persen,
     dashboard::{rows, Bind},
     php,
-    require_auth,
     AppState,
 };
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
+
+/// Fragmen filter bidang + bind lengkap (bind dasar dulu, lalu id bidang),
+/// untuk ditempel setelah klausa `WHERE … = ?` query ringkasan.
+fn scoped_binds(base: Bind, access: &BidangAccess, expr: &str) -> (String, Vec<Bind>) {
+    let (frag, mut bidang_binds) = access.sql_filter(expr);
+    let mut binds = vec![base];
+    binds.append(&mut bidang_binds);
+    (frag, binds)
+}
+
+const EXPR_TBL: &str = "COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id)";
 
 /// Satu baris riwayat progres: paket, bidang, tanggal, id riwayat, nilai.
 pub type Riwayat = (i64, i64, Option<NaiveDate>, i64, f64);
@@ -81,7 +97,7 @@ pub async fn ringkasan(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let (_actor, access) = crate::bidang::require_bidang_access(&state, &headers).await?;
     let p = php::Params::parse(raw.as_deref());
     let tahun = p
         .get("tahun")
@@ -89,22 +105,78 @@ pub async fn ringkasan(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| Utc::now().year().to_string());
 
-    let body = build(&state.pool, &tahun).await.map_err(internal)?;
+    // Filter bidang opsional (`?bidang=AMS` atau `?bidang_id=1`): di luar izin
+    // 403, tidak dikenal 422. Bila sah, seluruh ringkasan (termasuk widget
+    // gabungan) dipersempit ke bidang itu, juga untuk admin.
+    let bidang_param = p
+        .get("bidang")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let bidang_id_param = p
+        .get("bidang_id")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let access = if bidang_param.is_none() && bidang_id_param.is_none() {
+        access
+    } else {
+        let semua = crate::bidang::semua_bidang(&state.pool)
+            .await
+            .map_err(internal)?;
+        let target = semua.iter().find(|b| {
+            bidang_param
+                .as_deref()
+                .is_some_and(|kode| b.kode.eq_ignore_ascii_case(kode))
+                || bidang_id_param
+                    .as_deref()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|id| b.id == id)
+        });
+        match target {
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Bidang tidak dikenal.",
+                ))
+            }
+            Some(target) => {
+                access.check_kode(&target.kode)?;
+                access.narrowed_to(target)
+            }
+        }
+    };
+
+    let body = build(&state.pool, &tahun, &access).await.map_err(internal)?;
     Ok(Json(body).into_response())
 }
 
-async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
-    let bind = [Bind::Text(tahun.to_string())];
-
-    let bidang_rows = sqlx::query(
-        "SELECT id, kode, nama, warna, urutan FROM bidang WHERE is_active = 1 ORDER BY urutan, id",
+async fn build(
+    pool: &MySqlPool,
+    tahun: &str,
+    access: &BidangAccess,
+) -> Result<Value, sqlx::Error> {
+    // Non-admin hanya melihat baris bidangnya; admin semua bidang aktif.
+    let (frag_bidang, binds_bidang) = if access.is_admin {
+        (String::new(), Vec::new())
+    } else {
+        let placeholders = vec!["?"; access.bidangs.len()].join(",");
+        (
+            format!(" AND id IN ({placeholders})"),
+            access.ids().into_iter().map(Bind::Int).collect::<Vec<_>>(),
+        )
+    };
+    let bidang_rows = rows(
+        pool,
+        &format!(
+            "SELECT id, kode, nama, warna, urutan FROM bidang WHERE is_active = 1{frag_bidang} ORDER BY urutan, id"
+        ),
+        &binds_bidang,
     )
-    .fetch_all(pool)
     .await?;
 
+    let (frag, binds) = scoped_binds(Bind::Text(tahun.to_string()), access, EXPR_TBL);
     let paket_rows = rows(
         pool,
-        "SELECT COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS bidang_id, \
+        &format!("SELECT COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS bidang_id, \
          COUNT(*) AS paket, \
          CAST(SUM(CASE WHEN (EXISTS (SELECT 1 FROM tbl_kontrak WHERE tbl_kontrak.id_pekerjaan = tbl_pekerjaan.id) \
             OR EXISTS (SELECT 1 FROM kontrak_pekerjaan WHERE kontrak_pekerjaan.pekerjaan_id = tbl_pekerjaan.id)) \
@@ -112,24 +184,26 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
          CAST(SUM(tbl_pekerjaan.pagu) AS DOUBLE) AS pagu \
          FROM tbl_pekerjaan INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
          WHERE (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
-           AND tbl_kegiatan.tahun_anggaran = ? \
-         GROUP BY COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0)",
-        &bind,
+           AND tbl_kegiatan.tahun_anggaran = ?{frag} \
+         GROUP BY COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0)"),
+        &binds,
     )
     .await?;
 
+    let (frag, binds) = scoped_binds(Bind::Text(tahun.to_string()), access, "bidang_id");
     let kegiatan_rows = rows(
         pool,
-        "SELECT COALESCE(bidang_id, 0) AS bidang_id, COUNT(*) AS kegiatan, \
+        &format!("SELECT COALESCE(bidang_id, 0) AS bidang_id, COUNT(*) AS kegiatan, \
          CAST(SUM(pagu) AS DOUBLE) AS pagu_kegiatan \
-         FROM tbl_kegiatan WHERE tahun_anggaran = ? GROUP BY COALESCE(bidang_id, 0)",
-        &bind,
+         FROM tbl_kegiatan WHERE tahun_anggaran = ?{frag} GROUP BY COALESCE(bidang_id, 0)"),
+        &binds,
     )
     .await?;
 
+    let (frag, binds) = scoped_binds(Bind::Text(tahun.to_string()), access, EXPR_TBL);
     let fisik_rows = rows(
         pool,
-        "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
+        &format!("SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
          CAST(COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS SIGNED) AS bidang_id, \
          h.tanggal AS tgl, CAST(h.id AS SIGNED) AS hid, CAST(h.persen AS DOUBLE) AS nilai \
          FROM pekerjaan_progress_estimasi_history h \
@@ -137,14 +211,15 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
          INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
          WHERE h.tipe = 'realisasi' AND h.jenis = 'fisik' \
            AND (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
-           AND tbl_kegiatan.tahun_anggaran = ?",
-        &bind,
+           AND tbl_kegiatan.tahun_anggaran = ?{frag}"),
+        &binds,
     )
     .await?;
 
+    let (frag, binds) = scoped_binds(Bind::Text(tahun.to_string()), access, EXPR_TBL);
     let keuangan_rows = rows(
         pool,
-        "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
+        &format!("SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
          CAST(COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS SIGNED) AS bidang_id, \
          h.tanggal AS tgl, CAST(h.id AS SIGNED) AS hid, CAST(h.nilai AS DOUBLE) AS nilai \
          FROM pekerjaan_progress_estimasi_history h \
@@ -152,8 +227,8 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
          INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
          WHERE h.tipe = 'realisasi' AND h.jenis = 'keuangan' \
            AND (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
-           AND tbl_kegiatan.tahun_anggaran = ?",
-        &bind,
+           AND tbl_kegiatan.tahun_anggaran = ?{frag}"),
+        &binds,
     )
     .await?;
 
@@ -243,21 +318,21 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
 
     // --- tambahan seksi desain arumanis+ ---
     let tahun_num: i64 = tahun.parse().unwrap_or(0);
-    let bind_tahun = [Bind::Int(tahun_num)];
 
     // Kurva S: rata-rata persen rencana & realisasi per bulan.
+    let (frag, binds) = scoped_binds(Bind::Int(tahun_num), access, EXPR_TBL);
     let kurva_rows = rows(
         pool,
-        "SELECT MONTH(h.tanggal) AS bulan, h.tipe AS tipe, \
+        &format!("SELECT MONTH(h.tanggal) AS bulan, h.tipe AS tipe, \
          CAST(AVG(h.persen) AS DOUBLE) AS rata \
          FROM pekerjaan_progress_estimasi_history h \
          INNER JOIN tbl_pekerjaan ON tbl_pekerjaan.id = h.pekerjaan_id \
          INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
          WHERE h.jenis = 'fisik' AND h.tipe IN ('rencana', 'realisasi') \
-           AND h.tanggal IS NOT NULL AND YEAR(h.tanggal) = ? \
+           AND h.tanggal IS NOT NULL AND YEAR(h.tanggal) = ?{frag} \
            AND (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
-         GROUP BY MONTH(h.tanggal), h.tipe",
-        &bind_tahun,
+         GROUP BY MONTH(h.tanggal), h.tipe"),
+        &binds,
     )
     .await?;
 
@@ -282,9 +357,10 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
         .collect();
 
     // Rencana fisik terbaru per paket, untuk deviasi jadwal.
+    let (frag, binds) = scoped_binds(Bind::Text(tahun.to_string()), access, EXPR_TBL);
     let rencana_rows = rows(
         pool,
-        "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
+        &format!("SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, \
          CAST(COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id, 0) AS SIGNED) AS bidang_id, \
          h.tanggal AS tgl, CAST(h.id AS SIGNED) AS hid, CAST(h.persen AS DOUBLE) AS nilai \
          FROM pekerjaan_progress_estimasi_history h \
@@ -292,8 +368,8 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
          INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
          WHERE h.tipe = 'rencana' AND h.jenis = 'fisik' \
            AND (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
-           AND tbl_kegiatan.tahun_anggaran = ?",
-        &bind,
+           AND tbl_kegiatan.tahun_anggaran = ?{frag}"),
+        &binds,
     )
     .await?;
     let mut baris_rencana: Vec<Riwayat> = Vec::with_capacity(rencana_rows.len());
@@ -310,9 +386,10 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
     let realisasi_paket = terbaru_per_paket(&baris_fisik);
 
     // Info paket (nama, bidang, pagu) untuk daftar "perlu perhatian".
+    let (frag, binds) = scoped_binds(Bind::Text(tahun.to_string()), access, EXPR_TBL);
     let info_rows = rows(
         pool,
-        "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, tbl_pekerjaan.nama_paket AS nama, \
+        &format!("SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS pid, tbl_pekerjaan.nama_paket AS nama, \
          CAST(tbl_pekerjaan.pagu AS DOUBLE) AS pagu, COALESCE(b.kode, '-') AS kode, \
          CAST(CASE WHEN (EXISTS (SELECT 1 FROM tbl_kontrak WHERE tbl_kontrak.id_pekerjaan = tbl_pekerjaan.id) \
             OR EXISTS (SELECT 1 FROM kontrak_pekerjaan WHERE kontrak_pekerjaan.pekerjaan_id = tbl_pekerjaan.id)) \
@@ -320,8 +397,8 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
          FROM tbl_pekerjaan INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
          LEFT JOIN bidang b ON b.id = COALESCE(tbl_pekerjaan.bidang_id, tbl_kegiatan.bidang_id) \
          WHERE (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
-           AND tbl_kegiatan.tahun_anggaran = ?",
-        &bind,
+           AND tbl_kegiatan.tahun_anggaran = ?{frag}"),
+        &binds,
     )
     .await?;
 
@@ -380,16 +457,17 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
     }
 
     // Sebaran per kecamatan (pengganti pin peta: belum ada koordinat di DB).
+    let (frag, binds) = scoped_binds(Bind::Text(tahun.to_string()), access, EXPR_TBL);
     let kec_rows = rows(
         pool,
-        "SELECT kc.n_kec AS nama, COUNT(*) AS paket, CAST(SUM(tbl_pekerjaan.pagu) AS DOUBLE) AS pagu \
+        &format!("SELECT kc.n_kec AS nama, COUNT(*) AS paket, CAST(SUM(tbl_pekerjaan.pagu) AS DOUBLE) AS pagu \
          FROM tbl_pekerjaan \
          INNER JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id \
          INNER JOIN tbl_kecamatan kc ON kc.id = tbl_pekerjaan.kecamatan_id \
          WHERE (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
-           AND tbl_kegiatan.tahun_anggaran = ? \
-         GROUP BY kc.id, kc.n_kec ORDER BY paket DESC",
-        &bind,
+           AND tbl_kegiatan.tahun_anggaran = ?{frag} \
+         GROUP BY kc.id, kc.n_kec ORDER BY paket DESC"),
+        &binds,
     )
     .await?;
     let sebaran: Vec<Value> = kec_rows
@@ -404,16 +482,21 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
         .collect();
 
     // Dokumentasi foto terbaru.
+    let (frag, binds) = scoped_binds(
+        Bind::Text(tahun.to_string()),
+        access,
+        "COALESCE(p.bidang_id, k.bidang_id)",
+    );
     let foto_rows = rows(
         pool,
-        "SELECT CAST(m.id AS SIGNED) AS media_id, m.file_name AS file, \
+        &format!("SELECT CAST(m.id AS SIGNED) AS media_id, m.file_name AS file, \
          f.keterangan AS keterangan, p.nama_paket AS nama, DATE(f.created_at) AS tgl \
          FROM tbl_foto f \
          INNER JOIN media m ON m.model_type = CONCAT('App', CHAR(92), 'Models', CHAR(92), 'Foto') AND m.model_id = f.id \
          INNER JOIN tbl_pekerjaan p ON p.id = f.pekerjaan_id \
          INNER JOIN tbl_kegiatan k ON k.id = p.kegiatan_id \
-         WHERE k.tahun_anggaran = ? ORDER BY f.id DESC LIMIT 6",
-        &bind,
+         WHERE k.tahun_anggaran = ?{frag} ORDER BY f.id DESC LIMIT 6"),
+        &binds,
     )
     .await?;
     let dokumentasi: Vec<Value> = foto_rows
@@ -468,15 +551,45 @@ pub async fn pekerjaan_detail(
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<u64>,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
-    let body = build_detail(&state.pool, id).await.map_err(internal)?;
+    let (_actor, access) = crate::bidang::require_bidang_access(&state, &headers).await?;
+    // Detail paket bidang lain (termasuk belum terpetakan) ditolak 403 untuk
+    // non-admin; paket tidak ada tetap 404.
+    let bidang_row = sqlx::query(
+        "SELECT CAST(COALESCE(p.bidang_id, k.bidang_id) AS SIGNED) AS bidang_id \
+         FROM tbl_pekerjaan p LEFT JOIN tbl_kegiatan k ON k.id = p.kegiatan_id \
+         WHERE p.id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?;
+    let Some(bidang_row) = bidang_row else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "Pekerjaan tidak ditemukan",
+        ));
+    };
+    let bidang_id: Option<i64> = bidang_row.try_get("bidang_id").map_err(internal)?;
+    if !access.allows_id(bidang_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Anda tidak memiliki akses ke bidang paket pekerjaan ini.",
+        ));
+    }
+    let body = build_detail(&state.pool, id, &access)
+        .await
+        .map_err(internal)?;
     match body {
         Some(v) => Ok(Json(v).into_response()),
         None => Err(ApiError::new(StatusCode::NOT_FOUND, "Pekerjaan tidak ditemukan")),
     }
 }
 
-async fn build_detail(pool: &MySqlPool, id: u64) -> Result<Option<Value>, sqlx::Error> {
+async fn build_detail(
+    pool: &MySqlPool,
+    id: u64,
+    access: &BidangAccess,
+) -> Result<Option<Value>, sqlx::Error> {
     use sqlx::Row as _;
 
     let paket = sqlx::query(
@@ -599,9 +712,17 @@ async fn build_detail(pool: &MySqlPool, id: u64) -> Result<Option<Value>, sqlx::
         }))
         .collect();
 
+    let (frag_terkait, binds_terkait) =
+        access.sql_filter("COALESCE(p2.bidang_id, k2.bidang_id)");
+    let mut terkait_binds = vec![
+        Bind::Int(id as i64),
+        Bind::Int(row.try_get::<Option<i64>, _>("kecamatan_id")?.unwrap_or(0)),
+        Bind::Int(row.try_get::<Option<i64>, _>("kegiatan_id")?.unwrap_or(0)),
+    ];
+    terkait_binds.extend(binds_terkait);
     let terkait_rows = rows(
         pool,
-        "SELECT p2.id, p2.nama_paket, \
+        &format!("SELECT p2.id, p2.nama_paket, \
          CAST(COALESCE(d2.n_desa, '-') AS CHAR) AS desa, \
          CAST(COALESCE(kc2.n_kec, '-') AS CHAR) AS kecamatan, \
          CAST(COALESCE((SELECT h2.persen FROM pekerjaan_progress_estimasi_history h2 \
@@ -610,14 +731,11 @@ async fn build_detail(pool: &MySqlPool, id: u64) -> Result<Option<Value>, sqlx::
          FROM tbl_pekerjaan p2 \
          LEFT JOIN tbl_desa d2 ON d2.id = p2.desa_id \
          LEFT JOIN tbl_kecamatan kc2 ON kc2.id = p2.kecamatan_id \
+         LEFT JOIN tbl_kegiatan k2 ON k2.id = p2.kegiatan_id \
          WHERE p2.id <> ? AND (p2.kecamatan_id = ? OR p2.kegiatan_id = ?) \
-           AND (p2.status IS NULL OR p2.status <> 'canceled') \
-         ORDER BY p2.id DESC LIMIT 3",
-        &[
-            Bind::Int(id as i64),
-            Bind::Int(row.try_get::<Option<i64>, _>("kecamatan_id")?.unwrap_or(0)),
-            Bind::Int(row.try_get::<Option<i64>, _>("kegiatan_id")?.unwrap_or(0)),
-        ],
+           AND (p2.status IS NULL OR p2.status <> 'canceled'){frag_terkait} \
+         ORDER BY p2.id DESC LIMIT 3"),
+        &terkait_binds,
     )
     .await?;
     let terkait: Vec<Value> = terkait_rows
