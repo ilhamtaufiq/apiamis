@@ -388,7 +388,7 @@ async fn build(pool: &MySqlPool, tahun: &str) -> Result<Value, sqlx::Error> {
          INNER JOIN tbl_kecamatan kc ON kc.id = tbl_pekerjaan.kecamatan_id \
          WHERE (tbl_pekerjaan.status IS NULL OR tbl_pekerjaan.status <> 'canceled') \
            AND tbl_kegiatan.tahun_anggaran = ? \
-         GROUP BY kc.id, kc.n_kec ORDER BY paket DESC LIMIT 8",
+         GROUP BY kc.id, kc.n_kec ORDER BY paket DESC",
         &bind,
     )
     .await?;
