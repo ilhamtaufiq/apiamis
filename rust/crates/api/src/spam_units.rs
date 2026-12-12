@@ -765,15 +765,15 @@ pub async fn index(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
     require_auth(&state, &headers).await?;
-    index_impl(&state, &query).await
+    Ok(Json(index_data(&state, &query).await?).into_response())
 }
 
 /// Isi `GET /api/spam-units` sesudah autentikasi. Dipakai juga oleh `GET /api/public/v1/spam-units` (kunci API),
-/// jadi bentuk respons keduanya selalu sama.
-pub(crate) async fn index_impl(
+/// yang menambahkan field turunan existing SPM di atas bentuk yang sama (lihat `public_v1`).
+pub(crate) async fn index_data(
     state: &AppState,
     query: &HashMap<String, String>,
-) -> Result<Response, ApiError> {
+) -> Result<Value, ApiError> {
     let mut where_sql = String::from(" WHERE 1 = 1");
     let mut binds: Vec<B> = Vec::new();
     if let Some(kec) = truthy_param(query.get("kecamatan_id")) {
@@ -837,7 +837,7 @@ pub(crate) async fn index_impl(
         }
     }
     let last_page = std::cmp::max(1, (total as u64).div_ceil(per_page));
-    Ok(Json(json!({
+    Ok(json!({
         "success": true,
         "data": data,
         "meta": {
@@ -847,7 +847,6 @@ pub(crate) async fn index_impl(
             "total": total,
         }
     }))
-    .into_response())
 }
 
 /// `GET /api/spam-units/{id}`: binding 404 dulu, lalu auth.
