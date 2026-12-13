@@ -492,6 +492,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route("/api/spam-terbangun/staging", get(spam_terbangun_staging::index))
         .route("/api/spam-terbangun/staging/apply", post(spam_terbangun_staging::apply))
         .route("/api/spam-terbangun/staging/{id}/map", post(spam_terbangun_staging::map_row))
+        .route("/api/public/informasi", get(informasi::public_index))
         .route("/api/public/spam-units/stats", get(spam_units::public_stats))
         .route("/api/public/spam-units/map-stats", get(spam_units::public_map_stats))
         .route(
