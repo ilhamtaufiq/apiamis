@@ -45,6 +45,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0021_lounge", include_str!("../../../migrations/0021_lounge.sql")),
     ("0022_bidang", include_str!("../../../migrations/0022_bidang.sql")),
     ("0023_bidang_nama_pkp", include_str!("../../../migrations/0023_bidang_nama_pkp.sql")),
+    ("0024_informasi_tampil_publik", include_str!("../../../migrations/0024_informasi_tampil_publik.sql")),
 ];
 
 const LOCK_NAME: &str = "apiamis_migrate";
