@@ -42,6 +42,15 @@ pub enum KodeBidang {
 }
 
 impl KodeBidang {
+    /// Id baris `bidang` hasil seed migrasi 0022 (AMS=1, PKP=2, BANGTAH=3).
+    pub fn id(self) -> i64 {
+        match self {
+            KodeBidang::Ams => 1,
+            KodeBidang::Pkp => 2,
+            KodeBidang::Bangtah => 3,
+        }
+    }
+
     pub fn kode(self) -> &'static str {
         match self {
             KodeBidang::Ams => "AMS",

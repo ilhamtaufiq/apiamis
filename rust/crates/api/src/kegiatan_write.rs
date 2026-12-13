@@ -14,7 +14,10 @@ use serde_json::{json, Map, Value};
 use shared::ApiError;
 use sqlx::{MySql, Row};
 
-use crate::{changes, foto, kegiatan, require_auth, AppState};
+use crate::{
+    bidang::{access_for, bidang_untuk, BidangAccess},
+    changes, foto, kegiatan, require_auth, AppState,
+};
 
 const SUMBER_DANA: [&str; 12] = [
     "APBD",
@@ -168,6 +171,54 @@ fn validate(body: &Value) -> Result<Input, ApiError> {
     }
 }
 
+
+/// Bidang tujuan tulis kegiatan dari body (kode SIPD/sub_bidang) — jalur
+/// apply sync SIPD membawa keduanya. `None` bila tidak terpetakan.
+fn bidang_dari_body(body: &Value) -> Option<i64> {
+    let kode = body.get("kode_sub_giat").and_then(text).unwrap_or_default();
+    let sub = body.get("sub_bidang").and_then(text);
+    bidang_untuk(&kode, sub.as_deref()).map(|b| b.id())
+}
+
+async fn bidang_kegiatan_tersimpan(
+    pool: &sqlx::MySqlPool,
+    id: u64,
+) -> Result<Option<i64>, ApiError> {
+    let row: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT CAST(bidang_id AS SIGNED) FROM tbl_kegiatan WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    Ok(row.flatten())
+}
+
+/// Penegakan bidang tulis kegiatan (apply sync SIPD per user): non-admin
+/// wajib ditugaskan bidang dan hanya menulis kegiatan bidangnya. Kegiatan
+/// belum terpetakan bidangnya hanya boleh ditulis admin, kecuali body
+/// membuktikan bidangnya (kode SIPD) dan bidang itu milik user.
+/// Mengembalikan bidang_id yang harus disimpan bila terpetakan.
+async fn guard_tulis_kegiatan(
+    pool: &sqlx::MySqlPool,
+    user_id: u64,
+    tersimpan: Option<i64>,
+    body: &Value,
+) -> Result<Option<i64>, ApiError> {
+    let access: BidangAccess = access_for(pool, user_id).await?;
+    if access.is_admin {
+        return Ok(bidang_dari_body(body).or(tersimpan));
+    }
+    access.require_assigned()?;
+    let tujuan = bidang_dari_body(body).or(tersimpan);
+    if !access.allows_id(tujuan) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Kegiatan ini berada di luar bidang Anda. Sync SIPD hanya untuk bidang yang ditugaskan kepada Anda.",
+        ));
+    }
+    Ok(tujuan)
+}
+
 /// Atribut untuk audit, dibaca dari DB supaya format `pagu` dan JSON sama dengan Laravel.
 pub(crate) async fn attributes<'e, E>(exec: E, id: u64) -> Result<Option<Map<String, Value>>, ApiError>
 where
@@ -277,7 +328,10 @@ pub async fn store(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let user = require_auth(&state, &headers).await?;
-    let input = validate(&body)?;
+    let mut input = validate(&body)?;
+    if let Some(bidang_id) = guard_tulis_kegiatan(&state.pool, user.user_id, None, &body).await? {
+        input.cols.push(("bidang_id".to_string(), Col::Int(bidang_id)));
+    }
     let url = format!("{}/api/kegiatan", state.app_url.trim_end_matches('/'));
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
@@ -330,7 +384,13 @@ pub async fn update(
     let before = attributes(&state.pool, id)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    let input = validate(&body)?;
+    let mut input = validate(&body)?;
+    let tersimpan = bidang_kegiatan_tersimpan(&state.pool, id).await?;
+    if let Some(bidang_id) = guard_tulis_kegiatan(&state.pool, user.user_id, tersimpan, &body).await? {
+        if tersimpan != Some(bidang_id) {
+            input.cols.push(("bidang_id".to_string(), Col::Int(bidang_id)));
+        }
+    }
     if input.cols.is_empty() {
         return respond(&state.pool, id).await;
     }
@@ -381,6 +441,8 @@ pub async fn destroy(
     let before = attributes(&state.pool, id)
         .await?
         .ok_or_else(ApiError::not_found)?;
+    let tersimpan = bidang_kegiatan_tersimpan(&state.pool, id).await?;
+    guard_tulis_kegiatan(&state.pool, user.user_id, tersimpan, &json!({})).await?;
     let url = format!("{}/api/kegiatan/{id}", state.app_url.trim_end_matches('/'));
     let mut tx = state.pool.begin().await.map_err(internal)?;
     sqlx::query("DELETE FROM tbl_kegiatan WHERE id = ?")
