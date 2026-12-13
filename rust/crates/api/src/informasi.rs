@@ -5,6 +5,8 @@
 //! - `GET /api/informasi`: pengguna biasa melihat yang terbit dan berada dalam rentang tampil. Admin melihat semua.
 //! - `GET /api/informasi/{id}`: sama dengan aturan daftar.
 //! - `POST /api/informasi`, `PUT /api/informasi/{id}`, `DELETE /api/informasi/{id}`: hanya admin.
+//! - `GET /api/public/informasi`: tanpa login, hanya yang terbit, `tampil_publik`, dan dalam
+//!   rentang tampil hari ini, untuk modal publik di halaman depan. Field aman saja.
 //!
 //! Penulisan tidak memakai prefix mutasi di `permission.rs`, jadi non-admin tetap ditolak oleh middleware.
 //! Pemeriksaan admin juga dilakukan di handler sebagai lapisan kedua.
@@ -37,7 +39,7 @@ const LIMIT_MAX: u32 = 200;
 /// Kategori yang dikenali frontend. Di luar daftar ini, nilai ditolak agar label tidak kacau.
 pub const KATEGORI: &[&str] = &["fitur-baru", "pemeliharaan", "pengumuman", "lainnya"];
 
-const SELECT_BARIS: &str = "SELECT id, judul, isi, kategori, terbit, \
+const SELECT_BARIS: &str = "SELECT id, judul, isi, kategori, terbit, tampil_publik, \
     DATE_FORMAT(tampil_dari, '%Y-%m-%d') AS tampil_dari, \
     DATE_FORMAT(tampil_sampai, '%Y-%m-%d') AS tampil_sampai, \
     created_by, \
@@ -52,6 +54,7 @@ pub struct Masukan {
     pub isi: String,
     pub kategori: String,
     pub terbit: bool,
+    pub tampil_publik: bool,
     pub tampil_dari: Option<NaiveDate>,
     pub tampil_sampai: Option<NaiveDate>,
 }
@@ -114,6 +117,15 @@ pub fn parse(body: &Value) -> Result<Masukan, ApiError> {
         }, |n| n != 0),
     };
 
+    let tampil_publik = match body.get("tampil_publik") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => as_int(v).map_or_else(|| {
+            errors.insert("tampil_publik".into(), vec!["Field tampil_publik harus berupa true atau false.".into()]);
+            false
+        }, |n| n != 0),
+    };
+
     let tampil_dari = tanggal_opsional(body, "tampil_dari", &mut errors);
     let tampil_sampai = tanggal_opsional(body, "tampil_sampai", &mut errors);
     if let (Some(dari), Some(sampai)) = (tampil_dari, tampil_sampai) {
@@ -125,17 +137,19 @@ pub fn parse(body: &Value) -> Result<Masukan, ApiError> {
     if !errors.is_empty() {
         return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
     }
-    Ok(Masukan { judul, isi, kategori, terbit, tampil_dari, tampil_sampai })
+    Ok(Masukan { judul, isi, kategori, terbit, tampil_publik, tampil_dari, tampil_sampai })
 }
 
 fn baris_json(r: &sqlx::mysql::MySqlRow) -> Result<Value, sqlx::Error> {
     let terbit: i8 = r.try_get("terbit")?;
+    let tampil_publik: i8 = r.try_get("tampil_publik")?;
     Ok(json!({
         "id": r.try_get::<u64, _>("id")?,
         "judul": r.try_get::<String, _>("judul")?,
         "isi": r.try_get::<String, _>("isi")?,
         "kategori": r.try_get::<String, _>("kategori")?,
         "terbit": terbit != 0,
+        "tampil_publik": tampil_publik != 0,
         "tampil_dari": r.try_get::<Option<String>, _>("tampil_dari")?,
         "tampil_sampai": r.try_get::<Option<String>, _>("tampil_sampai")?,
         "created_by": r.try_get::<Option<u64>, _>("created_by")?,
@@ -215,13 +229,14 @@ pub async fn store(
     let m = parse(&body)?;
 
     let hasil = sqlx::query(
-        "INSERT INTO informasi (judul, isi, kategori, terbit, tampil_dari, tampil_sampai, created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), NOW())",
+        "INSERT INTO informasi (judul, isi, kategori, terbit, tampil_publik, tampil_dari, tampil_sampai, created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())",
     )
     .bind(&m.judul)
     .bind(&m.isi)
     .bind(&m.kategori)
     .bind(m.terbit)
+    .bind(m.tampil_publik)
     .bind(m.tampil_dari)
     .bind(m.tampil_sampai)
     .bind(user.user_id)
@@ -256,13 +271,14 @@ pub async fn update(
     let m = parse(&body)?;
 
     sqlx::query(
-        "UPDATE informasi SET judul = ?, isi = ?, kategori = ?, terbit = ?, tampil_dari = ?, tampil_sampai = ?, updated_at = NOW() \
+        "UPDATE informasi SET judul = ?, isi = ?, kategori = ?, terbit = ?, tampil_publik = ?, tampil_dari = ?, tampil_sampai = ?, updated_at = NOW() \
          WHERE id = ?",
     )
     .bind(&m.judul)
     .bind(&m.isi)
     .bind(&m.kategori)
     .bind(m.terbit)
+    .bind(m.tampil_publik)
     .bind(m.tampil_dari)
     .bind(m.tampil_sampai)
     .bind(id)
@@ -280,6 +296,36 @@ pub async fn update(
             "actor_id": user.user_id,
         }))
         .await;
+    Ok(Json(json!({ "data": data })))
+}
+
+/// Informasi publik untuk modal halaman depan: tanpa login, hanya yang terbit,
+/// ditandai tampil_publik, dan dalam rentang tampil. Draft/internal tidak bocor,
+/// dan field penulis tidak ikut dikirim.
+pub async fn public_index(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let sql = format!(
+        "SELECT id, judul, isi, kategori, \
+         DATE_FORMAT(tampil_dari, '%Y-%m-%d') AS tampil_dari, \
+         DATE_FORMAT(tampil_sampai, '%Y-%m-%d') AS tampil_sampai, \
+         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at, \
+         DATE_FORMAT(updated_at, '%Y-%m-%dT%H:%i:%sZ') AS updated_at \
+         FROM informasi WHERE tampil_publik = 1 AND {FILTER_TAMPIL} \
+         ORDER BY COALESCE(tampil_dari, DATE(created_at)) DESC, id DESC LIMIT 20"
+    );
+    let rows = sqlx::query(&sql).fetch_all(&state.pool).await.map_err(internal)?;
+    let mut data = Vec::new();
+    for r in &rows {
+        data.push(json!({
+            "id": r.try_get::<u64, _>("id").map_err(internal)?,
+            "judul": r.try_get::<String, _>("judul").map_err(internal)?,
+            "isi": r.try_get::<String, _>("isi").map_err(internal)?,
+            "kategori": r.try_get::<String, _>("kategori").map_err(internal)?,
+            "tampil_dari": r.try_get::<Option<String>, _>("tampil_dari").map_err(internal)?,
+            "tampil_sampai": r.try_get::<Option<String>, _>("tampil_sampai").map_err(internal)?,
+            "created_at": r.try_get::<Option<String>, _>("created_at").map_err(internal)?,
+            "updated_at": r.try_get::<Option<String>, _>("updated_at").map_err(internal)?,
+        }));
+    }
     Ok(Json(json!({ "data": data })))
 }
 
@@ -324,6 +370,7 @@ mod tests {
         let m = parse(&valid()).unwrap();
         assert_eq!(m.kategori, "pengumuman");
         assert!(m.terbit);
+        assert!(!m.tampil_publik);
         assert_eq!(m.tampil_dari, None);
     }
 
@@ -351,6 +398,13 @@ mod tests {
         body["tampil_sampai"] = json!("2026-10-10");
         let errors = parse(&body).unwrap_err().errors.unwrap();
         assert!(errors.contains_key("tampil_sampai"));
+    }
+
+    #[test]
+    fn terima_tampil_publik_true() {
+        let mut body = valid();
+        body["tampil_publik"] = json!(true);
+        assert!(parse(&body).unwrap().tampil_publik);
     }
 
     #[test]
