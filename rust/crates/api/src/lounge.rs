@@ -2,7 +2,7 @@
 //! Terpisah dari posting lapangan (`/api/lapangan-post`), yang wajib terikat paket pekerjaan
 //! dan ter-filter ruang lingkup akses. Story Lounge bebas konteks dan terlihat semua pengguna.
 //!
-//! - Story: `GET` (feed terbaru), `POST` (multipart, gambar wajib), `DELETE /{id}` (pemilik/admin).
+//! - Story: `GET` (feed terbaru), `POST` (multipart, teks dan/atau satu lampiran gambar/dokumen), `DELETE /{id}` (pemilik/admin).
 //! - Like: `POST /api/lounge/like` toggle untuk story Lounge dan pengumuman (`informasi`).
 //! - Komentar: `GET`/`POST /api/lounge/comment`, `DELETE /api/lounge/comment/{id}` (pemilik/admin).
 //! - Hitungan: `GET /api/lounge/counts` untuk like/komentar sekumpulan id (dipakai pengumuman,
@@ -58,6 +58,38 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 
 fn unprocessable(message: &str) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
+/// Lampiran cerita: satu gambar atau satu dokumen umum. Daftar putih ekstensi
+/// (bukan `image/*` bebas): SVG/HTML/skrip/eksekutabel sengaja ditolak karena
+/// berkas disajikan dari disk publik. `None` berarti tipe tidak diterima.
+fn lampiran_mime(nama: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(nama)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "zip" => "application/zip",
+        _ => return None,
+    })
 }
 
 /// Teks dipangkas, kosong dibuang, dan dibatasi `maks` karakter.
@@ -209,10 +241,37 @@ async fn story_to_json(
 ) -> Result<Value, ApiError> {
     let id: i64 = r.try_get("id").map_err(internal)?;
     let base = app_url.trim_end_matches('/');
-    let foto_url = media::first_media(pool, STORY_MODEL, id as u64, STORY_COLLECTION)
+    let media_pertama = media::first_media(pool, STORY_MODEL, id as u64, STORY_COLLECTION)
         .await
-        .map_err(internal)?
-        .map(|m| format!("{base}/storage/{}/{}", m.id, m.file_name));
+        .map_err(internal)?;
+    // `foto_url` dipertahankan untuk klien lama dan hanya terisi untuk gambar;
+    // `lampiran` membawa jenis/nama/ukuran agar dokumen tampil sebagai kartu berkas.
+    let (foto_url, lampiran) = match &media_pertama {
+        Some(m) => {
+            let url = format!("{base}/storage/{}/{}", m.id, m.file_name);
+            let gambar = m.mime_type.starts_with("image/");
+            let ext = std::path::Path::new(&m.file_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
+            let nama = if ext.is_empty() {
+                m.name.clone()
+            } else {
+                format!("{}.{ext}", m.name)
+            };
+            (
+                gambar.then(|| url.clone()),
+                Some(json!({
+                    "url": url,
+                    "nama": nama,
+                    "mime": m.mime_type,
+                    "ukuran": m.size,
+                    "jenis": if gambar { "gambar" } else { "dokumen" },
+                })),
+            )
+        }
+        None => (None, None),
+    };
     let created: Option<chrono::DateTime<chrono::Utc>> =
         r.try_get("created_at").map_err(internal)?;
     Ok(json!({
@@ -222,6 +281,7 @@ async fn story_to_json(
         "user_avatar": r.try_get::<Option<String>, _>("user_avatar").map_err(internal)?,
         "caption": r.try_get::<Option<String>, _>("caption").map_err(internal)?,
         "foto_url": foto_url,
+        "lampiran": lampiran,
         "likes_count": r.try_get::<i64, _>("likes_count").map_err(internal)?,
         "comments_count": r.try_get::<i64, _>("comments_count").map_err(internal)?,
         "liked_by_me": r.try_get::<i64, _>("liked_by_me").map_err(internal)? == 1,
@@ -404,7 +464,9 @@ pub async fn index(
     .into_response())
 }
 
-/// `POST /api/lounge/story` (multipart): `file` (gambar), `caption` opsional.
+/// `POST /api/lounge/story` (multipart): `caption` (teks, maks 500) dan/atau
+/// `file` (satu lampiran gambar/dokumen dari daftar putih `lampiran_mime`,
+/// body maks `BODY_LIMIT`) — minimal salah satu terisi, seperti composer utas.
 /// Semua pengguna login boleh posting.
 pub async fn store(
     State(state): State<AppState>,
@@ -445,11 +507,19 @@ pub async fn store(
         }
     }
 
-    let upload = berkas.ok_or_else(|| unprocessable("Foto wajib diunggah."))?;
-    // mime_for_name mengenali daftar ekstensi tetap (lihat media.rs); hanya gambar yang diterima.
-    if !media::mime_for_name(&upload.original_name).starts_with("image/") {
-        return Err(unprocessable("Berkas harus berupa gambar."));
+    if berkas.is_none() && caption.is_none() {
+        return Err(unprocessable(
+            "Tulis cerita atau unggah lampiran terlebih dahulu.",
+        ));
     }
+    let mime = match &berkas {
+        Some(upload) => Some(lampiran_mime(&upload.original_name).ok_or_else(|| {
+            unprocessable(
+                "Tipe berkas tidak didukung. Gunakan gambar (JPG, PNG, GIF, WEBP) atau dokumen (PDF, Word, Excel, PowerPoint, TXT, CSV, ZIP).",
+            )
+        })?),
+        None => None,
+    };
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let id = sqlx::query(
@@ -462,18 +532,17 @@ pub async fn store(
     .map_err(internal)?
     .last_insert_id() as i64;
 
-    let stored = media::attach(
-        &mut tx,
-        STORY_MODEL,
-        id as u64,
-        STORY_COLLECTION,
-        &upload,
-        media::mime_for_name(&upload.original_name),
-        false,
-    )
-    .await?;
+    let stored = match (&berkas, mime) {
+        (Some(upload), Some(mime)) => Some(
+            media::attach(&mut tx, STORY_MODEL, id as u64, STORY_COLLECTION, upload, mime, false)
+                .await?,
+        ),
+        _ => None,
+    };
     if let Err(e) = tx.commit().await {
-        media::remove_dirs(&[stored.dir]).await;
+        if let Some(stored) = stored {
+            media::remove_dirs(&[stored.dir]).await;
+        }
         return Err(internal(e));
     }
 
