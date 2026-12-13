@@ -31,6 +31,7 @@ use shared::ApiError;
 use sqlx::{mysql::MySqlArguments, MySql, MySqlPool, Row};
 
 use crate::{
+    bidang::{access_for, BidangAccess},
     changes::{self, Target},
     crypt,
     format::iso8601_utc,
@@ -53,6 +54,37 @@ pub(crate) const JSON_ACCEPT: &str = "application/json, text/javascript, */*; q=
 pub(crate) const PAGE_ACCEPT: &str = "text/html,application/xhtml+xml,application/pdf,*/*;q=0.8";
 const EXPIRED_MSG: &str = "Session SPSE expired. Login ulang di SPSE lalu kirim cookie lagi.";
 const NO_SESSION_MSG: &str = "Session SPSE tidak aktif. Login ulang di SPSE.";
+
+/// Sync SPSE per user: session, run, dan staging sudah terikat `user_id`;
+/// tambahan penegakan bidang — non-admin wajib punya penugasan bidang dan
+/// hanya boleh mencocokkan/meng-apply pekerjaan bidangnya. Admin semua.
+async fn require_sync_access(pool: &MySqlPool, user_id: u64) -> Result<BidangAccess, ApiError> {
+    let access = access_for(pool, user_id).await?;
+    access.require_assigned()?;
+    Ok(access)
+}
+
+async fn pekerjaan_bidang_id(pool: &MySqlPool, pekerjaan_id: i64) -> Result<Option<i64>, ApiError> {
+    let row: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT CAST(bidang_id AS SIGNED) FROM tbl_pekerjaan WHERE id = ?",
+    )
+    .bind(pekerjaan_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    Ok(row.flatten())
+}
+
+async fn kegiatan_bidang_id(pool: &MySqlPool, kegiatan_id: i64) -> Result<Option<i64>, ApiError> {
+    let row: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT CAST(bidang_id AS SIGNED) FROM tbl_kegiatan WHERE id = ?",
+    )
+    .bind(kegiatan_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    Ok(row.flatten())
+}
 
 /// Sumber sinkron: jenis paket, endpoint DataTables, dan path referer (urutan sama dengan Laravel).
 const SOURCES: [(&str, &str, &str); 2] = [
@@ -1046,20 +1078,31 @@ pub async fn revoke_session(
 /// Daftar pekerjaan untuk pencocokan nama, dimuat sekali per sinkron.
 struct PekerjaanIndex {
     loaded: Option<Vec<(i64, String)>>,
+    access: BidangAccess,
 }
 
 impl PekerjaanIndex {
-    fn new() -> Self {
-        Self { loaded: None }
+    fn new(access: BidangAccess) -> Self {
+        Self {
+            loaded: None,
+            access,
+        }
     }
 
     async fn all(&mut self, pool: &MySqlPool) -> Result<&[(i64, String)], sqlx::Error> {
         if self.loaded.is_none() {
-            let rows = sqlx::query(
-                "SELECT CAST(id AS SIGNED) AS id, nama_paket FROM tbl_pekerjaan ORDER BY id",
-            )
-            .fetch_all(pool)
-            .await?;
+            // Pencocokan nama hanya ke pekerjaan bidang user (admin: semua).
+            let (filter, binds) = self.access.sql_filter("bidang_id");
+            let sql = format!(
+                "SELECT CAST(id AS SIGNED) AS id, nama_paket FROM tbl_pekerjaan WHERE 1 = 1{filter} ORDER BY id"
+            );
+            let mut query = sqlx::query(&sql);
+            for bind in binds {
+                if let crate::dashboard::Bind::Int(n) = bind {
+                    query = query.bind(n);
+                }
+            }
+            let rows = query.fetch_all(pool).await?;
             let mut list = Vec::with_capacity(rows.len());
             for r in rows {
                 let nama: Option<String> = r.try_get("nama_paket")?;
@@ -1139,11 +1182,22 @@ async fn match_staging(
         .transpose()?;
         if let Some((kid, legacy)) = kontrak {
             let pid = pekerjaan_for_kontrak(pool, kid, legacy).await?;
-            return Ok(MatchOutcome {
-                status: "exact_kode_paket",
-                pekerjaan_id: pid,
-                kontrak_id: Some(kid),
-            });
+            // Kontrak bidang lain tidak dicocokkan ke staging user ini.
+            let diizinkan = match pid {
+                Some(pid) => index
+                    .access
+                    .allows_id(pekerjaan_bidang_id(pool, pid).await.map_err(|e| {
+                        sqlx::Error::Protocol(e.message)
+                    })?),
+                None => index.access.is_admin,
+            };
+            if diizinkan {
+                return Ok(MatchOutcome {
+                    status: "exact_kode_paket",
+                    pekerjaan_id: pid,
+                    kontrak_id: Some(kid),
+                });
+            }
         }
     }
 
@@ -1185,6 +1239,7 @@ async fn run_sync(
     s: &Session,
     user_id: u64,
     page_length: u64,
+    access: BidangAccess,
 ) -> Result<i64, ApiError> {
     let run_id = sqlx::query(
         "INSERT INTO tbl_procurement_sync_runs (user_id, status, item_count, matched_count, started_at) \
@@ -1196,7 +1251,7 @@ async fn run_sync(
     .map_err(internal)?
     .last_insert_id() as i64;
 
-    let mut index = PekerjaanIndex::new();
+    let mut index = PekerjaanIndex::new(access);
     let mut total_items: i64 = 0;
     let mut matched_count: i64 = 0;
     let mut errors: Vec<String> = Vec::new();
@@ -1340,6 +1395,7 @@ pub async fn sync(
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
+    let access = require_sync_access(&state.pool, user.user_id).await?;
     let session = require_session(&state.pool, user.user_id).await?;
 
     let input = json_object(&body);
@@ -1350,7 +1406,7 @@ pub async fn sync(
     };
     errors.finish()?;
 
-    let run_id = run_sync(&state.pool, &session, user.user_id, page_length as u64).await?;
+    let run_id = run_sync(&state.pool, &session, user.user_id, page_length as u64, access).await?;
     let run = format_run_row(&state.pool, run_id).await?;
     Ok(Json(json!({ "message": "Sync SPSE selesai.", "run": run })).into_response())
 }
@@ -1999,6 +2055,7 @@ pub async fn apply_staging(
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
     let pool = &state.pool;
+    let access = require_sync_access(pool, user.user_id).await?;
     let mut errors = Errors::default();
     let ids = staging_ids(pool, &body, None, &mut errors).await?;
     let overwrite = match body.get("overwrite") {
@@ -2022,6 +2079,20 @@ pub async fn apply_staging(
         if match_status == "unmatched" && matched_pekerjaan.is_none() {
             skipped += 1;
             results.push(json!({ "id": id, "status": "skipped", "reason": "unmatched" }));
+            continue;
+        }
+
+        // Apply hanya ke pekerjaan bidang user (admin: semua, termasuk
+        // pekerjaan belum terpetakan bidangnya).
+        if let Some(pid) = matched_pekerjaan {
+            if !access.allows_id(pekerjaan_bidang_id(pool, pid).await?) {
+                skipped += 1;
+                results.push(json!({ "id": id, "status": "skipped", "reason": "di_luar_bidang" }));
+                continue;
+            }
+        } else if !access.is_admin {
+            skipped += 1;
+            results.push(json!({ "id": id, "status": "skipped", "reason": "di_luar_bidang" }));
             continue;
         }
 
@@ -2117,6 +2188,14 @@ pub async fn map_staging(
         return Err(ApiError::not_found());
     }
 
+    let access = require_sync_access(pool, user.user_id).await?;
+    if !access.allows_id(pekerjaan_bidang_id(pool, pekerjaan_id).await?) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Pekerjaan tujuan berada di luar bidang Anda.",
+        ));
+    }
+
     let kontrak_id = kontrak_for_pekerjaan(pool, pekerjaan_id).await.map_err(internal)?;
     sqlx::query(
         "UPDATE tbl_procurement_staging_paket SET matched_pekerjaan_id = ?, matched_kontrak_id = ?, match_status = 'manual_map' WHERE id = ?",
@@ -2188,6 +2267,24 @@ pub async fn promote_staging(
     };
     errors.finish()?;
 
+    let access = require_sync_access(pool, user.user_id).await?;
+    // Bidang draft hasil promote: bidang kegiatan tujuan, atau satu-satunya
+    // bidang user. Kegiatan di luar bidang user ditolak.
+    let bidang_draft: Option<i64> = match kegiatan_id {
+        Some(kid) => {
+            let bidang_id = kegiatan_bidang_id(pool, kid).await?;
+            if !access.allows_id(bidang_id) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Kegiatan tujuan berada di luar bidang Anda.",
+                ));
+            }
+            bidang_id
+        }
+        None if access.bidangs.len() == 1 => Some(access.bidangs[0].id as i64),
+        None => None,
+    };
+
     let items = owned_staging_for_ids(pool, user.user_id, &ids).await?;
     let url = full_url(&state, "/api/procurement/spse/staging/promote-draft");
     let mut created = 0;
@@ -2196,7 +2293,7 @@ pub async fn promote_staging(
 
     for item in &items {
         let id: i64 = item.try_get("id").map_err(internal)?;
-        let outcome = promote_one(pool, &headers, user.user_id, item, kegiatan_id, is_konsultan, &url).await;
+        let outcome = promote_one(pool, &headers, user.user_id, item, kegiatan_id, bidang_draft, is_konsultan, &url).await;
         match outcome {
             Ok(Promoted::Created {
                 pekerjaan_id,
@@ -2258,6 +2355,7 @@ async fn promote_one(
     actor: u64,
     item: &sqlx::mysql::MySqlRow,
     kegiatan_id: Option<i64>,
+    bidang_id: Option<i64>,
     is_konsultan: bool,
     url: &str,
 ) -> Result<Promoted, ApiError> {
@@ -2290,11 +2388,12 @@ async fn promote_one(
     let mut tx = pool.begin().await.map_err(internal)?;
 
     let pekerjaan_id = sqlx::query(
-        "INSERT INTO tbl_pekerjaan (nama_paket, kode_rekening, kegiatan_id, pagu, is_konsultan, kecamatan_id, desa_id, created_at, updated_at) \
-         VALUES (?, NULL, ?, ?, ?, NULL, NULL, NOW(), NOW())",
+        "INSERT INTO tbl_pekerjaan (nama_paket, kode_rekening, kegiatan_id, bidang_id, pagu, is_konsultan, kecamatan_id, desa_id, created_at, updated_at) \
+         VALUES (?, NULL, ?, ?, ?, ?, NULL, NULL, NOW(), NOW())",
     )
     .bind(&nama_pekerjaan)
     .bind(kegiatan_id)
+    .bind(bidang_id)
     .bind(pagu)
     .bind(is_konsultan)
     .execute(&mut *tx)
