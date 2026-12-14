@@ -84,6 +84,9 @@ pub fn item_rab_value(volume: f64, harga_satuan: f64) -> f64 {
 }
 
 /// `summarize()`: `content` adalah JSON `tbl_progress.content`.
+/// Toleransi selisih jumlah bobot yang dianggap drift pembulatan (bukan bobot parsial).
+const BOBOT_DRIFT_TOLERANCE: f64 = 0.5;
+
 pub fn summarize(content: Option<&Value>) -> Metrics {
     let zero = Metrics {
         progress_total: 0.0,
@@ -119,6 +122,9 @@ pub fn summarize(content: Option<&Value>) -> Metrics {
 
     let mut progress_total = 0.0;
     let mut progress_rencana = 0.0;
+    // Jumlah bobot yang benar-benar dipakai baris ini (bisa < 100 untuk data lama yang bobotnya
+    // tersimpan 2 desimal). Dipakai untuk normalisasi di bawah.
+    let mut sum_bobot = 0.0;
     for item in &items {
         let target = php_float(item.get("target_volume").unwrap_or(&Value::Null));
         let item_rab = rab_of(item);
@@ -147,6 +153,7 @@ pub fn summarize(content: Option<&Value>) -> Metrics {
         } else {
             0.0
         };
+        sum_bobot += bobot;
         progress_total += pct_real * bobot / 100.0;
         let pct_rencana = if target > 0.0 {
             total_rencana / target * 100.0
@@ -156,8 +163,16 @@ pub fn summarize(content: Option<&Value>) -> Metrics {
         progress_rencana += pct_rencana * bobot / 100.0;
     }
 
-    let progress_total = round2(progress_total);
-    let progress_rencana = round2(progress_rencana);
+    // Pembulatan bobot per item tidak saling meniadakan (37 item bisa menyisakan 0,02 poin), jadi
+    // tanpa normalisasi capaian penuh terbaca 99,98%. Normalisasi hanya dipakai bila jumlah bobot
+    // memang mendekati 100; baris lama dengan bobot parsial (mis. hanya 25) tetap dihitung apa adanya.
+    let scale = if sum_bobot > 0.0 && (sum_bobot - 100.0).abs() <= BOBOT_DRIFT_TOLERANCE {
+        100.0 / sum_bobot
+    } else {
+        1.0
+    };
+    let progress_total = round2(progress_total * scale);
+    let progress_rencana = round2(progress_rencana * scale);
     Metrics {
         progress_total,
         progress_rencana,
@@ -225,6 +240,30 @@ mod tests {
         });
         let m = summarize(Some(&content));
         assert_eq!(m.progress_total, 50.0);
+    }
+
+    #[test]
+    fn rounds_bobot_drift_up_to_full_progress() {
+        // Tanpa harga: bobot tersimpan 42,82 + 57,16 = 99,98 (drift pembulatan RAB).
+        // Keduanya selesai → total harus 100, bukan 99,98.
+        let content = json!({
+            "items": [
+                { "target_volume": 1, "harga_satuan": 0, "bobot": "42.82", "weekly_data": { "1": { "realisasi": 1 } } },
+                { "target_volume": 1, "harga_satuan": 0, "bobot": "57.16", "weekly_data": { "1": { "realisasi": 1 } } }
+            ]
+        });
+        assert_eq!(summarize(Some(&content)).progress_total, 100.0);
+    }
+
+    #[test]
+    fn keeps_partial_bobot_semantics() {
+        // Bobot parsial (jumlah 25) bukan drift: jangan diskalakan.
+        let content = json!({
+            "items": [
+                { "target_volume": 4, "harga_satuan": 0, "bobot": "25", "weekly_data": { "1": { "realisasi": 2 } } }
+            ]
+        });
+        assert_eq!(summarize(Some(&content)).progress_total, 12.5);
     }
 
     #[test]
