@@ -144,10 +144,6 @@ pub fn classify_sanitasi_komponen(komponen: &str) -> Option<&'static str> {
     None
 }
 
-pub fn is_sanitasi_komponen(komponen: &str) -> bool {
-    classify_sanitasi_komponen(komponen).is_some()
-}
-
 /// `spmJenisListForOutputType`: jenis SPM yang cocok untuk satu tipe output.
 pub fn spm_jenis_list_for_output_type(output_type: Option<&str>) -> &'static [&'static str] {
     match output_type {

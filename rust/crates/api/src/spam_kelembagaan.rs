@@ -1,7 +1,7 @@
 //! `/api/spam-kelembagaan`: port `SpamKelembagaanShareController` untuk rute admin (`auth:sanctum`).
 //! Mencakup share link (daftar, buat, ubah, nonaktifkan) dan usulan (daftar, detail, setujui, tolak).
 //!
-//! Form publik `/api/public/spam-kelembagaan/form/{token}` belum dipindah dan tetap di Laravel.
+//! Form publik `/api/public/spam-kelembagaan/form/{token}` ada di modul `public_routes`.
 //!
 //! Akses: handler hanya memastikan login. Mutasi oleh non-admin ditolak 403 oleh middleware route
 //! permission global (`route_permission::check`), sama dengan `CheckRoutePermission` di Laravel, karena

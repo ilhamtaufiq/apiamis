@@ -14,7 +14,7 @@
 //! - total progres memakai `bobot` dari data, seperti `calculateProgressTotal` di PHP. Ringkasan
 //!   `progress_metrics` (bobot berbasis RAB) sengaja tidak dipakai;
 //! - urutan assignment diurutkan `users.name`, lalu `user_id`, `pekerjaan_id` agar stabil saat nama sama;
-//! - kirim email (`send_email`) belum dipindah, jadi rute `broadcast-reminders` tidak ada di sini.
+//! - kirim email pengingat ada di rute `broadcast-reminders` (modul `user_pekerjaan_broadcast`).
 
 use std::collections::HashMap;
 
