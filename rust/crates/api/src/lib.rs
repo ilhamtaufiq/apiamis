@@ -39,6 +39,7 @@ pub mod desa_profile;
 pub mod raw_model;
 pub mod desa_population;
 pub mod rab_analisa;
+pub mod rab_ekstrak_pdf;
 pub mod desa_write;
 pub mod bmd_data;
 pub mod suket_data;
@@ -262,6 +263,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/desa", get(desa::index))
         .route("/api/rab/analisa", post(rab_analisa::analisa_rab).layer(rab_analisa::body_limit()))
+        .route(
+            "/api/rab/ekstrak-pdf",
+            post(rab_ekstrak_pdf::ekstrak_pdf).layer(rab_ekstrak_pdf::body_limit()),
+        )
         .route("/api/desa", post(desa_write::store))
         .route(
             "/api/desa/{id}",
