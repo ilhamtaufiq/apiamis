@@ -93,6 +93,7 @@ pub mod pekerjaan_download;
 pub mod pekerjaan_import;
 pub mod menu_permissions;
 pub mod peripaan;
+pub mod ocr;
 pub mod plus;
 pub mod plus_kontrak;
 pub mod plus_catatan;
@@ -405,6 +406,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route(
             "/api/survey-lokasi/{id}/verifikasi",
             post(survey_lokasi::verifikasi).layer(DefaultBodyLimit::max(foto::BODY_LIMIT)),
+        )
+        .route(
+            "/api/ocr/ekstrak",
+            post(ocr::ekstrak).layer(DefaultBodyLimit::max(ocr::BODY_LIMIT)),
         )
         .route(
             "/api/survey-lokasi/{id}/foto",
