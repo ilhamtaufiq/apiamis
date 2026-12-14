@@ -95,6 +95,7 @@ pub mod menu_permissions;
 pub mod peripaan;
 pub mod plus;
 pub mod plus_kontrak;
+pub mod plus_catatan;
 pub mod bidang;
 pub mod peripaan_kml;
 pub mod api_keys_admin;
@@ -1164,6 +1165,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route("/api/dashboard/stats", get(dashboard::stats))
         .route("/api/plus/ringkasan", get(plus::ringkasan))
         .route("/api/plus/pekerjaan/{id}", get(plus::pekerjaan_detail))
+        .route(
+            "/api/plus/pekerjaan/{id}/catatan",
+            get(plus_catatan::index).post(plus_catatan::store),
+        )
         .route("/api/plus/kontrak", get(plus_kontrak::index))
         .route(
             "/api/users/{id}/bidangs",
