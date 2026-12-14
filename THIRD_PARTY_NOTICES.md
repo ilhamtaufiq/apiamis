@@ -29,6 +29,7 @@ _Tidak ada._
 | image | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
 | lettre | 0.11.23 | MIT | https://github.com/lettre/lettre |
 | md-5 | 0.10.6 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
+| prasasti | 0.1.1 | MIT OR Apache-2.0 | https://github.com/zakiego/prasasti |
 | pulldown-cmark | 0.13.4 | MIT | https://github.com/raphlinus/pulldown-cmark |
 | quick-xml | 0.41.0 | MIT | https://github.com/tafia/quick-xml |
 | rand | 0.8.8 | MIT OR Apache-2.0 | https://github.com/rust-random/rand |

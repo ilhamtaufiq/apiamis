@@ -38,6 +38,7 @@ md-5 = "0.10"
 futures-util = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 tantivy = "0.22"
+prasasti = { version = "0.1.1", default-features = false, features = ["pdf"] }
 
 [dev-dependencies]
 tower.workspace = true
