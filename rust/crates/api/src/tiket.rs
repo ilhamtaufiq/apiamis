@@ -1,7 +1,7 @@
 //! `GET /api/tiket` dan `GET /api/tiket/{id}`, setara `TiketController@index` dan `show`
 //! dengan `TiketResource`. Relasi yang dimuat: `user`, `pekerjaan`, dan `comments.user`.
 //!
-//! Hanya GET. Tulis (store, update, destroy, bulk-update, komentar) belum dipindah.
+//! Tulis (store, update, destroy, bulk-update, komentar) ada di modul `tiket_write`.
 
 use std::collections::HashMap;
 

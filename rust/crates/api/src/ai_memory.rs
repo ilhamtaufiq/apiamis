@@ -311,22 +311,6 @@ pub async fn sinkron(pool: &MySqlPool, user_id: u64) -> Result<Vec<Line>, ApiErr
     Ok(view)
 }
 
-/// View sebagai teks untuk model: satu baris per garis, `mulai+panjang|ringkasan`.
-pub async fn render(pool: &MySqlPool, user_id: u64, view: &[Line]) -> Result<String, ApiError> {
-    let teks = nodes_for(pool, user_id, view).await?;
-    let mut baris = Vec::with_capacity(view.len());
-    for &(l, i) in view {
-        let mulai = i << l;
-        let panjang = 1u64 << l;
-        let ringkas = teks
-            .get(&(l, i))
-            .map(|t| t.replace('\n', " "))
-            .unwrap_or_else(|| PLACEHOLDER.to_string());
-        baris.push(format!("{mulai}+{panjang}|{ringkas}"));
-    }
-    Ok(format!("<chat>\n{}\n</chat>", baris.join("\n")))
-}
-
 /// Pemanggilan ringkasan memakai model murah bila `AI_COMPACT_MODEL` diset.
 fn cfg_ringkas(cfg: &AiConfig) -> AiConfig {
     ai::compact_config(cfg)

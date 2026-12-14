@@ -1,8 +1,8 @@
 //! `/api/kontrak`: port `KontrakController` (daftar, store, show, update, destroy, dan daftar per
 //! pekerjaan, kegiatan, dan penyedia) serta resource addendum yang dimuat di detail kontrak.
 //!
-//! Belum dipindah (tetap di Laravel): ekspor (`export`, `export-all-covers`, `export-cover`, `export-bap`,
-//! `bap-context`, `import`, `import/template`, `export/excel`), dan rute `kontrak-addendums` (step 2).
+//! Ekspor/impor ada di modul `kontrak_document` dan `kontrak_xlsx`; rute `kontrak-addendums`
+//! ada di modul `kontrak_addendum`.
 //!
 //! Pembatasan per pekerjaan (T36) belum diterapkan pada kontrak; ini mengikuti Laravel yang tidak membatasi
 //! baca kontrak per pekerjaan (lihat T36).

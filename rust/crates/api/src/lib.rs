@@ -293,7 +293,6 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/kegiatan-role/{id}", delete(kegiatan_role_write::destroy))
         // User-pekerjaan (UserPekerjaanController). Rute statis didaftarkan terpisah dari `{id}`.
-        // `broadcast-reminders` belum dipindah (butuh render email).
         .route(
             "/api/user-pekerjaan",
             get(user_pekerjaan::index).post(user_pekerjaan::store),
@@ -465,7 +464,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
             get(skp_bukti::index).post(skp_bukti::upload).layer(DefaultBodyLimit::max(skp_bukti::BODY_LIMIT)),
         )
         .route("/api/skp/bukti/foto/{media_id}", delete(skp_bukti::delete_foto))
-        // Unit SPAM (SpamUnitController). `POST /api/spam-units/import` belum dipindah.
+        // Unit SPAM (SpamUnitController), termasuk impor.
         .route(
             "/api/spam-units/import",
             post(spam_import::import).layer(DefaultBodyLimit::max(spam_import::BODY_LIMIT)),
