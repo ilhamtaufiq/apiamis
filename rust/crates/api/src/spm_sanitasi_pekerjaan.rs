@@ -1438,7 +1438,7 @@ pub async fn mck_pekerjaan(
     let unlinked = spm_sanitasi::input(&q, "unlinked_only")
         .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "on" | "yes"))
         .unwrap_or(false);
-    let per_page = spm_sanitasi::int_or(&q, "per_page", 15).max(1) as u64;
+    let per_page = crate::pagination::cap_per_page(spm_sanitasi::int_or(&q, "per_page", 15).max(1) as u64);
     let page = spm_sanitasi::int_or(&q, "page", 1).max(1) as u64;
 
     let filter = PkjFilter {

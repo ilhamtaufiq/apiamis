@@ -311,11 +311,11 @@ pub async fn index(
     // (`last_page` 1). Nilai `per_page` di respons tetap negatif, lihat di bawah.
     let per_page = match per {
         0 => pagination::DEFAULT_PER_PAGE,
-        p if p < 0 => total.max(1) as u64,
-        p => p as u64,
+        p if p < 0 => (total.max(1) as u64).min(pagination::MAX_ALL_ROWS),
+        p => pagination::cap_per_page(p as u64),
     };
     let limit = if per < 0 {
-        String::new()
+        format!(" LIMIT {per_page}")
     } else {
         format!(" LIMIT {per_page} OFFSET {}", (page - 1) * per_page)
     };

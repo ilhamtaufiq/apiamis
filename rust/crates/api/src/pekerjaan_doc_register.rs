@@ -694,7 +694,13 @@ pub async fn index(
         .map_or(PER_PAGE_DEFAULT, |v| php_int(v));
 
     if per == -1 {
-        let rows = fetch_rows(pool, &where_sql, &binds, None).await?;
+        let rows = fetch_rows(
+            pool,
+            &where_sql,
+            &binds,
+            Some((crate::pagination::MAX_ALL_ROWS, 0)),
+        )
+        .await?;
         let total = rows.len();
         let mut data = Vec::with_capacity(total);
         for (_, attrs) in rows {
@@ -708,7 +714,13 @@ pub async fn index(
     }
 
     // `paginate($perPage)`: nilai falsy (0) memakai `Model::$perPage`. Laravel tidak gagal di sini.
-    let per_page: i64 = if per == 0 { PER_PAGE_MODEL } else { per };
+    let per_page: i64 = if per == 0 {
+        PER_PAGE_MODEL
+    } else if per > 0 {
+        per.min(crate::pagination::MAX_PER_PAGE as i64)
+    } else {
+        per
+    };
     let page: i64 = query
         .get("page")
         .and_then(|v| v.trim().parse::<i64>().ok())
@@ -728,7 +740,13 @@ pub async fn index(
         )
         .await?
     } else {
-        fetch_rows(pool, &where_sql, &binds, None).await?
+        fetch_rows(
+            pool,
+            &where_sql,
+            &binds,
+            Some((crate::pagination::MAX_ALL_ROWS, 0)),
+        )
+        .await?
     };
     let page_ids: Vec<i64> = page_rows.iter().map(|(id, _)| *id).collect();
     let mut items = Vec::with_capacity(page_rows.len());

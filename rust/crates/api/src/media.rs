@@ -81,6 +81,246 @@ pub struct Stored {
     pub dir: PathBuf,
 }
 
+/// Ekstensi yang boleh tersimpan di disk publik. Berkas disajikan langsung
+/// dari `/storage`, jadi ekstensi aktif (html, svg, js, php, exe, sh, dan
+/// sejenisnya) tidak pernah boleh lolos dari nama klien. SVG/ICO hanya untuk
+/// logo/favicon app-settings yang memang divalidasi di handler-nya.
+const ALLOWED_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "pdf", "doc", "docx", "xls", "xlsx", "ppt",
+    "pptx", "odt", "ods", "odp", "rtf", "txt", "csv", "zip", "rar", "7z", "kml", "kmz", "mp4",
+    "webm", "mov", "ogg", "mp3", "wav", "m4a", "dwg", "bin", "json", "md", "heic", "heif",
+    "avif", "tif", "tiff", "opus",
+];
+
+/// Ekstensi berbasis ZIP: isi tidak bisa dibedakan satu sama lain dari magic
+/// bytes saja, jadi ekstensi klaim dipertahankan bila termasuk kelompok ini.
+const ZIP_FAMILY: &[&str] = &["zip", "docx", "xlsx", "pptx", "odt", "ods", "odp", "kmz"];
+
+/// Ekstensi OLE (Office lama): sama, klaim dipertahankan dalam kelompoknya.
+const OLE_FAMILY: &[&str] = &["doc", "xls", "ppt"];
+
+fn mime_for_extension(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "txt" => "text/plain",
+        "csv" => "text/csv",
+        "zip" | "kmz" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "kml" => "application/vnd.google-earth.kml+xml",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ogg" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "dwg" => "image/vnd.dwg",
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "opus" => "audio/opus",
+        _ => "application/octet-stream",
+    }
+}
+
+enum Sniffed {
+    /// Tipe pasti dari isi: (ekstensi, mime).
+    Exact(&'static str, &'static str),
+    Zip,
+    Ole,
+    /// Konten aktif (HTML/SVG/skrip) yang tidak boleh tersimpan apa adanya.
+    Active,
+    Unknown,
+}
+
+fn sniff(bytes: &[u8]) -> Sniffed {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Sniffed::Exact("jpg", "image/jpeg");
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Sniffed::Exact("png", "image/png");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Sniffed::Exact("gif", "image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Sniffed::Exact("webp", "image/webp");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Sniffed::Exact("wav", "audio/wav");
+    }
+    if bytes.starts_with(b"BM") && bytes.len() > 26 {
+        return Sniffed::Exact("bmp", "image/bmp");
+    }
+    if bytes.starts_with(&[0, 0, 1, 0]) {
+        return Sniffed::Exact("ico", "image/x-icon");
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return Sniffed::Exact("pdf", "application/pdf");
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return Sniffed::Zip;
+    }
+    if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
+        return Sniffed::Ole;
+    }
+    if bytes.starts_with(b"Rar!\x1A\x07") {
+        return Sniffed::Exact("rar", "application/vnd.rar");
+    }
+    if bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Sniffed::Exact("7z", "application/x-7z-compressed");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return if &bytes[8..12] == b"qt  " {
+            Sniffed::Exact("mov", "video/quicktime")
+        } else if &bytes[8..11] == b"M4A" {
+            Sniffed::Exact("m4a", "audio/mp4")
+        } else if matches!(&bytes[8..12], b"heic" | b"heix" | b"mif1" | b"msf1") {
+            Sniffed::Exact("heic", "image/heic")
+        } else if &bytes[8..12] == b"avif" {
+            Sniffed::Exact("avif", "image/avif")
+        } else {
+            Sniffed::Exact("mp4", "video/mp4")
+        };
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Sniffed::Exact("webm", "video/webm");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Sniffed::Exact("ogg", "audio/ogg");
+    }
+    if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
+    {
+        return Sniffed::Exact("mp3", "audio/mpeg");
+    }
+    // Konten teks aktif: HTML/SVG/skrip tidak boleh menyamar sebagai berkas lain.
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
+    let head = head.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    if head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || head.starts_with("<script")
+        || head.starts_with("<svg")
+        || (head.starts_with("<?xml") && head.contains("<svg"))
+    {
+        return Sniffed::Active;
+    }
+    Sniffed::Unknown
+}
+
+/// Tentukan ekstensi dan MIME yang benar-benar tersimpan, dari isi berkas
+/// bila dikenali, bukan dari nama klien. `claimed_ext` adalah ekstensi dari
+/// nama asli/`file_name` pemanggil (huruf kecil). SVG/ICO hanya diizinkan
+/// untuk koleksi app-settings (logo/favicon).
+fn resolve_stored_type(
+    bytes: &[u8],
+    claimed_ext: &str,
+    collection: &str,
+) -> Result<(&'static str, &'static str), ApiError> {
+    let reject = || {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Tipe berkas tidak didukung.",
+        )
+    };
+    let app_settings = collection == "app-settings";
+    match sniff(bytes) {
+        Sniffed::Exact(ext, mime) => {
+            if ext == "ico" && !app_settings {
+                return Err(reject());
+            }
+            Ok((ext, mime))
+        }
+        Sniffed::Zip => {
+            if ZIP_FAMILY.contains(&claimed_ext) {
+                Ok((
+                    ZIP_FAMILY.iter().find(|e| **e == claimed_ext).unwrap(),
+                    mime_for_extension(claimed_ext),
+                ))
+            } else {
+                Ok(("zip", "application/zip"))
+            }
+        }
+        Sniffed::Ole => {
+            if OLE_FAMILY.contains(&claimed_ext) {
+                Ok((
+                    OLE_FAMILY.iter().find(|e| **e == claimed_ext).unwrap(),
+                    mime_for_extension(claimed_ext),
+                ))
+            } else {
+                Ok(("doc", "application/msword"))
+            }
+        }
+        Sniffed::Active => {
+            // Logo/favicon SVG sah hanya di app-settings dan hanya bila
+            // klaimnya memang svg; HTML/skrip selalu ditolak.
+            let head =
+                String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
+            if app_settings && claimed_ext == "svg" && head.contains("<svg") {
+                Ok(("svg", "image/svg+xml"))
+            } else {
+                Err(reject())
+            }
+        }
+        Sniffed::Unknown => {
+            if claimed_ext.is_empty() {
+                Ok(("bin", "application/octet-stream"))
+            } else if ALLOWED_EXTENSIONS.contains(&claimed_ext) {
+                Ok((
+                    ALLOWED_EXTENSIONS
+                        .iter()
+                        .find(|e| **e == claimed_ext)
+                        .unwrap(),
+                    mime_for_extension(claimed_ext),
+                ))
+            } else {
+                Err(reject())
+            }
+        }
+    }
+}
+
+/// Nama berkas di disk: batang nama dari pemanggil (tanpa direktori) dengan
+/// ekstensi hasil resolusi, atau `{uuid}.{ext}` bila pemanggil tidak memberi nama.
+fn stored_file_name(file_name: Option<String>, uuid: &str, ext: &str) -> String {
+    match file_name {
+        Some(name) => {
+            let base = Path::new(&name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let stem = Path::new(base)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .unwrap_or(uuid);
+            format!("{stem}.{ext}")
+        }
+        None => format!("{uuid}.{ext}"),
+    }
+}
+
 /// Simpan berkas ke disk dan tulis satu baris `media` dalam transaksi.
 /// Berkas ditulis sebelum commit: pemanggil menghapus `Stored::dir` bila transaksi gagal.
 /// `thumb`: buat konversi `thumb` untuk gambar (hanya foto, `Foto::registerMediaConversions`).
@@ -105,10 +345,19 @@ pub async fn attach_named(
     model_id: u64,
     collection: &str,
     upload: &Upload,
-    mime: &str,
+    _mime: &str,
     thumb: bool,
     file_name: Option<String>,
 ) -> Result<Stored, ApiError> {
+    // Ekstensi/MIME tersimpan ditentukan dari isi berkas dan allowlist,
+    // bukan nama klien atau MIME dari pemanggil.
+    let claimed_ext = file_name
+        .as_deref()
+        .and_then(|n| Path::new(n).extension().and_then(|e| e.to_str()))
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| upload.extension().to_ascii_lowercase());
+    let (ext, mime) = resolve_stored_type(&upload.bytes, &claimed_ext, collection)?;
     let next: i64 = sqlx::query_scalar(
         "SELECT CAST(COALESCE(MAX(order_column), 0) + 1 AS SIGNED) FROM media WHERE model_type = ? AND model_id = ?",
     )
@@ -119,14 +368,7 @@ pub async fn attach_named(
     .map_err(internal)?;
 
     let uuid = new_uuid();
-    let file_name = file_name.unwrap_or_else(|| {
-        let ext = upload.extension();
-        if ext.is_empty() {
-            uuid.clone()
-        } else {
-            format!("{uuid}.{ext}")
-        }
-    });
+    let file_name = stored_file_name(file_name, &uuid, ext);
     let res = sqlx::query(
         "INSERT INTO media (model_type, model_id, uuid, collection_name, name, file_name, mime_type, disk, conversions_disk, \
          size, manipulations, custom_properties, generated_conversions, responsive_images, order_column, created_at, updated_at) \
@@ -432,17 +674,7 @@ pub fn mime_for_name(name: &str) -> &'static str {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    match ext.as_str() {
-        "pdf" => "application/pdf",
-        "jpg" | "jpeg" => "image/jpeg",
-        "png" => "image/png",
-        "doc" => "application/msword",
-        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "xls" => "application/vnd.ms-excel",
-        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "zip" => "application/zip",
-        _ => "application/octet-stream",
-    }
+    mime_for_extension(&ext)
 }
 
 /// URL berkas pertama koleksi (`getFirstMediaUrl`) dan URL thumbnail-nya (`getFirstMediaUrl(..., 'thumb')`).
@@ -525,5 +757,40 @@ mod tests {
             bytes: vec![],
         };
         assert_eq!(none.extension(), "");
+    }
+    #[test]
+    fn stored_type_follows_content_not_client_name() {
+        // JPEG bernama .html tersimpan sebagai .jpg, bukan ditolak dan bukan .html.
+        let (ext, mime) = resolve_stored_type(&[0xFF, 0xD8, 0xFF, 0xE0], "html", "foto").unwrap();
+        assert_eq!((ext, mime), ("jpg", "image/jpeg"));
+        // HTML menyamar sebagai .jpg ditolak.
+        assert!(resolve_stored_type(b"<html><script>alert(1)</script>", "jpg", "foto").is_err());
+        assert!(resolve_stored_type(b"<?php system($_GET['c']);", "php", "berkas").is_err());
+        assert!(resolve_stored_type(b"MZ\x90\x00", "exe", "berkas").is_err());
+        // ZIP keluarga Office mempertahankan ekstensi klaimnya.
+        let (ext, _) = resolve_stored_type(b"PK\x03\x04rest", "xlsx", "berkas").unwrap();
+        assert_eq!(ext, "xlsx");
+        let (ext, _) = resolve_stored_type(b"PK\x03\x04rest", "html", "berkas").unwrap();
+        assert_eq!(ext, "zip");
+        // Teks sah tetap lolos dengan ekstensi klaim yang diizinkan.
+        let (ext, mime) = resolve_stored_type(b"a,b\n1,2\n", "csv", "berkas").unwrap();
+        assert_eq!((ext, mime), ("csv", "text/csv"));
+        // SVG hanya untuk logo/favicon app-settings.
+        assert!(resolve_stored_type(b"<svg xmlns='x'></svg>", "svg", "lounge").is_err());
+        let (ext, _) =
+            resolve_stored_type(b"<svg xmlns='x'></svg>", "svg", "app-settings").unwrap();
+        assert_eq!(ext, "svg");
+        // Tanpa ekstensi dan isi tak dikenal: .bin, bukan tanpa ekstensi.
+        let (ext, _) = resolve_stored_type(b"\x00\x01\x02", "", "berkas").unwrap();
+        assert_eq!(ext, "bin");
+    }
+
+    #[test]
+    fn stored_file_name_uses_resolved_extension_and_no_directories() {
+        assert_eq!(
+            stored_file_name(Some("../../evil.html".into()), "uuid-1", "jpg"),
+            "evil.jpg"
+        );
+        assert_eq!(stored_file_name(None, "uuid-1", "pdf"), "uuid-1.pdf");
     }
 }

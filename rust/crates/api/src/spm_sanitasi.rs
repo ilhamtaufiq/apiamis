@@ -478,7 +478,7 @@ pub async fn index(
     }
     let where_sql = if clauses.is_empty() { "1 = 1".to_string() } else { clauses.join(" AND ") };
 
-    let per_page = int_or(&q, "per_page", 15).max(1) as u64;
+    let per_page = crate::pagination::cap_per_page(int_or(&q, "per_page", 15).max(1) as u64);
     let page = int_or(&q, "page", 1).max(1) as u64;
 
     let count_sql = format!("SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_spm_sanitasi s WHERE {where_sql}");

@@ -166,7 +166,11 @@ pub(crate) async fn index_data(
     let per: i64 = per_raw.trim().parse().unwrap_or(0);
     let all = per == -1;
     let params = pagination::page_params(&query);
-    let per_page = if per <= 0 { 50 } else { per as u64 };
+    let per_page = if per <= 0 {
+        50
+    } else {
+        pagination::cap_per_page(per as u64)
+    };
 
     let count_sql = format!("SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_peta_peripaan p{where_sql}");
     let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
@@ -176,7 +180,9 @@ pub(crate) async fn index_data(
     let total = cq.fetch_one(&state.pool).await.map_err(internal)?;
 
     let mut sql = format!("{SELECT_PERI}{where_sql} ORDER BY p.created_at DESC, p.id DESC");
-    if !all {
+    if all {
+        sql.push_str(&format!(" LIMIT {}", pagination::MAX_ALL_ROWS));
+    } else {
         sql.push_str(&format!(
             " LIMIT {per_page} OFFSET {}",
             (params.page - 1) * per_page

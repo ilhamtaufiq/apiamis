@@ -663,7 +663,7 @@ fn per_page_param(query: &HashMap<String, String>) -> u64 {
     match query.get("per_page") {
         None => 20,
         Some(raw) => match raw.trim().parse::<i64>() {
-            Ok(n) if n > 0 => n as u64,
+            Ok(n) if n > 0 => crate::pagination::cap_per_page(n as u64),
             _ => 15,
         },
     }

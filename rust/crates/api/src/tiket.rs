@@ -291,11 +291,13 @@ pub async fn index(
     let (admin, roles) = is_admin(&state.pool, user.user_id).await?;
     let filter = TiketFilter::from_query(&query, (!admin).then_some(user.user_id));
     let page = pagination::page_params(&query).page;
-    let per_page = query
-        .get("per_page")
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|p| *p >= 1)
-        .unwrap_or(DEFAULT_PER_PAGE);
+    let per_page = pagination::cap_per_page(
+        query
+            .get("per_page")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|p| *p >= 1)
+            .unwrap_or(DEFAULT_PER_PAGE),
+    );
 
     let (rows, total) = list(&state.pool, &filter, page, per_page)
         .await

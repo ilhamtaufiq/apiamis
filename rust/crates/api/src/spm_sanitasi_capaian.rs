@@ -324,7 +324,7 @@ pub async fn capaian(
         }
     });
 
-    let per_page = int_or(&q, "per_page", 15).max(1) as usize;
+    let per_page = crate::pagination::cap_per_page(int_or(&q, "per_page", 15).max(1) as u64) as usize;
     let page = int_or(&q, "page", 1).max(1) as usize;
     let total = items.len();
     let data: Vec<Value> = items

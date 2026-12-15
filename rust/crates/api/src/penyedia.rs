@@ -195,7 +195,13 @@ pub async fn index(
     };
 
     if query.get("per_page").map(String::as_str) == Some("-1") {
-        let (rows, _) = list(&state.pool, &filter, None).await.map_err(internal)?;
+        let (rows, _) = list(
+            &state.pool,
+            &filter,
+            Some((pagination::MAX_ALL_ROWS, 0)),
+        )
+        .await
+        .map_err(internal)?;
         let mut data = Vec::with_capacity(rows.len());
         for p in &rows {
             data.push(with_dokumen(&state, p).await.map_err(internal)?);

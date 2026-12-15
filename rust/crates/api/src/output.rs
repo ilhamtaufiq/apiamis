@@ -322,26 +322,27 @@ pub async fn index(
 
     // `per_page=-1` mengembalikan semua baris tanpa paginasi (dengan atau tanpa pekerjaan_id).
     let all = query.get("per_page").map(|v| v.trim()) == Some("-1");
-    let per_page = query
-        .get("per_page")
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|v| *v >= 1)
-        .unwrap_or(20);
+    let per_page = pagination::cap_per_page(
+        query
+            .get("per_page")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(20),
+    );
     let page = query
         .get("page")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|v| *v >= 1)
         .unwrap_or(1);
 
-    let mut sql = format!("{SELECT_OUTPUT}{where_sql} ORDER BY id");
-    if !all {
-        sql.push_str(" LIMIT ? OFFSET ?");
-    }
+    let sql = format!("{SELECT_OUTPUT}{where_sql} ORDER BY id LIMIT ? OFFSET ?");
     let mut q = sqlx::query(&sql);
     for b in &binds {
         q = q.bind(b);
     }
-    if !all {
+    if all {
+        q = q.bind(pagination::MAX_ALL_ROWS).bind(0u64);
+    } else {
         q = q.bind(per_page).bind((page - 1) * per_page);
     }
     let rows = q
