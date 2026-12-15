@@ -15,6 +15,19 @@ impl Limiter {
         self.hit_at(key, max, window, Instant::now())
     }
 
+    /// Jumlah percobaan tercatat dalam jendela, tanpa mencatat yang baru.
+    pub fn count(&self, key: &str, window: Duration) -> usize {
+        let now = Instant::now();
+        let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(key) {
+            Some(entries) => {
+                entries.retain(|t| now.duration_since(*t) < window);
+                entries.len()
+            }
+            None => 0,
+        }
+    }
+
     fn hit_at(&self, key: &str, max: usize, window: Duration, now: Instant) -> Result<(), u64> {
         let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
         let entries = map.entry(key.to_string()).or_default();

@@ -50,6 +50,9 @@ const HANDOFF_CODE_LEN: usize = 48;
 const OAUTH_STATE_TTL_SECS: i64 = 600;
 const OAUTH_STATE_LEN: usize = 40;
 const HANDOFF_CREATE_MAX_PER_MINUTE: usize = 10;
+/// Cookie nonce pengikat state OAuth ke sesi browser yang memulai flow.
+const OAUTH_NONCE_COOKIE: &str = "oauth_state_nonce";
+const OAUTH_NONCE_LEN: usize = 40;
 const HANDOFF_EXCHANGE_MAX_PER_MINUTE: usize = 20;
 
 /// Scope Socialite (`openid profile email`) ditambah scope gender, sama seperti Laravel.
@@ -501,6 +504,46 @@ pub struct GoogleProfile {
     pub email: String,
     pub avatar: Option<String>,
     pub gender: Option<String>,
+    /// Klaim `email_verified` dari userinfo (bool atau string "true").
+    pub email_verified: bool,
+}
+
+/// `email_verified` Google: bool `true` atau string `"true"`. Selain itu tidak terverifikasi.
+pub fn email_verified_claim(raw: &Value) -> bool {
+    match raw.get("email_verified") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(v)) => v.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// Keputusan menghubungkan profil Google ke user lokal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoogleLink {
+    /// Sudah terhubung lewat `google_id` (sub): login user itu, klaim email tidak menentukan.
+    ExistingGoogle,
+    /// Belum terhubung, email terverifikasi cocok dengan user existing: hubungkan.
+    LinkByEmail,
+    /// Belum ada user, email terverifikasi: buat user baru.
+    Create,
+    /// Email tidak terverifikasi dan belum terhubung: tolak, jangan bocorkan keberadaan akun.
+    RejectUnverified,
+}
+
+pub fn google_link_decision(
+    found_by_google_id: bool,
+    found_by_email: bool,
+    email_verified: bool,
+) -> GoogleLink {
+    if found_by_google_id {
+        GoogleLink::ExistingGoogle
+    } else if !email_verified {
+        GoogleLink::RejectUnverified
+    } else if found_by_email {
+        GoogleLink::LinkByEmail
+    } else {
+        GoogleLink::Create
+    }
 }
 
 impl GoogleClient {
@@ -655,6 +698,7 @@ pub fn parse_profile(raw: &Value) -> Result<GoogleProfile, String> {
         email,
         avatar: text("picture"),
         gender,
+        email_verified: email_verified_claim(raw),
     })
 }
 
@@ -763,9 +807,11 @@ pub async fn redirect_to_google(
     };
     let callback_url = normalize_callback_url(query.get("callback_url").map(String::as_str));
     let token = random_alnum(OAUTH_STATE_LEN);
+    let nonce = random_alnum(OAUTH_NONCE_LEN);
     let value = Php::arr(vec![
         ("platform", Php::Str(platform.to_string())),
         ("callback_url", callback_url.map_or(Php::Null, Php::Str)),
+        ("nonce", Php::Str(nonce.clone())),
     ]);
     if let Err(e) = cache_put(
         &state.pool,
@@ -778,16 +824,69 @@ pub async fn redirect_to_google(
         return internal(e).into_response();
     }
     let google = GoogleClient::from_env(&state.app_url);
-    Json(json!({ "url": google.auth_url(&token) })).into_response()
+    let mut resp = Json(json!({ "url": google.auth_url(&token) })).into_response();
+    if let Ok(cookie) = HeaderValue::from_str(&oauth_nonce_cookie(
+        &nonce,
+        &state.app_url,
+        OAUTH_STATE_TTL_SECS,
+    )) {
+        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    resp
+}
+
+/// Cookie nonce state: HttpOnly, SameSite=Lax (callback top-level GET dari Google
+/// tetap membawanya), Path hanya rute Google, Secure mengikuti skema `app_url`
+/// supaya dev http tidak patah. `max_age` 0 untuk menghapus.
+pub fn oauth_nonce_cookie(nonce: &str, app_url: &str, max_age: i64) -> String {
+    let secure = if app_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "{OAUTH_NONCE_COOKIE}={nonce}; Path=/api/auth/google; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}"
+    )
+}
+
+/// Nilai cookie nonce dari header `Cookie`, bila ada.
+pub fn oauth_nonce_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    raw.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        (name == OAUTH_NONCE_COOKIE && !value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// State web sah hanya bila nonce tersimpan cocok dengan cookie browser yang
+/// memulai flow. Flow mobile dimulai dari aplikasi (cookie jar browser tidak
+/// sama), jadi mobile tetap mengandalkan state acak sekali pakai.
+pub fn oauth_state_nonce_ok(platform: &str, stored_nonce: Option<&str>, cookie: Option<&str>) -> bool {
+    if platform == "mobile" {
+        return true;
+    }
+    match (stored_nonce, cookie) {
+        (Some(stored), Some(cookie)) => {
+            !stored.is_empty()
+                && stored.len() == cookie.len()
+                && stored
+                    .bytes()
+                    .zip(cookie.bytes())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0
+        }
+        _ => false,
+    }
 }
 
 /// `GET /api/auth/google/callback`: selalu redirect 302 ke frontend atau callback mobile.
 pub async fn handle_google_callback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let google = GoogleClient::from_env(&state.app_url);
-    callback_response(&state.pool, &query, &google).await
+    callback_response(&state.pool, &query, &google, &headers, &state.app_url).await
 }
 
 /// Inti callback. Dipisah supaya tes bisa memakai `GoogleClient` dengan endpoint stub.
@@ -795,23 +894,42 @@ pub async fn callback_response(
     pool: &MySqlPool,
     query: &HashMap<String, String>,
     google: &GoogleClient,
+    headers: &HeaderMap,
+    app_url: &str,
 ) -> Response {
-    let base =
+    let resolved =
         match resolve_callback_base(pool, query.get("state").map_or("", String::as_str)).await {
-            Ok(b) => b,
+            Ok(r) => r,
             Err(e) => return internal(e).into_response(),
         };
-    let fragment = match finish_login(pool, google, query.get("code").map(String::as_str)).await {
-        Ok(token) => format!("#token={}", raw_url_encode(&token)),
-        Err(LoginFailure::Maintenance) => {
-            format!("#error={}", raw_url_encode(MAINTENANCE_MESSAGE))
-        }
-        Err(LoginFailure::Failed(reason)) => {
-            tracing::warn!(reason = %reason, "Google OAuth failed");
-            format!("#error={}", raw_url_encode(GOOGLE_FAILED_MESSAGE))
+    // State tidak dikenal/kedaluwarsa, atau nonce cookie tidak cocok dengan
+    // browser yang memulai flow: jangan login (login CSRF), redirect error saja.
+    let nonce_ok = resolved.state_valid
+        && oauth_state_nonce_ok(
+            &resolved.platform,
+            resolved.nonce.as_deref(),
+            oauth_nonce_from_headers(headers).as_deref(),
+        );
+    let fragment = if !nonce_ok {
+        tracing::warn!("Google OAuth state/nonce tidak valid");
+        format!("#error={}", raw_url_encode(GOOGLE_FAILED_MESSAGE))
+    } else {
+        match finish_login(pool, google, query.get("code").map(String::as_str)).await {
+            Ok(token) => format!("#token={}", raw_url_encode(&token)),
+            Err(LoginFailure::Maintenance) => {
+                format!("#error={}", raw_url_encode(MAINTENANCE_MESSAGE))
+            }
+            Err(LoginFailure::Failed(reason)) => {
+                tracing::warn!(reason = %reason, "Google OAuth failed");
+                format!("#error={}", raw_url_encode(GOOGLE_FAILED_MESSAGE))
+            }
         }
     };
-    redirect(&format!("{base}{fragment}"))
+    let mut resp = redirect(&format!("{}{fragment}", resolved.base));
+    if let Ok(clear) = HeaderValue::from_str(&oauth_nonce_cookie("", app_url, 0)) {
+        resp.headers_mut().insert(header::SET_COOKIE, clear);
+    }
+    resp
 }
 
 #[derive(Debug)]
@@ -833,7 +951,9 @@ async fn finish_login(
 
     let (user_id, created) = upsert_google_user(pool, &profile)
         .await
-        .map_err(|e| LoginFailure::Failed(format!("user upsert: {e}")))?;
+        .map_err(|e| LoginFailure::Failed(format!("user upsert: {e}")))?
+        // Pesan sama untuk semua kegagalan: tidak membocorkan keberadaan akun.
+        .ok_or_else(|| LoginFailure::Failed("email not verified".to_string()))?;
     if created {
         assign_default_role(pool, user_id).await;
     }
@@ -855,17 +975,45 @@ async fn finish_login(
         .map_err(|e| LoginFailure::Failed(format!("create token: {e}")))
 }
 
-/// `updateOrCreate(['email' => ...])`. Mengembalikan `(id, baru_dibuat)`.
+/// Menghubungkan profil Google ke user lokal. Urutan: `google_id` (sub) yang
+/// sudah terhubung selalu menang; email hanya dipakai menghubungkan/membuat
+/// akun bila klaim `email_verified` benar. `None` berarti ditolak.
 async fn upsert_google_user(
     pool: &MySqlPool,
     p: &GoogleProfile,
-) -> Result<(u64, bool), sqlx::Error> {
-    let existing: Option<u64> = sqlx::query_scalar("SELECT id FROM users WHERE email = ? LIMIT 1")
+) -> Result<Option<(u64, bool)>, sqlx::Error> {
+    let by_google: Option<u64> = match p.google_id.as_deref().filter(|g| !g.is_empty()) {
+        Some(google_id) => {
+            sqlx::query_scalar("SELECT id FROM users WHERE google_id = ? LIMIT 1")
+                .bind(google_id)
+                .fetch_optional(pool)
+                .await?
+        }
+        None => None,
+    };
+    let by_email: Option<u64> = sqlx::query_scalar("SELECT id FROM users WHERE email = ? LIMIT 1")
         .bind(&p.email)
         .fetch_optional(pool)
         .await?;
-    match existing {
-        Some(id) => {
+    match google_link_decision(by_google.is_some(), by_email.is_some(), p.email_verified) {
+        GoogleLink::RejectUnverified => Ok(None),
+        GoogleLink::ExistingGoogle => {
+            let id = by_google.expect("keputusan ExistingGoogle berarti user ditemukan");
+            // Email lokal tidak ditimpa: identitas sudah terbukti lewat sub, dan
+            // email Google bisa berubah/bertabrakan dengan user lain.
+            sqlx::query(
+                "UPDATE users SET name = ?, avatar = ?, gender = ?, updated_at = NOW() WHERE id = ?",
+            )
+            .bind(&p.name)
+            .bind(&p.avatar)
+            .bind(&p.gender)
+            .bind(id)
+            .execute(pool)
+            .await?;
+            Ok(Some((id, false)))
+        }
+        GoogleLink::LinkByEmail => {
+            let id = by_email.expect("keputusan LinkByEmail berarti user ditemukan");
             sqlx::query(
                 "UPDATE users SET name = ?, google_id = ?, avatar = ?, gender = ?, \
                  email_verified_at = NOW(), updated_at = NOW() WHERE id = ?",
@@ -877,9 +1025,9 @@ async fn upsert_google_user(
             .bind(id)
             .execute(pool)
             .await?;
-            Ok((id, false))
+            Ok(Some((id, false)))
         }
-        None => {
+        GoogleLink::Create => {
             let result = sqlx::query(
                 "INSERT INTO users (name, email, google_id, avatar, gender, email_verified_at, \
                  created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW(), NOW())",
@@ -891,7 +1039,7 @@ async fn upsert_google_user(
             .bind(&p.gender)
             .execute(pool)
             .await?;
-            Ok((result.last_insert_id(), true))
+            Ok(Some((result.last_insert_id(), true)))
         }
     }
 }
@@ -922,8 +1070,22 @@ async fn assign_default_role(pool: &MySqlPool, user_id: u64) {
     }
 }
 
+/// Hasil resolusi state callback: tujuan redirect plus bahan verifikasi nonce.
+pub struct ResolvedCallback {
+    pub base: String,
+    pub platform: String,
+    pub nonce: Option<String>,
+    /// State ditemukan di cache (sekali pakai, sudah diambil).
+    pub state_valid: bool,
+}
+
 /// `resolveOAuthCallbackBase`: tujuan redirect dari state yang tersimpan. State diambil sekali pakai.
-async fn resolve_callback_base(pool: &MySqlPool, state_param: &str) -> Result<String, sqlx::Error> {
+/// State tidak dikenal tetap diarahkan ke frontend untuk pesan error, tetapi
+/// `state_valid` false sehingga login tidak dilanjutkan.
+async fn resolve_callback_base(
+    pool: &MySqlPool,
+    state_param: &str,
+) -> Result<ResolvedCallback, sqlx::Error> {
     let frontend = env_or("FRONTEND_URL", DEFAULT_FRONTEND_URL);
     let frontend_callback = format!("{}/oauth-callback", frontend.trim_end_matches('/'));
     let mobile_base = env_or("MOBILE_OAUTH_CALLBACK_URL", DEFAULT_MOBILE_CALLBACK)
@@ -936,18 +1098,31 @@ async fn resolve_callback_base(pool: &MySqlPool, state_param: &str) -> Result<St
         cache_pull(pool, &oauth_state_key(state_param)).await?
     };
     if let Some(stored @ Php::Arr(_)) = stored {
-        if stored.get("platform").and_then(Php::as_str) == Some("mobile") {
-            let override_url =
-                normalize_callback_url(stored.get("callback_url").and_then(Php::as_str));
-            return Ok(override_url.unwrap_or(mobile_base));
-        }
-        return Ok(frontend_callback);
+        let platform = stored
+            .get("platform")
+            .and_then(Php::as_str)
+            .unwrap_or("web")
+            .to_string();
+        let nonce = stored.get("nonce").and_then(Php::as_str).map(str::to_string);
+        let base = if platform == "mobile" {
+            normalize_callback_url(stored.get("callback_url").and_then(Php::as_str))
+                .unwrap_or(mobile_base)
+        } else {
+            frontend_callback
+        };
+        return Ok(ResolvedCallback {
+            base,
+            platform,
+            nonce,
+            state_valid: true,
+        });
     }
-    // Fallback lama: state berisi teks "mobile" dari klien terdahulu.
-    if state_param == "mobile" {
-        return Ok(mobile_base);
-    }
-    Ok(frontend_callback)
+    Ok(ResolvedCallback {
+        base: frontend_callback,
+        platform: "web".to_string(),
+        nonce: None,
+        state_valid: false,
+    })
 }
 
 fn redirect(url: &str) -> Response {
@@ -1135,6 +1310,12 @@ mod tests {
         assert_eq!(p.email, "uji-google@example.test");
         assert_eq!(p.avatar.as_deref(), Some("https://img.example.test/a.png"));
         assert_eq!(p.gender, None);
+        assert!(p.email_verified);
+        // Bentuk string "true" juga diterima; selain itu tidak terverifikasi.
+        assert!(email_verified_claim(&json!({ "email_verified": "true" })));
+        assert!(!email_verified_claim(&json!({ "email_verified": "false" })));
+        assert!(!email_verified_claim(&json!({ "email_verified": false })));
+        assert!(!email_verified_claim(&json!({})));
 
         let with_gender =
             json!({ "name": "A", "email": "a@example.test", "genders": [{ "value": "female" }] });
@@ -1150,6 +1331,64 @@ mod tests {
             parse_access_token(&json!({ "access_token": "ya29.x" })).unwrap(),
             "ya29.x"
         );
+    }
+
+    #[test]
+    fn google_link_requires_verified_email_unless_already_linked() {
+        // Sudah terhubung lewat sub: klaim email berubah tidak mematahkan login.
+        assert_eq!(
+            google_link_decision(true, true, false),
+            GoogleLink::ExistingGoogle
+        );
+        assert_eq!(
+            google_link_decision(true, false, false),
+            GoogleLink::ExistingGoogle
+        );
+        // Belum terhubung + email tidak terverifikasi: tolak, ada/tidak ada akun email itu.
+        assert_eq!(
+            google_link_decision(false, true, false),
+            GoogleLink::RejectUnverified
+        );
+        assert_eq!(
+            google_link_decision(false, false, false),
+            GoogleLink::RejectUnverified
+        );
+        assert_eq!(
+            google_link_decision(false, true, true),
+            GoogleLink::LinkByEmail
+        );
+        assert_eq!(google_link_decision(false, false, true), GoogleLink::Create);
+    }
+
+    #[test]
+    fn oauth_nonce_cookie_binds_state_to_browser() {
+        let cookie = oauth_nonce_cookie("abc123", "https://apiamis.cianjur.space", 600);
+        assert!(cookie.contains("oauth_state_nonce=abc123"));
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Lax"));
+        assert!(cookie.contains("Path=/api/auth/google"));
+        assert!(cookie.contains("Max-Age=600"));
+        assert!(cookie.contains("Secure"));
+        // Dev http: tanpa Secure supaya cookie tetap terkirim.
+        assert!(!oauth_nonce_cookie("abc123", "http://localhost", 600).contains("Secure"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "lain=1; oauth_state_nonce=abc123; x=2".parse().unwrap(),
+        );
+        assert_eq!(
+            oauth_nonce_from_headers(&headers).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(oauth_nonce_from_headers(&HeaderMap::new()), None);
+
+        assert!(oauth_state_nonce_ok("web", Some("abc123"), Some("abc123")));
+        assert!(!oauth_state_nonce_ok("web", Some("abc123"), Some("beda12")));
+        assert!(!oauth_state_nonce_ok("web", Some("abc123"), None));
+        assert!(!oauth_state_nonce_ok("web", None, Some("abc123")));
+        // Mobile: cookie jar aplikasi != browser, state acak sekali pakai saja.
+        assert!(oauth_state_nonce_ok("mobile", None, None));
     }
 
     /// Server stub lokal untuk endpoint Google. Tidak memanggil Google sungguhan.
