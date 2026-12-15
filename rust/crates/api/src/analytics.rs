@@ -146,6 +146,10 @@ async fn build(pool: &sqlx::MySqlPool, scope: &Scope) -> Result<Value, sqlx::Err
     }))
 }
 
+/// Batas atas `week_count`. Nilai tersimpan bisa berasal dari data/klien lama; `trend()`
+/// mengulang `weeks × baris` secara sinkron di dalam request, jadi angka besar mematikan worker.
+const MAX_WEEKS: i64 = 60;
+
 /// `$content['week_count']` terbesar, minimal 0. Bila 0, dipakai 12 (fallback).
 fn max_weeks(progress: &[ProgressRow]) -> i64 {
     let mut max = 0i64;
@@ -157,7 +161,7 @@ fn max_weeks(progress: &[ProgressRow]) -> i64 {
     if max == 0 {
         12
     } else {
-        max
+        max.min(MAX_WEEKS)
     }
 }
 

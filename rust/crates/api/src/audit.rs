@@ -19,12 +19,16 @@ pub struct Entry<'a> {
     pub url: &'a str,
 }
 
-/// `X-Forwarded-For` (Laravel `trustProxies('*')`) dan `User-Agent`.
+/// `X-Forwarded-For` dan `User-Agent`.
+///
+/// Elemen **paling kanan** dipakai: Apache menambahkan alamat koneksi di ujung daftar,
+/// sedangkan elemen kiri dikirim klien apa adanya. Dulu `split(',').next()` dipakai
+/// sehingga IP di audit log dan kunci throttle bisa dipalsukan dengan satu header.
 pub fn client_info(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     let ip = headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.rsplit(',').next())
         .map(|s| s.trim().chars().take(45).collect::<String>())
         .filter(|s| !s.is_empty());
     let ua = headers

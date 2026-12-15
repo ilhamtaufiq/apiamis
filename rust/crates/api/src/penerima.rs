@@ -21,7 +21,6 @@ use std::collections::BTreeMap;
 use crate::{access, crypt, media::internal, pagination, pekerjaan, require_auth, AppState};
 
 const PIN_KEY: &str = "penerima_pin";
-const DEFAULT_PIN: &str = "123456";
 const SELECT_PENERIMA: &str = "SELECT CAST(id AS SIGNED) AS id, CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id, nama, \
      CAST(jumlah_jiwa AS SIGNED) AS jumlah_jiwa, CAST(nik AS CHAR) AS nik, CAST(alamat AS CHAR) AS alamat, \
      is_komunal, created_at, updated_at FROM tbl_penerima";
@@ -103,8 +102,9 @@ fn pin_from(headers: &HeaderMap, query_pin: Option<&str>) -> Option<String> {
     truthy_header.or_else(|| query_pin.map(str::to_string))
 }
 
-/// `$pin === AppSetting::getValue(penerima_pin, '123456')`. Setting yang ada tetapi bernilai NULL
-/// menghasilkan `None`, sehingga PIN kosong dianggap cocok (perilaku Laravel, lihat T37).
+/// `$pin === AppSetting::getValue(penerima_pin)`. Fail-closed: setting tidak ada atau NULL
+/// berarti tidak ada PIN yang cocok. Dulu nilai NULL membuat `pin` kosong diterima, dan
+/// nilai bawaan `123456` membuka NIK serta alamat terenkripsi.
 async fn pin_matches(pool: &MySqlPool, pin: Option<&str>) -> Result<bool, ApiError> {
     let row: Option<Option<String>> = sqlx::query_scalar(
         "SELECT CAST(`value` AS CHAR) FROM app_settings WHERE `key` = ? ORDER BY id LIMIT 1",
@@ -114,10 +114,10 @@ async fn pin_matches(pool: &MySqlPool, pin: Option<&str>) -> Result<bool, ApiErr
     .await
     .map_err(internal)?;
     let expected = match row {
-        Some(v) => v,
-        None => Some(DEFAULT_PIN.to_string()),
+        Some(Some(v)) if !v.trim().is_empty() => v,
+        _ => return Ok(false),
     };
-    Ok(pin.map(str::to_string) == expected)
+    Ok(pin.map(str::to_string).as_deref() == Some(expected.as_str()))
 }
 
 /// `PenerimaResource::mask`: tampilkan `$show` karakter pertama, sisanya `*` (maks 12).

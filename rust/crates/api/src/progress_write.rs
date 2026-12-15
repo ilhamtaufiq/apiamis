@@ -195,12 +195,12 @@ fn validate_store(body: &Value) -> Result<Value, ApiError> {
             .as_i64()
             .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
         {
-            Some(n) if n >= 1 => Some(n),
+            Some(n) if (1..=60).contains(&n) => Some(n),
             Some(_) => {
                 foto::add(
                     &mut errs,
                     "week_count",
-                    "The week count field must be at least 1.".into(),
+                    "The week count field must be between 1 and 60.".into(),
                 );
                 None
             }

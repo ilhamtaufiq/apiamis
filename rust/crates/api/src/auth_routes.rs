@@ -77,10 +77,12 @@ fn validation_error(errors: BTreeMap<&str, Vec<&str>>) -> Response {
 }
 
 fn client_ip(headers: &HeaderMap) -> String {
+    // Elemen paling kanan = alamat yang ditambahkan Apache. Elemen kiri dikirim klien,
+    // jadi memakainya sebagai kunci throttle berarti penyerang memilih kuncinya sendiri.
     headers
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
+        .and_then(|v| v.rsplit(',').next())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string())

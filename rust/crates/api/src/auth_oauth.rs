@@ -641,6 +641,12 @@ pub fn parse_profile(raw: &Value) -> Result<GoogleProfile, String> {
     let email = text("email")
         .filter(|e| !e.is_empty())
         .ok_or_else(|| "email missing from userinfo".to_string())?;
+    // Email dari userinfo hanya boleh dipakai bila Google menyatakannya terverifikasi.
+    // Tanpa ini, akun Workspace yang belum verifikasi bisa dipakai mengambil alih akun
+    // lokal dengan email yang sama (login memperbarui `email_verified_at`).
+    if raw.get("email_verified").and_then(Value::as_bool) == Some(false) {
+        return Err("email not verified by Google".to_string());
+    }
     let name = text("name").ok_or_else(|| "name missing from userinfo".to_string())?;
     // Sama seperti Laravel: `genders` berasal dari People API, bukan userinfo.
     let gender = raw

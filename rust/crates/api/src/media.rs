@@ -15,6 +15,32 @@ use crate::notify::new_uuid;
 /// Batas `max:51200` (KB) pada aturan `file`.
 pub const MAX_FILE_BYTES: usize = 51_200 * 1024;
 
+/// Ekstensi yang aman dipakai sebagai nama berkas turunan unggahan klien.
+///
+/// Nama berkas di `/storage` menentukan bagaimana Apache menyajikannya (tipe dari
+/// ekstensi, tanpa `nosniff`), dan `/storage` publik. Ekstensi aktif — `html`, `svg`,
+/// `php`, `js`, `xml`, `xhtml` — tidak boleh berasal dari klien: berkas semacam itu
+/// menjadi `.bin` dengan MIME `application/octet-stream`, sehingga tidak dieksekusi
+/// maupun dirender sebagai dokumen aktif di origin aplikasi.
+pub const INERT_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "heic", "pdf", "doc", "docx", "xls", "xlsx", "csv", "txt",
+    "zip", "mp4", "mp3", "wav", "ogg",
+];
+
+/// Ekstensi tersanitasi. `""` bila nama asli tidak punya ekstensi; `"bin"` bila ekstensinya
+/// tidak ada di [`INERT_EXTENSIONS`].
+pub fn safe_extension(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return "";
+    }
+    INERT_EXTENSIONS
+        .iter()
+        .find(|e| **e == lower)
+        .copied()
+        .unwrap_or("bin")
+}
+
 /// Berkas unggahan: nama asli dan isinya.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Upload {
@@ -119,14 +145,25 @@ pub async fn attach_named(
     .map_err(internal)?;
 
     let uuid = new_uuid();
-    let file_name = file_name.unwrap_or_else(|| {
-        let ext = upload.extension();
-        if ext.is_empty() {
-            uuid.clone()
-        } else {
-            format!("{uuid}.{ext}")
+    let (file_name, mime) = match file_name {
+        Some(name) => (name, mime.to_string()),
+        None => {
+            let raw = upload.extension();
+            let ext = safe_extension(&raw);
+            let name = if ext.is_empty() {
+                uuid.clone()
+            } else {
+                format!("{uuid}.{ext}")
+            };
+            // Ekstensi yang diturunkan dari klien dan tidak inert → MIME dipaksa netral.
+            let mime = if ext.eq_ignore_ascii_case(&raw) {
+                mime.to_string()
+            } else {
+                "application/octet-stream".to_string()
+            };
+            (name, mime)
         }
-    });
+    };
     let res = sqlx::query(
         "INSERT INTO media (model_type, model_id, uuid, collection_name, name, file_name, mime_type, disk, conversions_disk, \
          size, manipulations, custom_properties, generated_conversions, responsive_images, order_column, created_at, updated_at) \
@@ -138,7 +175,7 @@ pub async fn attach_named(
     .bind(collection)
     .bind(upload.stem())
     .bind(&file_name)
-    .bind(mime)
+    .bind(mime.as_str())
     .bind(upload.bytes.len() as u64)
     .bind(next)
     .execute(&mut **tx)
@@ -148,7 +185,7 @@ pub async fn attach_named(
 
     let dir = media_dir(media_id);
     tokio::fs::create_dir_all(&dir).await.map_err(internal)?;
-    let written = write_original(&dir, &file_name, upload, media_id, mime, thumb, tx).await;
+    let written = write_original(&dir, &file_name, upload, media_id, mime.as_str(), thumb, tx).await;
     if let Err(e) = written {
         let _ = tokio::fs::remove_dir_all(&dir).await;
         return Err(e);

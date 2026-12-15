@@ -128,6 +128,26 @@ fn base_of(slug: &str) -> String {
     format!("{}/{slug}", spse_root())
 }
 
+/// Host dari sebuah URL absolut, tanpa userinfo/port, huruf kecil.
+fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    Some(host.split(':').next()?.to_ascii_lowercase())
+}
+
+/// True bila host URL sama dengan host `SPSE_BASE_URL`.
+///
+/// Cookie sesi SPSE hanya boleh dikirim ke host ini. `absolute_url` meneruskan URL absolut
+/// apa adanya, dan URL itu bisa berasal dari HTML SPSE yang dikendalikan pihak lain —
+/// tanpa pemeriksaan ini, cookie sesi ikut terkirim ke host penyerang (SSRF + pencurian sesi).
+pub(crate) fn is_spse_host(url: &str) -> bool {
+    match (host_of(url), host_of(&spse_root())) {
+        (Some(target), Some(base)) => target == base,
+        _ => false,
+    }
+}
+
 /// `empty()` di PHP: null, "", dan "0" dianggap kosong.
 pub(crate) fn php_empty(v: Option<&str>) -> bool {
     matches!(v, None | Some("") | Some("0"))
@@ -607,6 +627,11 @@ pub(crate) async fn download_binary(
     url_or_path: &str,
 ) -> Result<Downloaded, SpseError> {
     let url = absolute_url(s, url_or_path);
+    if !is_spse_host(&url) {
+        return Err(SpseError::Failed(format!(
+            "URL di luar host SPSE ditolak: {url}"
+        )));
+    }
     let rb = with_cookies(client().get(&url), &s.cookies).header(header::ACCEPT, PAGE_ACCEPT);
     let resp = send(rb)
         .await
@@ -632,6 +657,9 @@ pub(crate) async fn is_downloadable_binary(
     referer: Option<&str>,
 ) -> bool {
     let url = absolute_url(s, path);
+    if !is_spse_host(&url) {
+        return false;
+    }
     let mut rb = with_cookies(client().get(&url), &s.cookies).header(header::ACCEPT, PAGE_ACCEPT);
     if let Some(r) = referer {
         rb = rb.header(header::REFERER, absolute_url(s, r));

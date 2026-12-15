@@ -10,6 +10,10 @@ pub struct Limiter {
 }
 
 impl Limiter {
+    /// Batas jumlah kunci yang disimpan. Kunci lama dibuang lebih dulu; bila tetap penuh,
+    /// percobaan baru ditolak (fail-closed untuk throttle, tidak untuk memori).
+    const MAX_KEYS: usize = 50_000;
+
     /// Mencatat satu percobaan. `Err(detik)` berarti sudah melewati batas.
     pub fn hit(&self, key: &str, max: usize, window: Duration) -> Result<(), u64> {
         self.hit_at(key, max, window, Instant::now())
@@ -17,6 +21,15 @@ impl Limiter {
 
     fn hit_at(&self, key: &str, max: usize, window: Duration, now: Instant) -> Result<(), u64> {
         let mut map = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        // Dulu hanya entri kunci yang sedang dipakai yang di-retain, sehingga `hits` tumbuh
+        // selamanya: satu email/IP baru per request = satu entri permanen. Endpoint login
+        // tanpa autentikasi bisa memakai ini untuk menghabiskan memori proses.
+        if !map.contains_key(key) && map.len() >= Self::MAX_KEYS {
+            map.retain(|_, v| v.iter().any(|t| now.duration_since(*t) < window));
+            if map.len() >= Self::MAX_KEYS {
+                return Err(window.as_secs().max(1));
+            }
+        }
         let entries = map.entry(key.to_string()).or_default();
         entries.retain(|t| now.duration_since(*t) < window);
         if entries.len() >= max {

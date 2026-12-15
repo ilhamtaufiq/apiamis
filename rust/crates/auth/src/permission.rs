@@ -34,53 +34,29 @@ pub const ADMIN_ONLY_ROUTES: &[&str] = &[
     "/menu-permissions",
 ];
 
-/// Prefix resource yang boleh bermutasi tanpa rule eksplisit.
-pub const MUTATION_RESOURCE_PREFIXES: &[&str] = &[
-    "/pekerjaan",
-    "/kontrak",
-    "/kontrak-addendums",
-    "/kegiatan",
-    "/penyedia",
-    "/desa",
-    "/kecamatan",
-    "/foto",
-    "/progress",
-    "/berita-acara",
-    "/berkas",
-    "/output",
-    "/penerima",
-    "/draft-pekerjaan",
-    "/tiket",
-    "/notifications",
-    "/tool-pdfs",
-    "/user-drive",
-    "/blog",
-    "/events",
-    "/tags",
-    "/spam-units",
-    "/survey-lokasi",
-    "/survey-tugas",
-    "/checklist-items",
-    "/pekerjaan-checklist",
-    // Lounge: setiap pengguna boleh membagikan story serta memberi like/komentar.
+/// Prefix yang boleh bermutasi tanpa rule eksplisit, karena handler-nya sendiri yang
+/// memeriksa kepemilikan (`skp` per pengguna, `lounge` story/like sendiri, `user-drive`
+/// folder sendiri) atau karena endpoint-nya read-only meski method-nya POST
+/// (`check-access`, `koordinat/validate`).
+///
+/// Daftar ini sengaja pendek: sebelumnya `MUTATION_RESOURCE_PREFIXES` memuat 40+ prefix
+/// (`/surat`, `/penyedia`, `/penerima`, `/master-fase-pekerjaan`, `/kegiatan`, `/desa`, …)
+/// sehingga setiap pengguna yang login bisa bermutasi di sana tanpa satu pun baris
+/// `route_permissions`. Resource bisnis harus punya rule eksplisit; `deny` tanpa rule
+/// adalah perilaku yang diinginkan, bukan regresi.
+pub const SELF_SERVICE_PATHS: &[&str] = &[
+    "/skp",
     "/lounge",
-    "/pengawas",
-    "/master-fase-pekerjaan",
-    "/signature-libraries",
-    "/koordinat",
+    "/notifications",
+    "/user-drive",
     "/client-error-reports",
+    "/search",
+    "/dashboard",
     "/auth/logout",
     "/auth/handoff",
-    "/auth/impersonate",
-    "/search",
     "/menu-permissions/check-access",
     "/route-permissions/check-access",
-    "/dashboard",
-    "/app-settings",
-    // Jurnal SKP: setiap pengguna hanya mengelola datanya sendiri (dijaga di handler `skp_jurnal`).
-    "/skp",
-    // Penomoran surat terpusat: satu deret nomor untuk semua pengguna yang berwenang.
-    "/surat",
+    "/koordinat",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,8 +132,8 @@ fn is_mutation(method: &str) -> bool {
     )
 }
 
-fn has_mutation_prefix(path: &str) -> bool {
-    MUTATION_RESOURCE_PREFIXES
+fn is_self_service(path: &str) -> bool {
+    SELF_SERVICE_PATHS
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
@@ -178,9 +154,10 @@ pub fn decide(
         return Decision::Allow;
     }
     if let Some(rule) = find_rule(rules, &path) {
-        if rule.allowed_roles.is_empty()
-            || rule.allowed_roles.iter().any(|r| user_roles.contains(r))
-        {
+        // `allowed_roles` kosong = tidak ada role yang diizinkan. Fail-closed: dulu array
+        // kosong berarti "semua role boleh", sehingga rule seperti `DELETE /kontrak/:id`
+        // (kosong di produksi) membuka hapus kontrak untuk setiap pengguna yang login.
+        if rule.allowed_roles.iter().any(|r| user_roles.contains(r)) {
             return Decision::Allow;
         }
         return Decision::DenyRule {
@@ -190,7 +167,7 @@ pub fn decide(
     if is_admin_only(&path) {
         return Decision::DenyAdminOnly;
     }
-    if is_mutation(method) && !has_mutation_prefix(&path) {
+    if is_mutation(method) && !is_self_service(&path) {
         return Decision::DenyMutationWithoutRule;
     }
     Decision::Allow
@@ -306,11 +283,14 @@ mod tests {
     }
 
     #[test]
-    fn rule_with_empty_roles_allows_everyone() {
+    fn rule_with_empty_roles_denies_everyone() {
+        // Fail-closed: array kosong dulu berarti "semua role boleh".
         let rules = [rule("/desa", "GET", &[])];
         assert_eq!(
-            decide(false, &roles(&[]), "/api/desa", "GET", &rules),
-            Decision::Allow
+            decide(false, &roles(&["pengawas"]), "/api/desa", "GET", &rules),
+            Decision::DenyRule {
+                required_roles: roles(&[])
+            }
         );
     }
 
@@ -338,10 +318,15 @@ mod tests {
     }
 
     #[test]
-    fn mutation_without_rule_needs_known_prefix() {
+    fn mutation_without_rule_is_denied() {
+        // Resource bisnis tanpa rule = ditolak, juga untuk prefix yang dulu diizinkan.
         assert_eq!(
             decide(false, &roles(&[]), "/api/pekerjaan", "POST", &[]),
-            Decision::Allow
+            Decision::DenyMutationWithoutRule
+        );
+        assert_eq!(
+            decide(false, &roles(&[]), "/api/surat", "POST", &[]),
+            Decision::DenyMutationWithoutRule
         );
         assert_eq!(
             decide(
@@ -360,6 +345,11 @@ mod tests {
         // GET tanpa rule selalu boleh.
         assert_eq!(
             decide(false, &roles(&[]), "/api/gudang", "GET", &[]),
+            Decision::Allow
+        );
+        // Endpoint self-service tetap lolos tanpa rule.
+        assert_eq!(
+            decide(false, &roles(&[]), "/api/notifications/5", "POST", &[]),
             Decision::Allow
         );
     }
@@ -392,7 +382,7 @@ mod tests {
                 },
             ),
             (&["pengawas"], "/api/users", "GET", Decision::DenyAdminOnly),
-            (&["pengawas"], "/api/desa", "POST", Decision::Allow),
+            (&["pengawas"], "/api/desa", "POST", Decision::DenyMutationWithoutRule),
             (
                 &["tamu"],
                 "/api/gudang",

@@ -74,7 +74,9 @@ impl Settings {
     }
 
     pub fn enabled(&self) -> bool {
-        !self.server_url.is_empty()
+        // Fail-closed: tanpa server_url atau tanpa secret, unduhan bertanda tangan tidak
+        // bisa dibuat. Dulu secret kosong menghasilkan HMAC dengan kunci kosong.
+        !self.server_url.is_empty() && !self.download_secret().is_empty()
     }
 
     /// Secret untuk token unduhan: JWT secret, atau `APP_KEY` bila JWT secret kosong.
