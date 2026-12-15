@@ -30,6 +30,7 @@ use crate::{
     berkas, changes, kontrak::decode_entities, media, notify::new_uuid,
     procurement_spse::{
         absolute_url, download_binary, fetch_page, full_url, internal, is_downloadable_binary,
+        spse_root, spse_url_allowed,
         mb_take, php_empty, regex_once, require_session, strip_tags, url_decode, Session,
         SpseError,
     },
@@ -326,6 +327,10 @@ fn push_document(
     source_page: &str,
 ) {
     let absolute = absolute_url(s, &doc.url);
+    // Dokumen di host asing tidak ditawarkan: unduhannya akan ditolak guard cookie.
+    if !spse_url_allowed(&absolute, &spse_root()) {
+        return;
+    }
     let id = format!("{:x}", Md5::digest(absolute.as_bytes()));
     if !seen.insert(id.clone()) {
         return;

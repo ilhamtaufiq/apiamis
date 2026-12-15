@@ -531,6 +531,43 @@ pub(crate) fn absolute_url(s: &Session, url_or_path: &str) -> String {
     format!("{}{path}", base_of(&s.lpse_slug))
 }
 
+/// Host yang boleh menerima cookie sesi SPSE: host base terkonfigurasi
+/// (`SPSE_BASE_URL`) atau domain Inaproc (`inaproc.id` dan subdomainnya, domain
+/// cookie sesi). URL absolut dari HTML di luar itu tidak pernah membawa cookie.
+pub(crate) fn spse_url_allowed(url: &str, base: &str) -> bool {
+    let (Ok(u), Ok(b)) = (reqwest::Url::parse(url), reqwest::Url::parse(base)) else {
+        return false;
+    };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let base_host = b.host_str().unwrap_or_default().to_ascii_lowercase();
+    let inaproc = host == "inaproc.id" || host.ends_with(".inaproc.id");
+    if host == base_host {
+        // Skema dan port harus sama dengan base (http hanya untuk base http,
+        // mis. stub tes lokal).
+        return u.scheme() == b.scheme() && u.port() == b.port();
+    }
+    inaproc && u.scheme() == "https" && matches!(u.port(), None | Some(443))
+}
+
+/// Resolve path/URL lalu pastikan host-nya boleh menerima cookie SPSE.
+/// URL asing ditolak (bukan di-fetch tanpa cookie) supaya tidak membuka SSRF.
+pub(crate) fn guard_spse_url(s: &Session, url_or_path: &str) -> Result<String, SpseError> {
+    let url = absolute_url(s, url_or_path);
+    if spse_url_allowed(&url, &spse_root()) {
+        Ok(url)
+    } else {
+        Err(SpseError::Failed(
+            "URL SPSE di luar host yang diizinkan ditolak.".to_string(),
+        ))
+    }
+}
+
 fn path_of(url: &str) -> String {
     reqwest::Url::parse(url)
         .map(|u| u.path().to_string())
@@ -576,10 +613,10 @@ pub(crate) async fn fetch_page(
     path: &str,
     referer: Option<&str>,
 ) -> Result<String, SpseError> {
-    let url = absolute_url(s, path);
+    let url = guard_spse_url(s, path)?;
     let mut rb = with_cookies(client().get(&url), &s.cookies).header(header::ACCEPT, PAGE_ACCEPT);
-    if let Some(r) = referer {
-        rb = rb.header(header::REFERER, absolute_url(s, r));
+    if let Some(r) = referer.and_then(|r| guard_spse_url(s, r).ok()) {
+        rb = rb.header(header::REFERER, r);
     }
     let resp = send(rb)
         .await
@@ -606,7 +643,7 @@ pub(crate) async fn download_binary(
     s: &Session,
     url_or_path: &str,
 ) -> Result<Downloaded, SpseError> {
-    let url = absolute_url(s, url_or_path);
+    let url = guard_spse_url(s, url_or_path)?;
     let rb = with_cookies(client().get(&url), &s.cookies).header(header::ACCEPT, PAGE_ACCEPT);
     let resp = send(rb)
         .await
@@ -631,10 +668,12 @@ pub(crate) async fn is_downloadable_binary(
     path: &str,
     referer: Option<&str>,
 ) -> bool {
-    let url = absolute_url(s, path);
+    let Ok(url) = guard_spse_url(s, path) else {
+        return false;
+    };
     let mut rb = with_cookies(client().get(&url), &s.cookies).header(header::ACCEPT, PAGE_ACCEPT);
-    if let Some(r) = referer {
-        rb = rb.header(header::REFERER, absolute_url(s, r));
+    if let Some(r) = referer.and_then(|r| guard_spse_url(s, r).ok()) {
+        rb = rb.header(header::REFERER, r);
     }
     let Ok(resp) = send(rb).await else {
         return false;
@@ -2412,4 +2451,32 @@ async fn promote_one(
         pekerjaan_id,
         kontrak_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spse_url_allowed;
+
+    #[test]
+    fn spse_cookie_only_to_allowed_hosts() {
+        let base = "https://spse.inaproc.id";
+        // Host base dan subdomain Inaproc sah.
+        assert!(spse_url_allowed("https://spse.inaproc.id/cianjurkab/home", base));
+        assert!(spse_url_allowed("https://sirup.inaproc.id/x", base));
+        assert!(spse_url_allowed("https://inaproc.id/x", base));
+        // Host asing, mirip/typosquat, dan userinfo menyamar: ditolak.
+        assert!(!spse_url_allowed("https://evil.test/x", base));
+        assert!(!spse_url_allowed("https://spse.inaproc.id.evil.test/x", base));
+        assert!(!spse_url_allowed("https://evilinaproc.id/x", base));
+        assert!(!spse_url_allowed("https://spse.inaproc.id@evil.test/x", base));
+        // Skema/port tidak lazim untuk host Inaproc selain base.
+        assert!(!spse_url_allowed("http://spse.inaproc.id/x", base));
+        assert!(!spse_url_allowed("https://sirup.inaproc.id:8443/x", base));
+        assert!(!spse_url_allowed("bukan url", base));
+        // Base stub http lokal (tes): hanya host+port+skema yang sama.
+        let stub = "http://127.0.0.1:18080";
+        assert!(spse_url_allowed("http://127.0.0.1:18080/cianjurkab/home", stub));
+        assert!(!spse_url_allowed("http://127.0.0.1:9999/x", stub));
+        assert!(!spse_url_allowed("https://127.0.0.1:18080/x", stub));
+    }
 }

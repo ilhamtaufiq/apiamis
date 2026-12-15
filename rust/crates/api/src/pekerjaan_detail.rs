@@ -161,7 +161,7 @@ pub async fn build(
     }
     out.insert("output".into(), Value::Array(outputs));
 
-    let unmasked = penerima::unmasked_for(pool, headers, query).await?;
+    let unmasked = penerima::unmasked_for(state, actor, headers, query).await?;
     let penerima_rows = penerima::rows_for_pekerjaan(pool, row.id as i64).await?;
     out.insert(
         "penerima".into(),

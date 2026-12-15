@@ -19,7 +19,7 @@ use sqlx::{mysql::MySqlRow, MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::{
     access, changes, crypt, format::iso8601_utc, koordinat, lookup::carbon_json, media, pagination,
-    require_auth, AppState,
+    penerima, require_auth, AppState,
 };
 
 pub const COLLECTION: &str = "foto/pekerjaan";
@@ -383,6 +383,32 @@ pub(crate) async fn ensure_access(
     }
 }
 
+/// Penerima hanya boleh dipasang pada foto pekerjaan induknya sendiri.
+/// Tanpa ini, `penerima_id` tebakan dari pekerjaan lain membocorkan nama/NIK
+/// penerima itu lewat respons foto.
+pub(crate) fn penerima_scope_ok(penerima_pekerjaan_id: Option<i64>, pekerjaan_id: i64) -> bool {
+    penerima_pekerjaan_id == Some(pekerjaan_id)
+}
+
+async fn ensure_penerima_scope(
+    pool: &MySqlPool,
+    penerima_id: i64,
+    pekerjaan_id: i64,
+) -> Result<(), ApiError> {
+    let owner: Option<i64> =
+        sqlx::query_scalar("SELECT CAST(pekerjaan_id AS SIGNED) FROM tbl_penerima WHERE id = ?")
+            .bind(penerima_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(media::internal)?;
+    if penerima_scope_ok(owner, pekerjaan_id) {
+        Ok(())
+    } else {
+        // Sama untuk penerima tidak ada dan milik pekerjaan lain: tidak membocorkan keberadaan.
+        Err(ApiError::new(StatusCode::FORBIDDEN, FORBIDDEN_MESSAGE))
+    }
+}
+
 async fn pekerjaan_exists(pool: &MySqlPool, id: i64) -> Result<bool, ApiError> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tbl_pekerjaan WHERE id = ?")
         .bind(id)
@@ -440,8 +466,9 @@ async fn log_change(
     .await
 }
 
-/// Nama `penerima.nik` didekripsi dengan `APP_KEY`, seperti cast `encrypted` di Laravel.
-fn decrypt_nik(nik: Option<String>) -> Result<Value, ApiError> {
+/// NIK penerima pada respons foto selalu ter-mask (format yang sama dengan
+/// daftar penerima); nilai mentah hanya lewat endpoint penerima dengan PIN.
+fn decrypt_nik_masked(nik: Option<String>) -> Result<Value, ApiError> {
     let Some(payload) = nik else {
         return Ok(Value::Null);
     };
@@ -450,7 +477,7 @@ fn decrypt_nik(nik: Option<String>) -> Result<Value, ApiError> {
     let key = crypt::key_from_app_key(&app_key).map_err(|e| media::internal(format!("{e:?}")))?;
     let plain =
         crypt::decrypt_string(&key, &payload).map_err(|e| media::internal(format!("{e:?}")))?;
-    Ok(json!(plain))
+    Ok(json!(penerima::mask_nik(Some(&plain))))
 }
 
 /// `FotoResource` (dengan relasi pekerjaan, penerima, dan komponen).
@@ -491,7 +518,7 @@ pub async fn resource(pool: &MySqlPool, app_url: &str, row: &FotoRow) -> Result<
             Some(r) => json!({
                 "id": r.try_get::<i64, _>("id").map_err(media::internal)?,
                 "nama": r.try_get::<Option<String>, _>("nama").map_err(media::internal)?,
-                "nik": decrypt_nik(r.try_get("nik").map_err(media::internal)?)?,
+                "nik": decrypt_nik_masked(r.try_get("nik").map_err(media::internal)?)?,
             }),
             None => Value::Null,
         },
@@ -772,6 +799,9 @@ pub async fn store(
 
     let komponen_id = form.komponen_id.flatten().unwrap_or_default();
     let penerima_id = form.penerima_id.flatten();
+    if let Some(pid) = penerima_id {
+        ensure_penerima_scope(&state.pool, pid, pekerjaan_id).await?;
+    }
     let keterangan = form.keterangan.flatten().unwrap_or_default();
     let caption = form.caption.clone();
     let koordinat_input = form.koordinat.flatten().unwrap_or_default();
@@ -893,6 +923,11 @@ async fn update_impl(
     }
     if let Some(Some(v)) = form.komponen_id {
         next.komponen_id = v;
+    }
+    if let Some(Some(pid)) = form.penerima_id {
+        let target = target_pekerjaan
+            .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, FORBIDDEN_MESSAGE))?;
+        ensure_penerima_scope(&state.pool, pid, target).await?;
     }
     set_nullable(form.penerima_id, &mut next.penerima_id);
     set_nullable(form.unit_index, &mut next.unit_index);
@@ -1229,6 +1264,19 @@ mod tests {
     fn messages(err: ApiError) -> BTreeMap<String, Vec<String>> {
         let body = err.body();
         serde_json::from_value(body["errors"].clone()).unwrap()
+    }
+
+    #[test]
+    fn penerima_must_belong_to_foto_pekerjaan() {
+        assert!(penerima_scope_ok(Some(7), 7));
+        assert!(!penerima_scope_ok(Some(8), 7));
+        assert!(!penerima_scope_ok(None, 7));
+        // Masking NIK respons foto sama dengan daftar penerima.
+        assert_eq!(
+            penerima::mask_nik(Some("3203010101900001")).as_deref(),
+            Some("3203************")
+        );
+        assert_eq!(penerima::mask_nik(None), None);
     }
 
     #[test]

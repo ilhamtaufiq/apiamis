@@ -21,6 +21,9 @@ use std::collections::BTreeMap;
 use crate::{access, crypt, media::internal, pagination, pekerjaan, require_auth, AppState};
 
 const PIN_KEY: &str = "penerima_pin";
+/// Batas tebakan PIN per pengguna (selaras `verify-pin`): hanya kegagalan dihitung.
+const PIN_MAX_FAILURES: usize = 10;
+const PIN_WINDOW_SECS: u64 = 300;
 const SELECT_PENERIMA: &str = "SELECT CAST(id AS SIGNED) AS id, CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id, nama, \
      CAST(jumlah_jiwa AS SIGNED) AS jumlah_jiwa, CAST(nik AS CHAR) AS nik, CAST(alamat AS CHAR) AS alamat, \
      is_komunal, created_at, updated_at FROM tbl_penerima";
@@ -121,6 +124,12 @@ fn pin_matches_value(expected: Option<&str>, pin: Option<&str>) -> bool {
         (Some(expected), Some(pin)) => !expected.is_empty() && !pin.is_empty() && pin == expected,
         _ => false,
     }
+}
+
+/// Masking NIK yang sama dengan daftar penerima (4 karakter pertama), untuk
+/// respons lain yang memuat penerima bersarang (mis. foto).
+pub(crate) fn mask_nik(nik: Option<&str>) -> Option<String> {
+    mask(nik, 4)
 }
 
 /// `PenerimaResource::mask`: tampilkan `$show` karakter pertama, sisanya `*` (maks 12).
@@ -536,13 +545,38 @@ pub(crate) async fn nested(rows: &[PenerimaRow], unmasked: bool) -> Result<Vec<V
         .collect()
 }
 
-/// PIN pada request cocok dengan `app_settings.penerima_pin` (sama dengan daftar penerima).
+/// Keputusan murni membuka masking: PIN benar hanya membuka bila kegagalan
+/// dalam jendela belum mencapai batas. PIN benar tidak pernah dicatat,
+/// jadi pemanggilan daftar berulang dengan PIN benar tidak kena batas.
+fn pin_unmasked_decision(correct: bool, failures_in_window: usize) -> bool {
+    correct && failures_in_window < PIN_MAX_FAILURES
+}
+
+/// PIN pada request (`X-PIN`/query) membuka masking, dengan batas tebakan:
+/// PIN salah dicatat per pengguna; sesudah 10 kegagalan/5 menit respons
+/// tetap ter-mask (bukan 429, supaya halaman daftar tidak patah) dan PIN
+/// benar pun tidak membuka sampai jendela lewat, sehingga oracle tertutup.
+/// Kunci sama dengan `verify-pin`, jadi anggaran tebakan terbagi.
 pub(crate) async fn unmasked_for(
-    pool: &MySqlPool,
+    state: &AppState,
+    user_id: u64,
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> Result<bool, ApiError> {
-    pin_matches(pool, pin_from(headers, pin_query(query)).as_deref()).await
+    let Some(pin) = pin_from(headers, pin_query(query)).filter(|p| !php_empty(Some(p))) else {
+        return Ok(false);
+    };
+    let key = format!("penerima-pin:{user_id}");
+    let window = std::time::Duration::from_secs(PIN_WINDOW_SECS);
+    if pin_matches(&state.pool, Some(&pin)).await? {
+        Ok(pin_unmasked_decision(
+            true,
+            state.limiter.count(&key, window),
+        ))
+    } else {
+        let _ = state.limiter.hit(&key, PIN_MAX_FAILURES, window);
+        Ok(false)
+    }
 }
 
 /// PIN dari body `verify-pin`: hanya string non-kosong yang dianggap diisi.
@@ -570,8 +604,8 @@ pub async fn verify_pin(
         .limiter
         .hit(
             &format!("penerima-pin:{}", user.user_id),
-            10,
-            std::time::Duration::from_secs(300),
+            PIN_MAX_FAILURES,
+            std::time::Duration::from_secs(PIN_WINDOW_SECS),
         )
         .is_err()
     {
@@ -602,11 +636,7 @@ pub async fn index(
         format!("{where_sql} AND {scope}")
     };
     binds.extend(scope_binds);
-    let unmasked = pin_matches(
-        &state.pool,
-        pin_from(&headers, pin_query(&query)).as_deref(),
-    )
-    .await?;
+    let unmasked = unmasked_for(&state, user.user_id, &headers, &query).await?;
     let base = format!("{}/api/penerima", state.app_url.trim_end_matches('/'));
     list_response(
         &state,
@@ -719,11 +749,7 @@ pub async fn show(
         .map_err(internal)?
         .ok_or_else(ApiError::not_found)?;
     ensure_access(&state, user.user_id, row.pekerjaan_id).await?;
-    let unmasked = pin_matches(
-        &state.pool,
-        pin_from(&headers, pin_query(&query)).as_deref(),
-    )
-    .await?;
+    let unmasked = unmasked_for(&state, user.user_id, &headers, &query).await?;
     let data = resources(&state.pool, std::slice::from_ref(&row), unmasked).await?;
     Ok(Json(json!({ "data": data.into_iter().next() })).into_response())
 }
@@ -772,11 +798,7 @@ pub async fn store(
         .await
         .map_err(internal)?
         .ok_or_else(|| internal("penerima baru tidak terbaca"))?;
-    let unmasked = pin_matches(
-        &state.pool,
-        pin_from(&headers, pin_query(&query)).as_deref(),
-    )
-    .await?;
+    let unmasked = unmasked_for(&state, user.user_id, &headers, &query).await?;
     let data = resources(&state.pool, std::slice::from_ref(&row), unmasked).await?;
     Ok(Json(json!({ "data": data.into_iter().next() })).into_response())
 }
@@ -854,11 +876,7 @@ pub async fn update(
         .await
         .map_err(internal)?
         .ok_or_else(ApiError::not_found)?;
-    let unmasked = pin_matches(
-        &state.pool,
-        pin_from(&headers, pin_query(&query)).as_deref(),
-    )
-    .await?;
+    let unmasked = unmasked_for(&state, user.user_id, &headers, &query).await?;
     let data = resources(&state.pool, std::slice::from_ref(&row), unmasked).await?;
     Ok(Json(json!({ "data": data.into_iter().next() })).into_response())
 }
@@ -902,11 +920,7 @@ pub async fn by_pekerjaan(
         "{}/api/penerima/pekerjaan/{pekerjaan_id}",
         state.app_url.trim_end_matches('/')
     );
-    let unmasked = pin_matches(
-        &state.pool,
-        pin_from(&headers, pin_query(&query)).as_deref(),
-    )
-    .await?;
+    let unmasked = unmasked_for(&state, user.user_id, &headers, &query).await?;
     let pid: i64 = pekerjaan_id.parse().unwrap_or(-1);
     list_response(
         &state,
@@ -1154,6 +1168,13 @@ mod tests {
         assert!(!pin_matches_value(Some("987654"), None));
         assert!(!pin_matches_value(Some("987654"), Some("123456")));
         assert!(pin_matches_value(Some("987654"), Some("987654")));
+        // PIN benar membuka selama kegagalan belum mencapai batas, dan tidak
+        // dicatat: berapa pun pemanggilan benar, keputusan tetap membuka.
+        assert!(pin_unmasked_decision(true, 0));
+        assert!(pin_unmasked_decision(true, PIN_MAX_FAILURES - 1));
+        // Sesudah batas kegagalan, PIN benar pun tidak membuka (oracle tertutup).
+        assert!(!pin_unmasked_decision(true, PIN_MAX_FAILURES));
+        assert!(!pin_unmasked_decision(false, 0));
     }
 
     #[test]

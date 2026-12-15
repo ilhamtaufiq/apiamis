@@ -433,10 +433,10 @@ async fn google_redirect_returns_url_and_stores_state_for_ten_minutes() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(
-        row,
-        state_row("mobile", "pengawas://oauth-callback").as_str()
-    );
+    // State kini juga memuat nonce pengikat sesi browser.
+    assert!(row.contains("\"platform\";s:6:\"mobile\""), "{row}");
+    assert!(row.contains("pengawas://oauth-callback"), "{row}");
+    assert!(row.contains("\"nonce\""), "{row}");
     delete_cache(&pool, &key).await;
 }
 
@@ -475,7 +475,7 @@ async fn google_callback_creates_user_with_default_role_and_returns_token() {
     cleanup_users(&pool, &[NEW_EMAIL]).await;
     let endpoints = stub_google(
         true,
-        json!({ "sub": "uji-sub-1", "name": "Uji Baru", "email": NEW_EMAIL, "picture": "https://img.example.test/p.png" }),
+        json!({ "sub": "uji-sub-1", "name": "Uji Baru", "email": NEW_EMAIL, "picture": "https://img.example.test/p.png", "email_verified": true }),
     )
     .await;
     let google = google_client(endpoints);
@@ -491,7 +491,7 @@ async fn google_callback_creates_user_with_default_role_and_returns_token() {
     .await;
 
     let q = query(&[("code", "uji-code"), ("state", state)]);
-    let res = auth_oauth::callback_response(&pool, &q, &google).await;
+    let res = auth_oauth::callback_response(&pool, &q, &google, &HeaderMap::new(), "http://localhost").await;
     assert_eq!(res.status(), StatusCode::FOUND);
     let loc = location(res.headers());
     assert!(loc.starts_with("http://127.0.0.1:9/cb-uji#token="), "{loc}");
@@ -540,7 +540,7 @@ async fn google_callback_creates_user_with_default_role_and_returns_token() {
         600,
     )
     .await;
-    let res = auth_oauth::callback_response(&pool, &q, &google).await;
+    let res = auth_oauth::callback_response(&pool, &q, &google, &HeaderMap::new(), "http://localhost").await;
     assert!(location(res.headers()).contains("#token="));
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE email = ?")
         .bind(NEW_EMAIL)
@@ -578,14 +578,21 @@ async fn google_callback_updates_existing_user_by_email() {
     let google = google_client(
         stub_google(
             true,
-            json!({ "sub": "uji-sub-lama", "name": "Lama Diperbarui", "email": EXISTING_EMAIL }),
+            json!({ "sub": "uji-sub-lama", "name": "Lama Diperbarui", "email": EXISTING_EMAIL, "email_verified": true }),
         )
         .await,
     );
-    let q = query(&[("code", "uji-code")]);
-    let res = auth_oauth::callback_response(&pool, &q, &google).await;
+    let state = "uji-state-lama-0000000000000000000000000";
+    insert_laravel_row(
+        &pool,
+        &cache_key(&format!("oauth_state:{state}")),
+        &state_row("mobile", "pengawas://oauth-callback"),
+        600,
+    )
+    .await;
+    let q = query(&[("code", "uji-code"), ("state", state)]);
+    let res = auth_oauth::callback_response(&pool, &q, &google, &HeaderMap::new(), "http://localhost").await;
     let loc = location(res.headers());
-    // Tanpa state tersimpan: redirect ke FRONTEND_URL (web), jadi cukup cek fragment token.
     let token = fragment_value(&loc, "token").expect("token di fragment");
     let who = auth::authenticate(&pool, &token).await.unwrap();
     assert_eq!(
@@ -619,8 +626,16 @@ async fn google_callback_token_failure_redirects_with_error_and_no_user() {
         )
         .await,
     );
-    let q = query(&[("code", "kode-salah")]);
-    let res = auth_oauth::callback_response(&pool, &q, &google).await;
+    let state = "uji-state-gagal-000000000000000000000000";
+    insert_laravel_row(
+        &pool,
+        &cache_key(&format!("oauth_state:{state}")),
+        &state_row("mobile", "pengawas://oauth-callback"),
+        600,
+    )
+    .await;
+    let q = query(&[("code", "kode-salah"), ("state", state)]);
+    let res = auth_oauth::callback_response(&pool, &q, &google, &HeaderMap::new(), "http://localhost").await;
     assert_eq!(res.status(), StatusCode::FOUND);
     let loc = location(res.headers());
     assert!(

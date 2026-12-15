@@ -679,9 +679,13 @@ fn multipart_body(fields: &Fields) -> Vec<u8> {
 }
 
 async fn post_multipart(s: &Session, path: &str, fields: &Fields, referer: &str) -> Result<Resp, SpseError> {
-    let rb = spse::with_cookies(no_redirect_client().post(spse::absolute_url(s, path)), &s.cookies)
-        .header(header::REFERER, spse::absolute_url(s, referer))
-        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={BOUNDARY}"))
+    let url = spse::guard_spse_url(s, path)?;
+    let mut rb = spse::with_cookies(no_redirect_client().post(url), &s.cookies)
+        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={BOUNDARY}"));
+    if let Ok(r) = spse::guard_spse_url(s, referer) {
+        rb = rb.header(header::REFERER, r);
+    }
+    let rb = rb
         .body(multipart_body(fields));
     let resp = spse::send(rb).await.map_err(|e| SpseError::Failed(e.to_string()))?;
     spse::assert_authenticated(&resp)?;
@@ -689,8 +693,11 @@ async fn post_multipart(s: &Session, path: &str, fields: &Fields, referer: &str)
 }
 
 async fn post_action(s: &Session, path: &str, referer: &str) -> Result<Resp, SpseError> {
-    let rb = spse::with_cookies(no_redirect_client().post(spse::absolute_url(s, path)), &s.cookies)
-        .header(header::REFERER, spse::absolute_url(s, referer));
+    let url = spse::guard_spse_url(s, path)?;
+    let mut rb = spse::with_cookies(no_redirect_client().post(url), &s.cookies);
+    if let Ok(r) = spse::guard_spse_url(s, referer) {
+        rb = rb.header(header::REFERER, r);
+    }
     let resp = spse::send(rb).await.map_err(|e| SpseError::Failed(e.to_string()))?;
     spse::assert_authenticated(&resp)?;
     Ok(resp)
@@ -709,6 +716,10 @@ async fn fetch_token(s: &Session, referer: &str) -> Result<String, SpseError> {
         }
     }
     for url in pages {
+        // Referer dari HTML bisa URL absolut asing: lewati, cookie tidak ikut.
+        if !spse::spse_url_allowed(&url, &spse::spse_root()) {
+            continue;
+        }
         let rb = spse::with_cookies(spse::client().get(&url), &s.cookies).header(header::ACCEPT, PAGE_ACCEPT);
         let resp = spse::send(rb).await.map_err(|e| SpseError::Failed(e.to_string()))?;
         if !(200..300).contains(&resp.status) {
