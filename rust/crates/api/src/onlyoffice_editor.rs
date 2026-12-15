@@ -546,7 +546,7 @@ pub async fn config(
     if !settings.enabled() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "ONLYOFFICE Document Server belum dikonfigurasi.",
+            "ONLYOFFICE Document Server atau secret JWT belum dikonfigurasi.",
         ));
     }
     let extension = media.extension();
@@ -656,10 +656,8 @@ pub async fn config(
             },
         },
     });
-    if !settings.jwt_secret.is_empty() {
-        let token = onlyoffice::jwt_encode(&config, &settings.jwt_secret);
-        config["token"] = json!(token);
-    }
+    // enabled() menjamin secret tidak kosong.
+    config["token"] = json!(onlyoffice::jwt_encode(&config, &settings.jwt_secret));
 
     Ok(Json(json!({
         "data": {

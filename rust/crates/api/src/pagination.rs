@@ -9,6 +9,20 @@ use std::collections::HashMap;
 
 pub const DEFAULT_PER_PAGE: u64 = 15;
 
+/// Batas atas `per_page` eksplisit. Frontend memakai 1000 untuk master desa,
+/// jadi batasnya 1000, bukan 100.
+pub const MAX_PER_PAGE: u64 = 1000;
+
+/// Batas total baris untuk mode `per_page=-1` (semua baris). Konvensinya tetap
+/// dipertahankan karena dipakai peta, laporan, dan picker, tetapi satu
+/// permintaan tidak lagi bisa menarik tabel tanpa batas.
+pub const MAX_ALL_ROWS: u64 = 10000;
+
+/// Jepit `per_page` eksplisit ke `MAX_PER_PAGE`.
+pub fn cap_per_page(per_page: u64) -> u64 {
+    per_page.min(MAX_PER_PAGE)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageParams {
     pub page: u64,
@@ -21,11 +35,13 @@ pub fn page_params(query: &HashMap<String, String>) -> PageParams {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|p| *p >= 1)
         .unwrap_or(1);
-    let per_page = query
-        .get("per_page")
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|p| *p >= 1)
-        .unwrap_or(DEFAULT_PER_PAGE);
+    let per_page = cap_per_page(
+        query
+            .get("per_page")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|p| *p >= 1)
+            .unwrap_or(DEFAULT_PER_PAGE),
+    );
     PageParams { page, per_page }
 }
 
@@ -264,5 +280,16 @@ mod tests {
         );
         assert_eq!(v["meta"]["last_page"], 2);
         assert_eq!(v["meta"]["links"].as_array().unwrap().len(), 4);
+    }
+    #[test]
+    fn per_page_is_capped_at_1000() {
+        let q = |v: &str| HashMap::from([("per_page".to_string(), v.to_string())]);
+        assert_eq!(page_params(&q("1000")).per_page, 1000);
+        assert_eq!(page_params(&q("1001")).per_page, 1000);
+        assert_eq!(page_params(&q("999999")).per_page, 1000);
+        // -1 bukan angka u64 valid di sini: jatuh ke default, mode "semua"
+        // ditangani handler masing-masing dengan cap MAX_ALL_ROWS.
+        assert_eq!(page_params(&q("-1")).per_page, DEFAULT_PER_PAGE);
+        assert_eq!(cap_per_page(50), 50);
     }
 }

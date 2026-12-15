@@ -545,7 +545,10 @@ pub async fn index(
     if all {
         let rows = query_rows(
             &state.pool,
-            &format!("{SELECT_ROW}{where_sql} ORDER BY route_path, id"),
+            &format!(
+                "{SELECT_ROW}{where_sql} ORDER BY route_path, id LIMIT {}",
+                pagination::MAX_ALL_ROWS
+            ),
             &binds,
         )
         .await?;

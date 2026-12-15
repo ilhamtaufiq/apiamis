@@ -679,7 +679,10 @@ pub async fn index(
     let fetch_all_rows = by_pekerjaan || per_page_raw.trim() == "-1";
 
     if fetch_all_rows {
-        let all_sql = format!("{select}{where_sql} ORDER BY f.id");
+        let all_sql = format!(
+            "{select}{where_sql} ORDER BY f.id LIMIT {}",
+            pagination::MAX_ALL_ROWS
+        );
         let mut q = sqlx::query(&all_sql);
         for b in &binds {
             q = q.bind(b);
@@ -699,11 +702,13 @@ pub async fn index(
         return Ok(Json(json!({ "data": data })).into_response());
     }
 
-    let per_page = per_page_raw
-        .parse::<u64>()
-        .ok()
-        .filter(|v| *v >= 1)
-        .unwrap_or(20);
+    let per_page = pagination::cap_per_page(
+        per_page_raw
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v >= 1)
+            .unwrap_or(20),
+    );
     let page = query
         .get("page")
         .and_then(|v| v.parse::<u64>().ok())

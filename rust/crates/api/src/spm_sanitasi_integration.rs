@@ -303,7 +303,7 @@ async fn paginate(
         r["infrastruktur_count"].as_i64().unwrap_or(0) > 0 || r["pekerjaan_count"].as_i64().unwrap_or(0) > 0
     });
 
-    let per_page = f.per_page.max(1);
+    let per_page = f.per_page.clamp(1, crate::pagination::MAX_PER_PAGE as i64);
     let total = rows.len() as i64;
     let last_page = ((total + per_page - 1) / per_page).max(1);
     let page = f.page.max(1).min(last_page);

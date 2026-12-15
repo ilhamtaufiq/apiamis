@@ -618,11 +618,13 @@ pub async fn index(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers).await?;
-    let per_page = query
-        .get("per_page")
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|v| *v >= 1)
-        .unwrap_or(15);
+    let per_page = crate::pagination::cap_per_page(
+        query
+            .get("per_page")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(15),
+    );
     let page = query
         .get("page")
         .and_then(|v| v.parse::<u64>().ok())

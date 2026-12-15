@@ -1497,7 +1497,7 @@ pub async fn paginate_integration(
     if let Some(st) = sync_status_filter {
         rows.retain(|r| r.get("sync_status").and_then(Value::as_str) == Some(st));
     }
-    let per_page = per_page.max(1);
+    let per_page = per_page.clamp(1, crate::pagination::MAX_PER_PAGE as i64);
     let total = rows.len() as i64;
     let last_page = std::cmp::max(1, (total + per_page - 1) / per_page);
     let page = page.clamp(1, last_page);
@@ -1548,7 +1548,7 @@ pub async fn paginate_air_minum_pekerjaan(
     }
     q.push(" ORDER BY p.id DESC", vec![]);
     let ids = fetch_i64s(c, &q).await?;
-    let per_page = per_page.max(1);
+    let per_page = per_page.clamp(1, crate::pagination::MAX_PER_PAGE as i64);
     let total = ids.len() as i64;
     let last_page = std::cmp::max(1, (total + per_page - 1) / per_page);
     let page = page.clamp(1, last_page);

@@ -188,7 +188,13 @@ pub async fn index(
         .map(String::as_str);
 
     if query.get("per_page").map(String::as_str) == Some("-1") {
-        let (rows, _) = list(&state.pool, tahun, None).await.map_err(internal)?;
+        let (rows, _) = list(
+            &state.pool,
+            tahun,
+            Some((pagination::MAX_ALL_ROWS, 0)),
+        )
+        .await
+        .map_err(internal)?;
         let data: Vec<Value> = rows.iter().map(to_resource).collect();
         return Ok(Json(json!({ "data": data })));
     }

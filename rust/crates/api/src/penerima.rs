@@ -21,7 +21,6 @@ use std::collections::BTreeMap;
 use crate::{access, crypt, media::internal, pagination, pekerjaan, require_auth, AppState};
 
 const PIN_KEY: &str = "penerima_pin";
-const DEFAULT_PIN: &str = "123456";
 const SELECT_PENERIMA: &str = "SELECT CAST(id AS SIGNED) AS id, CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id, nama, \
      CAST(jumlah_jiwa AS SIGNED) AS jumlah_jiwa, CAST(nik AS CHAR) AS nik, CAST(alamat AS CHAR) AS alamat, \
      is_komunal, created_at, updated_at FROM tbl_penerima";
@@ -103,8 +102,8 @@ fn pin_from(headers: &HeaderMap, query_pin: Option<&str>) -> Option<String> {
     truthy_header.or_else(|| query_pin.map(str::to_string))
 }
 
-/// `$pin === AppSetting::getValue(penerima_pin, '123456')`. Setting yang ada tetapi bernilai NULL
-/// menghasilkan `None`, sehingga PIN kosong dianggap cocok (perilaku Laravel, lihat T37).
+/// PIN cocok hanya bila setting `penerima_pin` ada, tidak NULL/kosong, dan sama persis.
+/// Tanpa setting tidak ada PIN bawaan: data tetap ter-mask (fail-closed).
 async fn pin_matches(pool: &MySqlPool, pin: Option<&str>) -> Result<bool, ApiError> {
     let row: Option<Option<String>> = sqlx::query_scalar(
         "SELECT CAST(`value` AS CHAR) FROM app_settings WHERE `key` = ? ORDER BY id LIMIT 1",
@@ -113,11 +112,15 @@ async fn pin_matches(pool: &MySqlPool, pin: Option<&str>) -> Result<bool, ApiErr
     .fetch_optional(pool)
     .await
     .map_err(internal)?;
-    let expected = match row {
-        Some(v) => v,
-        None => Some(DEFAULT_PIN.to_string()),
-    };
-    Ok(pin.map(str::to_string) == expected)
+    Ok(pin_matches_value(row.flatten().as_deref(), pin))
+}
+
+/// Keputusan murni `pin_matches`, dipisah supaya bisa dites tanpa database.
+fn pin_matches_value(expected: Option<&str>, pin: Option<&str>) -> bool {
+    match (expected, pin) {
+        (Some(expected), Some(pin)) => !expected.is_empty() && !pin.is_empty() && pin == expected,
+        _ => false,
+    }
 }
 
 /// `PenerimaResource::mask`: tampilkan `$show` karakter pertama, sisanya `*` (maks 12).
@@ -437,7 +440,9 @@ fn per_page_of(query: &HashMap<String, String>, default: u64) -> Option<u64> {
     match query.get("per_page").map(|v| v.trim()) {
         None => Some(default),
         Some("-1") => None,
-        Some(v) => Some(v.parse::<u64>().ok().filter(|n| *n >= 1).unwrap_or(default)),
+        Some(v) => Some(pagination::cap_per_page(
+            v.parse::<u64>().ok().filter(|n| *n >= 1).unwrap_or(default),
+        )),
     }
 }
 
@@ -559,7 +564,22 @@ pub async fn verify_pin(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
+    // Batas percobaan per pengguna: PIN pendek tidak boleh ditebak tanpa batas.
+    if state
+        .limiter
+        .hit(
+            &format!("penerima-pin:{}", user.user_id),
+            10,
+            std::time::Duration::from_secs(300),
+        )
+        .is_err()
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Terlalu banyak percobaan PIN. Coba lagi nanti.",
+        ));
+    }
     let valid = match pin_from_body(&body) {
         Some(pin) => pin_matches(&state.pool, Some(pin)).await?,
         None => false,
@@ -641,17 +661,16 @@ async fn list_response(
         q.fetch_one(&state.pool).await.map_err(internal)? as u64
     };
     let page = page_of(query);
-    let mut sql =
-        format!("{SELECT_PENERIMA_ALIAS}{where_sql} ORDER BY p.created_at DESC, p.id DESC");
-    if per_page.is_some() {
-        sql.push_str(" LIMIT ? OFFSET ?");
-    }
+    let sql = format!(
+        "{SELECT_PENERIMA_ALIAS}{where_sql} ORDER BY p.created_at DESC, p.id DESC LIMIT ? OFFSET ?"
+    );
     let mut q = sqlx::query(&sql);
     for b in binds {
         q = q.bind(b);
     }
-    if let Some(pp) = per_page {
-        q = q.bind(pp).bind((page - 1) * pp);
+    match per_page {
+        Some(pp) => q = q.bind(pp).bind((page - 1) * pp),
+        None => q = q.bind(pagination::MAX_ALL_ROWS).bind(0u64),
     }
     let rows = q
         .fetch_all(&state.pool)
@@ -1125,6 +1144,16 @@ mod tests {
         assert_eq!(mask(Some("abc"), 4).unwrap(), "***");
         assert_eq!(mask(Some(""), 4).unwrap(), "");
         assert_eq!(mask(None, 4), None);
+    }
+
+    #[test]
+    fn pin_without_setting_never_matches() {
+        // Tanpa setting, NULL, atau kosong: tidak ada PIN yang cocok, termasuk bawaan lama.
+        assert!(!pin_matches_value(None, Some("123456")));
+        assert!(!pin_matches_value(Some(""), Some("")));
+        assert!(!pin_matches_value(Some("987654"), None));
+        assert!(!pin_matches_value(Some("987654"), Some("123456")));
+        assert!(pin_matches_value(Some("987654"), Some("987654")));
     }
 
     #[test]

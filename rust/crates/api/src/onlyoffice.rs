@@ -3,8 +3,9 @@
 //! Setara `OnlyOffice\OnlyOfficeConverter`, `OnlyOfficeDownloadToken`, `OnlyOfficeJwt`,
 //! `DocumentPdfConverter`, dan `OnlyOfficeController::download` di Laravel.
 //! Konfigurasi dibaca dari environment: `ONLYOFFICE_DOCUMENT_SERVER_URL`, `ONLYOFFICE_JWT_SECRET`,
-//! dan `ONLYOFFICE_DOWNLOAD_TOKEN_TTL` (menit, default 120). Bila `ONLYOFFICE_JWT_SECRET` kosong,
-//! token unduhan memakai `APP_KEY`, sama dengan `OnlyOfficeDownloadToken::secret()`.
+//! dan `ONLYOFFICE_DOWNLOAD_TOKEN_TTL` (menit, default 120). Bila `ONLYOFFICE_JWT_SECRET`
+//! kosong, fitur ONLYOFFICE nonaktif (fail-closed): tidak ada token yang dibuat atau
+//! diterima dengan kunci kosong. API utama tetap berjalan.
 
 use std::{
     collections::HashMap,
@@ -57,7 +58,7 @@ fn http_client() -> &'static reqwest::Client {
 pub struct Settings {
     /// URL Document Server tanpa garis miring di akhir. Kosong berarti tidak aktif.
     pub server_url: String,
-    /// Secret JWT. Kosong berarti request konversi tidak diberi token.
+    /// Secret JWT. Kosong berarti fitur ONLYOFFICE nonaktif.
     pub jwt_secret: String,
 }
 
@@ -73,8 +74,18 @@ impl Settings {
         }
     }
 
+    /// Aktif hanya bila Document Server dan secret JWT sama-sama terisi.
     pub fn enabled(&self) -> bool {
-        !self.server_url.is_empty()
+        if self.server_url.is_empty() {
+            return false;
+        }
+        if self.jwt_secret.is_empty() {
+            tracing::error!(
+                "ONLYOFFICE nonaktif: ONLYOFFICE_JWT_SECRET kosong, token tidak dibuat"
+            );
+            return false;
+        }
+        true
     }
 
     /// Secret untuk token unduhan: JWT secret, atau `APP_KEY` bila JWT secret kosong.
@@ -163,11 +174,8 @@ pub async fn convert_to_pdf(
         "title": title,
         "url": file_url,
     });
-    let body = if settings.jwt_secret.is_empty() {
-        payload
-    } else {
-        json!({ "token": jwt_encode(&payload, &settings.jwt_secret) })
-    };
+    // enabled() di atas menjamin secret tidak kosong.
+    let body = json!({ "token": jwt_encode(&payload, &settings.jwt_secret) });
 
     let mut converter = reqwest::Url::parse(&format!("{}/converter", settings.server_url)).ok()?;
     converter.query_pairs_mut().append_pair("shardkey", key);
@@ -239,8 +247,10 @@ pub async fn media_download(
         .unwrap_or(0);
     let token = query.get("token").cloned().unwrap_or_default();
     let settings = Settings::from_env();
-    let expected = download_token(id, expires, &settings.download_secret());
-    let valid = expires > 0
+    let secret = settings.download_secret();
+    let expected = download_token(id, expires, &secret);
+    let valid = !secret.is_empty()
+        && expires > 0
         && expires >= now_secs()
         && !token.is_empty()
         && constant_time_eq(&expected, &token);
@@ -506,8 +516,10 @@ pub async fn temp_download(
         .unwrap_or(0);
     let token = query.get("token").cloned().unwrap_or_default();
     let settings = Settings::from_env();
-    let expected = temp_token(&file, expires, &settings.download_secret());
-    let valid = expires > 0
+    let secret = settings.download_secret();
+    let expected = temp_token(&file, expires, &secret);
+    let valid = !secret.is_empty()
+        && expires > 0
         && expires >= now_secs()
         && !token.is_empty()
         && constant_time_eq(&expected, &token);
@@ -531,4 +543,28 @@ pub async fn temp_download(
         bytes,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_secret_disables_onlyoffice() {
+        let s = Settings {
+            server_url: "http://ds.local".into(),
+            jwt_secret: String::new(),
+        };
+        assert!(!s.enabled());
+        let s = Settings {
+            server_url: "http://ds.local".into(),
+            jwt_secret: "rahasia".into(),
+        };
+        assert!(s.enabled());
+        let s = Settings {
+            server_url: String::new(),
+            jwt_secret: "rahasia".into(),
+        };
+        assert!(!s.enabled());
+    }
 }

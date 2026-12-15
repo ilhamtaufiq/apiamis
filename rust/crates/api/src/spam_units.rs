@@ -803,7 +803,7 @@ pub(crate) async fn index_data(
     }
 
     let per_raw = query.get("per_page").map(String::as_str).unwrap_or("15");
-    let per_page = si::php_int(per_raw).max(1) as u64;
+    let per_page = pagination::cap_per_page(si::php_int(per_raw).max(1) as u64);
     let params = pagination::page_params(&query);
 
     let mut conn = state.pool.acquire().await.map_err(sql_err)?;

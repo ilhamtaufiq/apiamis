@@ -4,6 +4,8 @@
 //! 1. Admin selalu boleh.
 //! 2. Path di whitelist boleh.
 //! 3. Ada rule aktif untuk path + method (exact, lalu pola `:param`): cek `allowed_roles`.
+//!    Rule mutasi dengan `allowed_roles` kosong ditolak untuk non-admin (fail-closed);
+//!    rule baca kosong tetap berarti semua pengguna yang login boleh.
 //! 4. Tanpa rule: route admin-only ditolak.
 //! 5. Tanpa rule: method mutasi ditolak kecuali prefix path ada di daftar resource.
 //! 6. Selain itu boleh.
@@ -178,9 +180,17 @@ pub fn decide(
         return Decision::Allow;
     }
     if let Some(rule) = find_rule(rules, &path) {
-        if rule.allowed_roles.is_empty()
-            || rule.allowed_roles.iter().any(|r| user_roles.contains(r))
-        {
+        if rule.allowed_roles.is_empty() {
+            // Rule mutasi tanpa role bukan izin untuk semua orang: itu konfigurasi
+            // yang belum diisi, jadi non-admin ditolak sampai admin mengisi role-nya.
+            if is_mutation(method) {
+                return Decision::DenyRule {
+                    required_roles: Vec::new(),
+                };
+            }
+            return Decision::Allow;
+        }
+        if rule.allowed_roles.iter().any(|r| user_roles.contains(r)) {
             return Decision::Allow;
         }
         return Decision::DenyRule {
@@ -312,6 +322,25 @@ mod tests {
             decide(false, &roles(&[]), "/api/desa", "GET", &rules),
             Decision::Allow
         );
+    }
+
+    #[test]
+    fn rule_with_empty_roles_denies_mutation_for_non_admin() {
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let rules = [rule("/kontrak/:id", method, &[])];
+            assert_eq!(
+                decide(false, &roles(&["pengawas"]), "/api/kontrak/3", method, &rules),
+                Decision::DenyRule {
+                    required_roles: Vec::new()
+                },
+                "{method} dengan allowed_roles kosong harus ditolak"
+            );
+            // Admin tetap boleh.
+            assert_eq!(
+                decide(true, &roles(&[]), "/api/kontrak/3", method, &rules),
+                Decision::Allow
+            );
+        }
     }
 
     #[test]

@@ -321,11 +321,13 @@ pub async fn pekerjaan_index(
     }
 
     let page = pagination::page_params(&query).page;
-    let per_page = query
-        .get("per_page")
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|p| *p >= 1)
-        .unwrap_or(15);
+    let per_page = pagination::cap_per_page(
+        query
+            .get("per_page")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|p| *p >= 1)
+            .unwrap_or(15),
+    );
     let filter = PekerjaanFilter::from_query(&query);
 
     let items = items_in_context(&state.pool, "pekerjaan")
@@ -535,11 +537,13 @@ pub async fn post_index(
     require_full_access(&state, &headers).await?;
 
     let page = pagination::page_params(&query).page;
-    let per_page = query
-        .get("per_page")
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|p| *p >= 1)
-        .unwrap_or(15);
+    let per_page = pagination::cap_per_page(
+        query
+            .get("per_page")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|p| *p >= 1)
+            .unwrap_or(15),
+    );
     let items = items_in_context(&state.pool, "post_pekerjaan")
         .await
         .map_err(internal)?;
