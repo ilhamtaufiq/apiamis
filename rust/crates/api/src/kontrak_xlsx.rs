@@ -602,6 +602,12 @@ pub(crate) fn read_rows(bytes: &[u8], ext: &str) -> Result<(Vec<String>, Vec<Imp
             .from_reader(bytes);
         let mut all: Vec<(u64, Vec<Cell>)> = Vec::new();
         for (i, rec) in reader.records().enumerate() {
+            if i >= crate::xlsx_guard::MAX_SHEET_ROWS {
+                return Err(format!(
+                    "Berkas memiliki lebih dari {} baris.",
+                    crate::xlsx_guard::MAX_SHEET_ROWS
+                ));
+            }
             let rec = rec.map_err(|e| e.to_string())?;
             let cells = rec
                 .iter()
@@ -626,12 +632,14 @@ pub(crate) fn read_rows(bytes: &[u8], ext: &str) -> Result<(Vec<String>, Vec<Imp
             .collect();
         (headings, all)
     } else {
+        crate::xlsx_guard::cek_zip_bomb(bytes)?;
         let mut wb =
             open_workbook_auto_from_rs(Cursor::new(bytes.to_vec())).map_err(|e| e.to_string())?;
         let range = wb
             .worksheet_range_at(0)
             .ok_or("Berkas tidak memiliki sheet")?
             .map_err(|e| e.to_string())?;
+        crate::xlsx_guard::cek_dimensi_sheet(range.height(), range.width())?;
         let start_row = range.start().map(|(r, _)| r as u64).unwrap_or(0);
         let mut all: Vec<(u64, Vec<Cell>)> = range
             .rows()

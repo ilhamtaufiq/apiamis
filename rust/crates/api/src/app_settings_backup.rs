@@ -1306,8 +1306,30 @@ pub async fn restore_from_zip(pool: &MySqlPool, zip_path: &Path) -> Result<Value
     }))
 }
 
-/// Entri media di ZIP: indeks entri dan path tujuan.
-type MediaEntry = (usize, PathBuf);
+/// Entri media di ZIP: indeks entri, akar disk, dan path relatif di bawah akar.
+type MediaEntry = (usize, PathBuf, PathBuf);
+
+/// Path media sah dari backup buatan sendiri: `{media_id}/{berkas...}`.
+/// Komponen pertama wajib id media numerik dan semua komponen normal
+/// (tanpa `..`, path absolut, atau komponen kosong), supaya restore tidak
+/// bisa menulis berkas sembarang di akar disk.
+fn media_rel_valid(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    let Some(Component::Normal(first)) = comps.next() else {
+        return false;
+    };
+    if first.to_str().is_none_or(|s| s.parse::<u64>().is_err()) {
+        return false;
+    }
+    let mut count = 1usize;
+    for c in comps {
+        if !matches!(c, Component::Normal(_)) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
 
 /// Periksa isi ZIP sebelum database diubah: ada `database.sql`, disk media didukung, path aman.
 fn prepare_restore(zip_path: &Path, extract_dir: &Path) -> Result<Vec<MediaEntry>, ApiError> {
@@ -1318,8 +1340,12 @@ fn prepare_restore(zip_path: &Path, extract_dir: &Path) -> Result<Vec<MediaEntry
     let mut has_sql = false;
     let mut media = Vec::new();
     for i in 0..zip.len() {
-        let Some(name) = zip.name_for_index(i).map(str::to_string) else {
-            continue;
+        let (name, is_symlink) = {
+            let entry = zip.by_index(i).map_err(internal)?;
+            let symlink = entry
+                .unix_mode()
+                .is_some_and(|m| m & 0o170000 == 0o120000);
+            (entry.name().to_string(), symlink)
         };
         if name == SQL_NAME {
             has_sql = true;
@@ -1331,6 +1357,11 @@ fn prepare_restore(zip_path: &Path, extract_dir: &Path) -> Result<Vec<MediaEntry
         if name.ends_with('/') {
             continue;
         }
+        if is_symlink {
+            return Err(unprocessable(
+                "Entri media berupa symlink di dalam backup ditolak.",
+            ));
+        }
         let Some((disk, rel)) = rest.split_once('/') else {
             continue;
         };
@@ -1339,14 +1370,10 @@ fn prepare_restore(zip_path: &Path, extract_dir: &Path) -> Result<Vec<MediaEntry
                 "Disk media '{disk}' belum didukung di layanan Rust."
             ))
         })?;
-        let safe = !rel.is_empty()
-            && Path::new(rel)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)));
-        if !safe {
+        if !media_rel_valid(Path::new(rel)) {
             return Err(unprocessable("Path media di dalam backup tidak valid."));
         }
-        media.push((i, root.join(rel)));
+        media.push((i, root, PathBuf::from(rel)));
     }
     if !has_sql {
         return Err(unprocessable("Database dump tidak ditemukan di backup"));
@@ -1425,15 +1452,69 @@ async fn exec_statement(
 }
 
 /// Salin `media/{disk}/{rel}` dari ZIP ke akar disk. Dipanggil di `spawn_blocking`.
+///
+/// Tujuan dikurung di bawah akar disk: direktori perantara dibuat satu per
+/// satu dan symlink di jalur mana pun ditolak, lalu parent yang sudah ada
+/// di-canonicalize dan wajib berawalan akar yang juga di-canonicalize.
+/// Tanpa ini, symlink yang sudah ada di dalam akar (mis. folder media_id
+/// berupa symlink) membuat penulisan lolos ke luar akar.
 fn restore_media(zip_path: &Path, entries: &[MediaEntry]) -> Result<(), ApiError> {
     let file = std::fs::File::open(zip_path).map_err(internal)?;
     let mut zip = ZipArchive::new(file).map_err(internal)?;
-    for (index, target) in entries {
-        let mut entry = zip.by_index(*index).map_err(internal)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(internal)?;
+    for (index, root, rel) in entries {
+        if !media_rel_valid(rel) {
+            return Err(unprocessable("Path media di dalam backup tidak valid."));
         }
-        let mut out = std::fs::File::create(target).map_err(internal)?;
+        std::fs::create_dir_all(root).map_err(internal)?;
+        let root_canon = std::fs::canonicalize(root).map_err(internal)?;
+
+        // Buat direktori perantara tanpa mengikuti symlink.
+        let mut parent = root.clone();
+        if let Some(rel_parent) = rel.parent() {
+            for comp in rel_parent.components() {
+                let Component::Normal(part) = comp else {
+                    return Err(unprocessable("Path media di dalam backup tidak valid."));
+                };
+                parent.push(part);
+                match std::fs::symlink_metadata(&parent) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(unprocessable(
+                            "Path media di dalam backup melewati symlink.",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::create_dir(&parent).map_err(internal)?;
+                    }
+                    Err(e) => return Err(internal(e)),
+                }
+            }
+        }
+        let parent_canon = std::fs::canonicalize(&parent).map_err(internal)?;
+        if !parent_canon.starts_with(&root_canon) {
+            return Err(unprocessable(
+                "Path media di dalam backup keluar dari akar disk.",
+            ));
+        }
+
+        let target = root.join(rel);
+        if std::fs::symlink_metadata(&target)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(unprocessable(
+                "Path media di dalam backup menimpa symlink.",
+            ));
+        }
+        let mut entry = zip.by_index(*index).map_err(internal)?;
+        if entry
+            .unix_mode()
+            .is_some_and(|m| m & 0o170000 == 0o120000)
+        {
+            return Err(unprocessable(
+                "Entri media berupa symlink di dalam backup ditolak.",
+            ));
+        }
+        let mut out = std::fs::File::create(&target).map_err(internal)?;
         std::io::copy(&mut entry, &mut out).map_err(internal)?;
     }
     Ok(())
@@ -2129,6 +2210,57 @@ mod tests {
             Some("in".into())
         );
         assert_eq!(pick(None, None), None);
+    }
+
+    #[test]
+    fn media_rel_hanya_folder_id_numerik() {
+        assert!(media_rel_valid(Path::new("123/foto.jpg")));
+        assert!(media_rel_valid(Path::new("123/conversions/foto-thumb.jpg")));
+        assert!(!media_rel_valid(Path::new("123")));
+        assert!(!media_rel_valid(Path::new("evil.php")));
+        assert!(!media_rel_valid(Path::new("tmp/evil.php")));
+        assert!(!media_rel_valid(Path::new("../evil.php")));
+        assert!(!media_rel_valid(Path::new("123/../../evil.php")));
+        assert!(!media_rel_valid(Path::new("/etc/passwd")));
+        assert!(!media_rel_valid(Path::new("")));
+    }
+
+    fn zip_media(entries: &[(&str, &[u8])]) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("restore-uji-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("backup.zip");
+        let mut zip = ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        for (name, isi) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(isi).unwrap();
+        }
+        zip.finish().unwrap();
+        (dir, zip_path)
+    }
+
+    #[test]
+    fn restore_media_menulis_di_bawah_akar() {
+        let (dir, zip_path) = zip_media(&[("media/public/7/foto.jpg", b"isi")]);
+        let root = dir.join("storage");
+        let entries = vec![(0usize, root.clone(), PathBuf::from("7/foto.jpg"))];
+        restore_media(&zip_path, &entries).unwrap();
+        assert_eq!(std::fs::read(root.join("7/foto.jpg")).unwrap(), b"isi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_media_tidak_mengikuti_symlink_di_akar() {
+        let (dir, zip_path) = zip_media(&[("media/public/7/foto.jpg", b"isi")]);
+        let root = dir.join("storage");
+        let luar = dir.join("luar");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&luar).unwrap();
+        std::os::unix::fs::symlink(&luar, root.join("7")).unwrap();
+        let entries = vec![(0usize, root.clone(), PathBuf::from("7/foto.jpg"))];
+        assert!(restore_media(&zip_path, &entries).is_err());
+        assert!(!luar.join("foto.jpg").exists(), "tidak boleh menulis keluar akar");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

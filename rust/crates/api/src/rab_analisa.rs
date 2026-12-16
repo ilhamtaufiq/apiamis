@@ -293,6 +293,7 @@ pub fn grid_dari_teks(teks_tempel: &str) -> Vec<Vec<Sel>> {
 
 /// Membaca sheet RAB dari berkas Excel.
 fn grid_dari_berkas(bytes: Vec<u8>) -> Result<Vec<Vec<Sel>>, String> {
+    crate::xlsx_guard::cek_zip_bomb(&bytes)?;
     let mut wb = open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let nama = wb
         .sheet_names()
@@ -300,6 +301,8 @@ fn grid_dari_berkas(bytes: Vec<u8>) -> Result<Vec<Vec<Sel>>, String> {
         .find(|n| n.trim().eq_ignore_ascii_case(SHEET_RAB))
         .ok_or("Sheet RAB tidak ditemukan di berkas ini.")?;
     let range = wb.worksheet_range(&nama).map_err(|e| e.to_string())?;
+    let start_col = range.start().map(|(_, c)| c as usize).unwrap_or(0);
+    crate::xlsx_guard::cek_dimensi_sheet(range.height(), start_col + range.width())?;
     Ok(grid_dari_excel(range))
 }
 
@@ -394,7 +397,18 @@ pub async fn analisa_rab(
     let grid = match (file, teks_tempel) {
         (Some(bytes), _) => grid_dari_berkas(bytes)
             .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e))?,
-        (None, Some(t)) if !t.trim().is_empty() => grid_dari_teks(&t),
+        (None, Some(t)) if !t.trim().is_empty() => {
+            if t.lines().count() > crate::xlsx_guard::MAX_SHEET_ROWS {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "Data tempel memiliki lebih dari {} baris.",
+                        crate::xlsx_guard::MAX_SHEET_ROWS
+                    ),
+                ));
+            }
+            grid_dari_teks(&t)
+        }
         _ => {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,

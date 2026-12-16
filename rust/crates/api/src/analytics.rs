@@ -147,6 +147,9 @@ async fn build(pool: &sqlx::MySqlPool, scope: &Scope) -> Result<Value, sqlx::Err
 }
 
 /// `$content['week_count']` terbesar, minimal 0. Bila 0, dipakai 12 (fallback).
+/// Dijepit ke `MAX_WEEK_COUNT`: data lama bernilai raksasa tidak boleh membuat
+/// loop tren (minggu x progres x item x minggu) meledak; ini endpoint baca,
+/// jadi dijepit, bukan error.
 fn max_weeks(progress: &[ProgressRow]) -> i64 {
     let mut max = 0i64;
     for p in progress {
@@ -157,7 +160,7 @@ fn max_weeks(progress: &[ProgressRow]) -> i64 {
     if max == 0 {
         12
     } else {
-        max
+        max.min(crate::progress_write::MAX_WEEK_COUNT)
     }
 }
 
@@ -265,6 +268,10 @@ mod tests {
         assert_eq!(max_weeks(&[row(Value::Null)]), 12);
         assert_eq!(max_weeks(&[row(json!({"week_count": 4}))]), 4);
         assert_eq!(max_weeks(&[row(json!({"week_count": "6"}))]), 6);
+        assert_eq!(
+            max_weeks(&[row(json!({"week_count": 1_000_000}))]),
+            crate::progress_write::MAX_WEEK_COUNT
+        );
     }
 
     #[test]

@@ -20,6 +20,10 @@ use crate::{
     changes, format::number_like_php, foto, kontrak, lookup::carbon_json, require_auth, AppState,
 };
 
+/// Batas `week_count`: dua tahun mingguan. Pekerjaan satu TA ±52 minggu, addendum bisa
+/// melewati tahun, tetapi nilai tak terbatas membuat analytics berloop kuadratik.
+pub(crate) const MAX_WEEK_COUNT: i64 = 104;
+
 const ITEM_KEYS: [&str; 7] = [
     "nama_item",
     "rincian_item",
@@ -195,7 +199,15 @@ fn validate_store(body: &Value) -> Result<Value, ApiError> {
             .as_i64()
             .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
         {
-            Some(n) if n >= 1 => Some(n),
+            Some(n) if (1..=MAX_WEEK_COUNT).contains(&n) => Some(n),
+            Some(n) if n > MAX_WEEK_COUNT => {
+                foto::add(
+                    &mut errs,
+                    "week_count",
+                    format!("The week count field must not be greater than {MAX_WEEK_COUNT}."),
+                );
+                None
+            }
             Some(_) => {
                 foto::add(
                     &mut errs,
@@ -556,7 +568,8 @@ pub async fn report(
             "pengawas": pengawas_json,
             "items": items,
             "totals": totals,
-            "max_minggu": max_minggu.max(week_count),
+            // Data lama di atas batas dijepit supaya klien tidak merender kolom tanpa batas.
+            "max_minggu": max_minggu.max(week_count).min(MAX_WEEK_COUNT),
         }
     })))
 }
@@ -645,4 +658,25 @@ async fn name_of(
         .await
         .map_err(internal)?;
     Ok(v.flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(week_count: Value) -> Value {
+        json!({
+            "items": [{ "nama_item": "Pipa", "satuan": "m" }],
+            "week_count": week_count,
+        })
+    }
+
+    #[test]
+    fn week_count_dibatasi_104() {
+        assert!(validate_store(&body(json!(52))).is_ok());
+        assert!(validate_store(&body(json!(MAX_WEEK_COUNT))).is_ok());
+        assert!(validate_store(&body(json!(MAX_WEEK_COUNT + 1))).is_err());
+        assert!(validate_store(&body(json!(1_000_000))).is_err());
+        assert!(validate_store(&body(json!(0))).is_err());
+    }
 }
