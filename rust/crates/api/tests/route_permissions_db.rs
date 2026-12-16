@@ -607,7 +607,8 @@ async fn route_permissions_non_admin_reads_follow_laravel_middleware() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = send(
+    // check-access dikecualikan: non-admin boleh mengecek aksesnya sendiri.
+    let (status, c) = send(
         &pool,
         Method::POST,
         "/api/route-permissions/check-access",
@@ -615,7 +616,9 @@ async fn route_permissions_non_admin_reads_follow_laravel_middleware() {
         Some(json!({ "route_path": "/uji-rp-chk/5" })),
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(c["allowed"], true);
+    assert_eq!(c["user_roles"], json!(["pengawas"]));
 
     // Admin tetap bisa memakai check-access untuk rule pengawas.
     let (status, c) = send(
