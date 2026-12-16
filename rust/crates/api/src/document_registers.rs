@@ -26,7 +26,7 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::{
-    berita_acara::lantai_deret_tahun,
+    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
     format::number_like_php,
     lookup::{carbon_json, document_type_json, DocumentTypeRow},
     pagination::{self, PageParams},
@@ -494,19 +494,13 @@ async fn create_in_tx(
 ) -> Result<i64, String> {
     use chrono::Datelike;
     let year = new.tanggal.year() as i64;
+    // Kunci baris deret tahun ini lebih dulu, urutan lock yang sama untuk sequence manual dan
+    // generate otomatis, supaya keduanya tidak balapan.
+    let counter = kunci_deret_tahun(&mut **tx, year)
+        .await
+        .map_err(|e| e.to_string())?;
     let sequence = match new.sequence {
         Some(seq) => {
-            // Kunci baris deret tahun ini lebih dulu (urutan lock sama dengan jalur otomatis),
-            // supaya sequence manual tidak balapan dengan generate otomatis. Bila baris belum ada,
-            // upsert `GREATEST` di bawah yang menjaga deret tidak mundur.
-            let _locked: Option<Option<i64>> = sqlx::query_scalar(
-                "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ? FOR UPDATE",
-            )
-            .bind(year)
-            .bind(SEQ_TYPE)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
             let used: i64 = sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_document_registers WHERE year = ? AND sequence_number = ?",
             )
@@ -521,18 +515,9 @@ async fn create_in_tx(
             seq
         }
         None => {
-            // `lockForUpdate()` pada baris sequence tahun ini.
-            let last: Option<Option<i64>> = sqlx::query_scalar(
-                "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ? FOR UPDATE",
-            )
-            .bind(year)
-            .bind(SEQ_TYPE)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
             // Urutan berikutnya dari lantai deret, bukan counter + 1: counter yang terlanjur di
             // belakang nomor surat/register terbit tidak menerbitkan ulang urutan yang sama.
-            let lantai = lantai_deret_tahun(&mut **tx, year, last.flatten().unwrap_or(0))
+            let lantai = lantai_deret_tahun(&mut **tx, year, counter)
                 .await
                 .map_err(|e| e.to_string())?;
             lantai + 1

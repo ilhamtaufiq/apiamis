@@ -26,7 +26,7 @@ use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 
 use crate::{
-    berita_acara::lantai_deret_tahun,
+    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
     media::internal,
     require_auth,
     skp_jurnal::{as_int, gagal, normalize, VALIDATION_MESSAGE},
@@ -433,18 +433,11 @@ pub async fn store(
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
     // Baris deret tahun ini dikunci sampai commit, sama seperti register: tidak ada dua nomor yang sama.
-    let terakhir: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ? FOR UPDATE",
-    )
-    .bind(tahun)
-    .bind(SEQ_TYPE)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
+    let counter = kunci_deret_tahun(&mut *tx, tahun).await.map_err(internal)?;
     // Urutan berikutnya dari lantai deret, bukan counter + 1: bila counter terlanjur di belakang
     // nomor surat/register yang sudah terbit, generate melompat melewatinya, bukan menabrak
     // UNIQUE (tahun, sequence_number) berulang atau menerbitkan ulang urutan yang sama.
-    let lantai = lantai_deret_tahun(&mut *tx, tahun, terakhir.flatten().unwrap_or(0))
+    let lantai = lantai_deret_tahun(&mut *tx, tahun, counter)
         .await
         .map_err(internal)?;
     let seq = lantai + 1;

@@ -18,8 +18,12 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::{
-    access, audit, berita_acara::lantai_deret_tahun, format::number_like_php, foto, kontrak,
-    lookup::carbon_json, media, pagination, require_auth, AppState,
+    access, audit,
+    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
+    format::number_like_php,
+    foto, kontrak,
+    lookup::carbon_json,
+    media, pagination, require_auth, AppState,
 };
 
 const MODEL: &str = "App\\Models\\KontrakAddendum";
@@ -963,14 +967,9 @@ async fn update_sequence(
     if max_seq == 0 {
         return Ok(());
     }
-    let current: Option<i64> = sqlx::query_scalar(
-        "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = 'berita-acara' FOR UPDATE",
-    )
-    .bind(year)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
-    let current = current.unwrap_or(0);
+    let current = kunci_deret_tahun(&mut **tx, year as i64)
+        .await
+        .map_err(internal)?;
     if (max_seq as i64) > current {
         // `GREATEST`: deret bersama hanya boleh naik, termasuk bila baris tahun ini baru dibuat
         // transaksi lain di antara baca dan tulis ini.

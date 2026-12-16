@@ -61,6 +61,30 @@ pub(crate) async fn lantai_deret_tahun(
     ))
 }
 
+/// Kunci baris deret tahun itu di dalam transaksi pemanggil dan kembalikan counter-nya. Baris
+/// dibuat lebih dulu bila belum ada (tahun baru), supaya `FOR UPDATE` selalu punya baris untuk
+/// dikunci dan dua generate pertama tahun itu tidak menghitung urutan yang sama.
+pub(crate) async fn kunci_deret_tahun(
+    conn: &mut sqlx::MySqlConnection,
+    year: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query(
+        "INSERT IGNORE INTO tbl_document_sequences (year, type, last_number) VALUES (?, ?, 0)",
+    )
+    .bind(year)
+    .bind(SEQUENCE_TYPE)
+    .execute(&mut *conn)
+    .await?;
+    let counter: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ? FOR UPDATE",
+    )
+    .bind(year)
+    .bind(SEQUENCE_TYPE)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(counter.unwrap_or(0))
+}
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
@@ -119,17 +143,8 @@ pub async fn update_sequence(
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
     // Kunci baris deret tahun ini sampai commit, sama seperti jalur generate surat/register.
-    // Bila baris belum ada tidak ada yang terkunci; upsert `GREATEST` di bawah menjaga deret
-    // tidak mundur melawan transaksi lain yang membuat barisnya lebih dulu.
-    let counter: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ? FOR UPDATE",
-    )
-    .bind(year)
-    .bind(SEQUENCE_TYPE)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let lantai = lantai_deret_tahun(&mut *tx, year, counter.flatten().unwrap_or(0))
+    let counter = kunci_deret_tahun(&mut *tx, year).await.map_err(internal)?;
+    let lantai = lantai_deret_tahun(&mut *tx, year, counter)
         .await
         .map_err(internal)?;
     if last < lantai {
