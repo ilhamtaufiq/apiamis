@@ -26,6 +26,7 @@ use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 
 use crate::{
+    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
     media::internal,
     require_auth,
     skp_jurnal::{as_int, gagal, normalize, VALIDATION_MESSAGE},
@@ -375,10 +376,16 @@ pub async fn pratinjau_nomor(
     .bind(tahun)
     .bind(SEQ_TYPE)
     .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?;
+    // Pratinjau dari lantai yang sama dengan jalur simpan: counter yang terlanjur di belakang
+    // nomor terbit tidak menjanjikan urutan yang sudah terpakai.
+    let mut conn = state.pool.acquire().await.map_err(internal)?;
+    let lantai = lantai_deret_tahun(&mut conn, tahun, terakhir.unwrap_or(0))
         .await
         .map_err(internal)?;
-    let nomor = pratinjau(jenis.1.as_deref(), &jenis.0, tanggal, terakhir.unwrap_or(0) as u64);
-    Ok(Json(json!({ "data": { "nomor": nomor, "sequence_number": terakhir.unwrap_or(0) + 1 } })))
+    let nomor = pratinjau(jenis.1.as_deref(), &jenis.0, tanggal, lantai as u64);
+    Ok(Json(json!({ "data": { "nomor": nomor, "sequence_number": lantai + 1 } })))
 }
 
 /// Kode dan template jenis dokumen. Jenis yang tidak ada menjadi error validasi di `type_id`.
@@ -426,18 +433,19 @@ pub async fn store(
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
     // Baris deret tahun ini dikunci sampai commit, sama seperti register: tidak ada dua nomor yang sama.
-    let terakhir: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ? FOR UPDATE",
-    )
-    .bind(tahun)
-    .bind(SEQ_TYPE)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let seq = terakhir.flatten().map_or(1, |l| l + 1);
+    let counter = kunci_deret_tahun(&mut *tx, tahun).await.map_err(internal)?;
+    // Urutan berikutnya dari lantai deret, bukan counter + 1: bila counter terlanjur di belakang
+    // nomor surat/register yang sudah terbit, generate melompat melewatinya, bukan menabrak
+    // UNIQUE (tahun, sequence_number) berulang atau menerbitkan ulang urutan yang sama.
+    let lantai = lantai_deret_tahun(&mut *tx, tahun, counter)
+        .await
+        .map_err(internal)?;
+    let seq = lantai + 1;
+    // `GREATEST`: deret bersama hanya boleh naik, termasuk bila baris tahun ini baru dibuat
+    // transaksi lain di antara baca dan tulis ini.
     sqlx::query(
         "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, ?, ?) \
-         ON DUPLICATE KEY UPDATE last_number = VALUES(last_number)",
+         ON DUPLICATE KEY UPDATE last_number = GREATEST(last_number, VALUES(last_number))",
     )
     .bind(tahun)
     .bind(SEQ_TYPE)

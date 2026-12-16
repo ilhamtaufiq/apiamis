@@ -8,6 +8,8 @@
 //!   termasuk pada `addendum`. `kontrak.pekerjaans` tidak dimuat Laravel, jadi tidak dikirim.
 //! - `store` menomori dengan `tbl_document_sequences` (tipe `berita-acara`) di dalam transaksi, sama
 //!   dengan Laravel. Error `RuntimeException` menjadi 422 dan transaksi dibatalkan.
+//! - Deret bersama itu hanya boleh naik: sequence manual yang lebih kecil dan hapus register tidak
+//!   pernah memundurkan `last_number`, supaya nomor urut yang sudah terpakai tidak terbit ulang.
 
 use std::collections::HashMap;
 
@@ -24,6 +26,7 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::{
+    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
     format::number_like_php,
     lookup::{carbon_json, document_type_json, DocumentTypeRow},
     pagination::{self, PageParams},
@@ -491,6 +494,11 @@ async fn create_in_tx(
 ) -> Result<i64, String> {
     use chrono::Datelike;
     let year = new.tanggal.year() as i64;
+    // Kunci baris deret tahun ini lebih dulu, urutan lock yang sama untuk sequence manual dan
+    // generate otomatis, supaya keduanya tidak balapan.
+    let counter = kunci_deret_tahun(&mut **tx, year)
+        .await
+        .map_err(|e| e.to_string())?;
     let sequence = match new.sequence {
         Some(seq) => {
             let used: i64 = sqlx::query_scalar(
@@ -507,21 +515,18 @@ async fn create_in_tx(
             seq
         }
         None => {
-            // `lockForUpdate()` pada baris sequence tahun ini.
-            let last: Option<Option<i64>> = sqlx::query_scalar(
-                "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ? FOR UPDATE",
-            )
-            .bind(year)
-            .bind(SEQ_TYPE)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            last.flatten().map_or(1, |l| l + 1)
+            // Urutan berikutnya dari lantai deret, bukan counter + 1: counter yang terlanjur di
+            // belakang nomor surat/register terbit tidak menerbitkan ulang urutan yang sama.
+            let lantai = lantai_deret_tahun(&mut **tx, year, counter)
+                .await
+                .map_err(|e| e.to_string())?;
+            lantai + 1
         }
     };
+    // Deret hanya boleh naik: sequence manual yang mengisi celah lama tidak memundurkan counter.
     sqlx::query(
         "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, ?, ?) \
-         ON DUPLICATE KEY UPDATE last_number = VALUES(last_number)",
+         ON DUPLICATE KEY UPDATE last_number = GREATEST(last_number, VALUES(last_number))",
     )
     .bind(year)
     .bind(SEQ_TYPE)
@@ -770,7 +775,8 @@ pub async fn update(
     Ok(Json(with_type(&state.pool, &fresh).await?).into_response())
 }
 
-/// `DELETE /api/document-registers/{id}`: setelah hapus, nomor urut tahun itu disetel ke maksimum sisa.
+/// `DELETE /api/document-registers/{id}`. Nomor yang sudah terpakai tidak dipakai ulang, jadi
+/// `last_number` deret bersama tidak disetel ulang — sama seperti hapus surat. Celah di deret tetap ada.
 pub async fn destroy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -779,29 +785,10 @@ pub async fn destroy(
     require_auth(&state, &headers).await?;
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
     let row = find(&state.pool, id).await?;
-    let mut tx = state.pool.begin().await.map_err(internal)?;
     sqlx::query("DELETE FROM tbl_document_registers WHERE id = ?")
         .bind(row.id)
-        .execute(&mut *tx)
+        .execute(&state.pool)
         .await
         .map_err(internal)?;
-    let max: Option<i64> = sqlx::query_scalar(
-        "SELECT CAST(MAX(sequence_number) AS SIGNED) FROM tbl_document_registers WHERE year = ?",
-    )
-    .bind(row.year)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    sqlx::query(
-        "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, ?, ?) \
-         ON DUPLICATE KEY UPDATE last_number = VALUES(last_number)",
-    )
-    .bind(row.year)
-    .bind(SEQ_TYPE)
-    .bind(max.unwrap_or(0))
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
-    tx.commit().await.map_err(internal)?;
     Ok(Json(json!({ "message": "Register deleted" })).into_response())
 }
