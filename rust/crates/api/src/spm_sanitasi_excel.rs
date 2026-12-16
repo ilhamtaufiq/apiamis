@@ -780,11 +780,29 @@ pub async fn import(
     let mut workbook = if ext == "csv" {
         None
     } else {
+        if let Err(e) = crate::xlsx_guard::cek_zip_bomb(&bytes) {
+            return Ok(gagal(&e));
+        }
         match open_workbook_auto_from_rs(Cursor::new(bytes)) {
             Ok(wb) => Some(wb),
             Err(e) => return Ok(gagal(&e)),
         }
     };
+
+    // Baca dan periksa semua lembar SEBELUM replace menghapus data lama:
+    // berkas yang ditolak batas ukuran tidak boleh mengosongkan tabel.
+    let mut grids: Vec<(&str, Vec<Vec<Raw>>)> = Vec::new();
+    for (sheet_name, jenis, _) in SHEETS {
+        let Some(wb) = workbook.as_mut() else { break };
+        let Ok(range) = wb.worksheet_range(sheet_name) else { continue };
+        let (r0, c0) = range.start().map(|(r, c)| (r as usize, c as usize)).unwrap_or((0, 0));
+        if let Err(e) =
+            crate::xlsx_guard::cek_dimensi_sheet(r0 + range.height(), c0 + range.width())
+        {
+            return Ok(gagal(&e));
+        }
+        grids.push((jenis, sheet_grid(&range)));
+    }
 
     if replace {
         if let Err(e) = sqlx::query("DELETE FROM tbl_spm_sanitasi").execute(&state.pool).await {
@@ -798,9 +816,9 @@ pub async fn import(
     let mut errors: Vec<String> = Vec::new();
 
     for (sheet_name, jenis, _) in SHEETS {
-        let Some(wb) = workbook.as_mut() else { break };
-        let Ok(range) = wb.worksheet_range(sheet_name) else { continue };
-        let grid = sheet_grid(&range);
+        let Some((_, grid)) = grids.iter().find(|(j, _)| j == jenis) else {
+            continue;
+        };
         for (index, row) in grid.iter().enumerate() {
             if skip_row(row, index) {
                 continue;

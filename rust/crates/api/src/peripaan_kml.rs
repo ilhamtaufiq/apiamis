@@ -13,6 +13,9 @@ use serde_json::{json, Map, Value};
 pub const MAX_KML_BYTES: u64 = 50 * 1024 * 1024;
 /// Batas jumlah fitur hasil konversi.
 pub const MAX_FEATURES: usize = 20_000;
+/// Batas kedalaman nesting XML. KML sah dangkal (kml/Document/Placemark/geometri
+/// belasan tingkat); lebih dalam dari ini hanya membebani rekursi pohon dan drop-nya.
+pub const MAX_DEPTH: usize = 64;
 
 /// Simpul XML minimal: nama elemen lokal, teks langsung, dan anak.
 #[derive(Default)]
@@ -98,7 +101,13 @@ fn parse_tree(xml: &str) -> Result<Node, String> {
             .read_event()
             .map_err(|e| format!("KML tidak valid: {e}"))?;
         match event {
-            Event::Start(e) => stack.push(new_node(e.local_name().as_ref())),
+            Event::Start(e) => {
+                // stack[0] adalah akar semu, jadi kedalaman elemen = stack.len().
+                if stack.len() > MAX_DEPTH {
+                    return Err(format!("KML terlalu dalam, melebihi {MAX_DEPTH} tingkat"));
+                }
+                stack.push(new_node(e.local_name().as_ref()))
+            }
             Event::Empty(e) => attach(&mut stack, new_node(e.local_name().as_ref()))?,
             Event::End(_) => {
                 let node = stack.pop().ok_or("KML tidak valid: tag penutup berlebih")?;
@@ -325,6 +334,21 @@ mod tests {
     fn rejects_document_without_geometry() {
         let xml = "<kml><Document><Placemark><name>x</name></Placemark></Document></kml>";
         assert!(kml_to_geojson(xml).is_err());
+    }
+
+    #[test]
+    fn rejects_deeply_nested_xml() {
+        let mut xml = String::from("<kml><Document>");
+        for _ in 0..(MAX_DEPTH + 10) {
+            xml.push_str("<Folder>");
+        }
+        xml.push_str("<Placemark><Point><coordinates>107.5,-6.5</coordinates></Point></Placemark>");
+        for _ in 0..(MAX_DEPTH + 10) {
+            xml.push_str("</Folder>");
+        }
+        xml.push_str("</Document></kml>");
+        let err = kml_to_geojson(&xml).unwrap_err();
+        assert!(err.contains("terlalu dalam"), "{err}");
     }
 
     #[test]

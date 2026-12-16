@@ -177,6 +177,7 @@ pub mod users;
 pub mod users_write;
 pub mod usulan_kegiatan;
 pub mod validation;
+pub mod xlsx_guard;
 
 use tower_http::{
     cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer},
