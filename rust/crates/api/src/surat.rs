@@ -435,9 +435,11 @@ pub async fn store(
     .await
     .map_err(internal)?;
     let seq = terakhir.flatten().map_or(1, |l| l + 1);
+    // `GREATEST`: deret bersama hanya boleh naik, termasuk bila baris tahun ini baru dibuat
+    // transaksi lain di antara baca dan tulis ini.
     sqlx::query(
         "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, ?, ?) \
-         ON DUPLICATE KEY UPDATE last_number = VALUES(last_number)",
+         ON DUPLICATE KEY UPDATE last_number = GREATEST(last_number, VALUES(last_number))",
     )
     .bind(tahun)
     .bind(SEQ_TYPE)

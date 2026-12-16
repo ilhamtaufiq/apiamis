@@ -972,9 +972,11 @@ async fn update_sequence(
     .map_err(internal)?;
     let current = current.unwrap_or(0);
     if (max_seq as i64) > current {
+        // `GREATEST`: deret bersama hanya boleh naik, termasuk bila baris tahun ini baru dibuat
+        // transaksi lain di antara baca dan tulis ini.
         sqlx::query(
             "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, 'berita-acara', ?) \
-             ON DUPLICATE KEY UPDATE last_number = VALUES(last_number)",
+             ON DUPLICATE KEY UPDATE last_number = GREATEST(last_number, VALUES(last_number))",
         )
         .bind(year)
         .bind(max_seq as i64)

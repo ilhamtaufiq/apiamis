@@ -217,7 +217,8 @@ async fn document_registers_numbering_and_crud() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["nomor"], "UJI-BARU");
 
-    // Hapus register kedua: urutan tahun disetel ke maksimum sisa (1).
+    // Hapus register kedua: deret bersama hanya boleh naik, jadi counter tetap 2 dan nomor
+    // urut 2 tidak dipakai ulang (sama seperti hapus surat).
     let (status, body) = send(
         &pool,
         Method::DELETE,
@@ -233,7 +234,46 @@ async fn document_registers_numbering_and_crud() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(last, 1);
+    assert_eq!(last, 2);
+
+    // Sequence manual besar menaikkan counter; menghapusnya tidak memundurkan counter, dan
+    // sequence manual kecil yang mengisi celah sesudahnya juga tidak memundurkannya.
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        "/api/document-registers",
+        Some(&token),
+        Some(reg(json!({ "sequence_number": 5 }))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["sequence_number"], 5);
+    let fifth = body["id"].as_i64().unwrap();
+    let (status, _) = send(
+        &pool,
+        Method::DELETE,
+        &format!("/api/document-registers/{fifth}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        "/api/document-registers",
+        Some(&token),
+        Some(reg(json!({ "sequence_number": 3 }))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["sequence_number"], 3);
+    let last: i64 = sqlx::query_scalar("SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = 'berita-acara'")
+        .bind(YEAR)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(last, 5);
 
     let (status, _) = send(&pool, Method::DELETE, &format!("/api/document-registers/{second}"), Some(&token), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

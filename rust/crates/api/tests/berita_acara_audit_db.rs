@@ -114,8 +114,22 @@ async fn make_user(pool: &MySqlPool, email: &str, admin: bool) -> u64 {
 
 /// Hapus sisa tes penomoran (tahun uji saja).
 async fn cleanup_sequence(pool: &MySqlPool) {
+    sqlx::query("DELETE FROM surat WHERE tahun = ?")
+        .bind(YEAR)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tbl_document_registers WHERE year = ?")
+        .bind(YEAR)
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM tbl_document_sequences WHERE year = ? AND type = 'berita-acara'")
         .bind(YEAR)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM tbl_document_types WHERE code = 'UJI-BA-SEQ'")
         .execute(pool)
         .await
         .unwrap();
@@ -217,6 +231,91 @@ async fn berita_acara_sequence_validates_and_upserts() {
     .unwrap();
     assert_eq!(rows, 1);
 
+    // Deret hanya boleh naik: menyetel di bawah counter saat ini ditolak 422 dan tidak mengubah apa pun.
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        "/api/berita-acara/sequence",
+        Some(&token),
+        Some(json!({ "year": YEAR, "last_number": 5 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("minimum")
+            && body["message"].as_str().unwrap_or_default().contains('9'),
+        "{body}"
+    );
+    let (_, body) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berita-acara/sequence?year={YEAR}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(body["last_number"], json!(9), "{body}");
+
+    // Lantai juga dari nomor yang sudah terbit: surat urutan 12 dan register urutan 11 membuat
+    // nilai di bawah 12 ditolak walau counter masih 9; menyetel tepat 12 boleh.
+    sqlx::query("INSERT INTO tbl_document_types (name, code, format_template, created_at, updated_at) VALUES ('Uji BA', 'UJI-BA-SEQ', '{sequence}/{code}-UJI/{month}/{year}', NOW(), NOW())")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let type_id: i64 = sqlx::query_scalar(
+        "SELECT CAST(id AS SIGNED) FROM tbl_document_types WHERE code = 'UJI-BA-SEQ'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO tbl_kontrak () VALUES ()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let kontrak: i64 = sqlx::query_scalar("SELECT CAST(MAX(id) AS SIGNED) FROM tbl_kontrak")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO surat (tahun, sequence_number, type_id, nomor, tanggal, perihal, created_at, updated_at) VALUES (?, 12, ?, '012/UJI-BA-SEQ/III/2099', '2099-03-05', 'Uji lantai deret', NOW(), NOW())")
+        .bind(YEAR)
+        .bind(type_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tbl_document_registers (kontrak_id, type_id, nomor, tanggal, sequence_number, year, created_at, updated_at) VALUES (?, ?, '011/UJI-BA-SEQ/III/2099', '2099-03-05', 11, ?, NOW(), NOW())")
+        .bind(kontrak)
+        .bind(type_id)
+        .bind(YEAR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        "/api/berita-acara/sequence",
+        Some(&token),
+        Some(json!({ "year": YEAR, "last_number": 10 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["message"].as_str().unwrap_or_default().contains("12"),
+        "{body}"
+    );
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        "/api/berita-acara/sequence",
+        Some(&token),
+        Some(json!({ "year": YEAR, "last_number": 12 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "year": YEAR, "last_number": 12 }));
+
     // last_number negatif ditolak.
     let (status, body) = send(
         &pool,
@@ -233,6 +332,11 @@ async fn berita_acara_sequence_validates_and_upserts() {
     );
 
     cleanup_sequence(&pool).await;
+    sqlx::query("DELETE FROM tbl_kontrak WHERE id = ?")
+        .bind(kontrak)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
