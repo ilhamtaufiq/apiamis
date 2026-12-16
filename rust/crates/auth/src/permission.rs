@@ -1,16 +1,22 @@
-//! Keputusan akses route, setara `App\Http\Middleware\CheckRoutePermission`.
+//! Keputusan akses route, fail-closed untuk mutasi.
 //!
-//! Urutan keputusan (sama dengan Laravel):
+//! Urutan keputusan:
 //! 1. Admin selalu boleh.
 //! 2. Path di whitelist boleh; `/app-settings` hanya untuk GET.
-//! 3. Ada rule aktif untuk path + method (exact, lalu pola `:param`): cek `allowed_roles`.
-//!    Rule mutasi dengan `allowed_roles` kosong ditolak untuk non-admin (fail-closed);
+//! 3. Route layanan mandiri (`SELF_SERVICE_ROUTES`) boleh untuk semua user login,
+//!    sebelum rule DB: handler-nya memeriksa kepemilikan/role/bidang sendiri, dan
+//!    rule hasil sinkronisasi otomatis tidak boleh menutup fitur milik user sendiri.
+//!    Pengecualian `POST .../check-access`: rule DB yang cocok tetap berlaku lebih dulu.
+//! 4. Mutasi admin-only (`ADMIN_ONLY_MUTATION_SEGMENTS` dan pola spesifik) ditolak
+//!    untuk non-admin walaupun rule DB memberi role lain.
+//! 5. Ada rule aktif untuk path + method (exact, lalu pola `:param`): cek `allowed_roles`.
+//!    Rule mutasi dengan `allowed_roles` kosong ditolak untuk non-admin;
 //!    rule baca kosong tetap berarti semua pengguna yang login boleh.
-//! 4. Tanpa rule: `POST .../check-access` boleh (handler hanya menilai akses pemanggil
-//!    sendiri), route admin-only lain ditolak.
-//! 5. Tanpa rule: method mutasi ditolak kecuali prefix path ada di daftar resource.
-//! 6. Selain itu boleh.
-
+//! 6. Tanpa rule: segmen admin-only lama ditolak, mutasi ditolak, GET boleh.
+//!
+//! Request tanpa token valid tidak sampai ke sini: middleware meneruskannya dan
+//! handler yang butuh login mengembalikan 401 sendiri, jadi route publik/pre-auth
+//! di daftar layanan mandiri tidak membuka apa pun untuk anonim.
 use sqlx::{MySqlPool, Row};
 
 /// Path yang selalu boleh (sudah dinormalisasi tanpa prefix `/api`).
@@ -40,7 +46,9 @@ pub const SELF_CHECK_PATHS: &[&str] = &[
     "/menu-permissions/check-access",
 ];
 
-/// Route yang hanya admin tanpa rule di database.
+/// Route yang hanya admin tanpa rule di database. Berlaku untuk semua method,
+/// tetapi rule DB yang cocok tetap bisa memberi akses baca (perilaku lama);
+/// mutasi di segmen ini ditolak sebelum rule lewat daftar di bawah.
 pub const ADMIN_ONLY_ROUTES: &[&str] = &[
     "/users",
     "/roles",
@@ -49,50 +57,104 @@ pub const ADMIN_ONLY_ROUTES: &[&str] = &[
     "/menu-permissions",
 ];
 
-/// Prefix resource yang boleh bermutasi tanpa rule eksplisit.
-pub const MUTATION_RESOURCE_PREFIXES: &[&str] = &[
-    "/pekerjaan",
-    "/kontrak",
-    "/kontrak-addendums",
-    "/kegiatan",
-    "/penyedia",
-    "/desa",
-    "/kecamatan",
-    "/foto",
-    "/progress",
-    "/berita-acara",
-    "/berkas",
-    "/output",
-    "/penerima",
-    "/draft-pekerjaan",
-    "/tiket",
-    "/notifications",
-    "/tool-pdfs",
-    "/user-drive",
-    "/blog",
-    "/events",
-    "/tags",
-    "/spam-units",
-    "/survey-lokasi",
-    "/survey-tugas",
-    "/checklist-items",
-    "/pekerjaan-checklist",
-    // Lounge: setiap pengguna boleh membagikan story serta memberi like/komentar.
-    "/lounge",
-    "/pengawas",
-    "/master-fase-pekerjaan",
-    "/signature-libraries",
-    "/koordinat",
-    "/client-error-reports",
-    "/auth/logout",
-    "/auth/handoff",
-    "/auth/impersonate",
-    "/search",
-    "/dashboard",
-    // Jurnal SKP: setiap pengguna hanya mengelola datanya sendiri (dijaga di handler `skp_jurnal`).
-    "/skp",
-    // Penomoran surat terpusat: satu deret nomor untuk semua pengguna yang berwenang.
-    "/surat",
+/// Route layanan mandiri: boleh untuk semua user login, dinilai sebelum rule DB.
+/// Isinya route own-resource, publik/pre-auth, dan alat stateless dari inventaris
+/// route permission 2026-12-16 (kelas A, kecuali check-access yang rule-nya tetap
+/// berlaku lebih dulu). Handler masing-masing memeriksa kepemilikan, role, atau
+/// bidang pemanggil; menambah route ke sini berarti membuka route itu untuk semua
+/// user login tanpa bisa dibatasi rule DB.
+pub const SELF_SERVICE_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/rab/analisa"),
+    ("POST", "/rab/ekstrak-pdf"),
+    ("POST", "/koordinat/validate"),
+    ("POST", "/auth/login"),
+    ("POST", "/auth/handoff"),
+    ("POST", "/auth/handoff/exchange"),
+    ("POST", "/onlyoffice/callback"),
+    ("POST", "/signature-libraries"),
+    ("POST", "/ocr/ekstrak"),
+    ("POST", "/skp/jurnal"),
+    ("PUT", "/skp/jurnal/:id"),
+    ("DELETE", "/skp/jurnal/:id"),
+    ("POST", "/skp/jurnal/:id/foto"),
+    ("DELETE", "/skp/jurnal/:id/foto/:media_id"),
+    ("PUT", "/skp/rhk"),
+    ("POST", "/wa/webhook"),
+    ("POST", "/catatan"),
+    ("PUT", "/catatan/:id"),
+    ("DELETE", "/catatan/:id"),
+    ("PUT", "/skp/atasan"),
+    ("POST", "/skp/bukti"),
+    ("DELETE", "/skp/bukti/foto/:media_id"),
+    ("POST", "/lapangan-post"),
+    ("DELETE", "/lapangan-post/:id"),
+    ("POST", "/lounge/story"),
+    ("DELETE", "/lounge/story/:id"),
+    ("POST", "/lounge/like"),
+    ("POST", "/lounge/comment"),
+    ("DELETE", "/lounge/comment/:id"),
+    ("POST", "/auth/logout"),
+    ("POST", "/auth/sync-token"),
+    ("PUT", "/auth/profile"),
+    ("POST", "/auth/avatar"),
+    ("DELETE", "/auth/avatar"),
+    ("POST", "/auth/impersonate/stop"),
+    ("POST", "/penerima/verify-pin"),
+    ("POST", "/client-error-reports"),
+    ("POST", "/tiket"),
+    ("POST", "/tiket/:id/comments"),
+    ("PUT", "/blog/comments/:comment"),
+    ("PATCH", "/blog/comments/:comment"),
+    ("DELETE", "/blog/comments/:comment"),
+    ("POST", "/blog/:id/comments"),
+    ("POST", "/notifications/:id/read"),
+    ("POST", "/notifications/mark-all-read"),
+    ("POST", "/plus/pekerjaan/:id/catatan"),
+    ("POST", "/public/spam-kelembagaan/form/:token"),
+    ("POST", "/public/contact"),
+    ("POST", "/tool-pdfs/bulk-download"),
+    ("POST", "/tool-pdfs/sign"),
+    ("POST", "/tool-pdfs"),
+    ("DELETE", "/tool-pdfs/:id"),
+    ("POST", "/user-drive/folders"),
+    ("POST", "/user-drive/files"),
+    ("DELETE", "/user-drive/bulk"),
+    ("POST", "/user-drive/:id/share"),
+    ("PUT", "/user-drive/:id"),
+    ("DELETE", "/user-drive/:id"),
+];
+
+/// Segmen pertama yang mutasinya khusus admin, ditolak sebelum rule DB.
+/// Segmen ini tidak memuat route layanan mandiri atau route ber-role lain.
+pub const ADMIN_ONLY_MUTATION_SEGMENTS: &[&str] = &[
+    "users",
+    "roles",
+    "permissions",
+    "route-permissions",
+    "menu-permissions",
+    "admin",
+    "app-settings",
+    "error-logs",
+    "informasi",
+    "kanban",
+    "kegiatan-role",
+    "sk",
+    "survey-tugas",
+    "spam-tender-referensi",
+];
+
+/// Mutasi khusus admin di segmen yang juga memuat route lain.
+/// `/auth/impersonate/stop` tidak ikut tertolak: route itu layanan mandiri dan
+/// dinilai lebih dulu.
+pub const ADMIN_ONLY_MUTATION_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/notifications/broadcast"),
+    ("DELETE", "/notifications/broadcast/:id"),
+    ("POST", "/user-pekerjaan"),
+    ("DELETE", "/user-pekerjaan/:id"),
+    ("POST", "/user-pekerjaan/broadcast-reminders"),
+    ("POST", "/auth/impersonate/:user"),
+    ("PUT", "/pekerjaan/:id/nphd-data"),
+    ("DELETE", "/signature-libraries/:id"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,10 +230,23 @@ fn is_mutation(method: &str) -> bool {
     )
 }
 
-fn has_mutation_prefix(path: &str) -> bool {
-    MUTATION_RESOURCE_PREFIXES
+fn is_self_service(method: &str, path: &str) -> bool {
+    SELF_SERVICE_ROUTES
         .iter()
-        .any(|p| path == *p || path.starts_with(&format!("{p}/")))
+        .any(|(m, pattern)| method.eq_ignore_ascii_case(m) && matches_pattern(pattern, path))
+}
+
+fn is_admin_only_mutation(method: &str, path: &str) -> bool {
+    if !is_mutation(method) {
+        return false;
+    }
+    let base = path.split('/').find(|s| !s.is_empty());
+    if base.is_some_and(|b| ADMIN_ONLY_MUTATION_SEGMENTS.contains(&b)) {
+        return true;
+    }
+    ADMIN_ONLY_MUTATION_ROUTES
+        .iter()
+        .any(|(m, pattern)| method.eq_ignore_ascii_case(m) && matches_pattern(pattern, path))
 }
 
 /// Keputusan akses. `rules` berisi rule aktif untuk `method` saja.
@@ -192,6 +267,14 @@ pub fn decide(
     if method.eq_ignore_ascii_case("GET") && WHITELIST_GET_ONLY.contains(&path.as_str()) {
         return Decision::Allow;
     }
+    if is_self_service(method, &path) {
+        return Decision::Allow;
+    }
+    let is_self_check =
+        method.eq_ignore_ascii_case("POST") && SELF_CHECK_PATHS.contains(&path.as_str());
+    if !is_self_check && is_admin_only_mutation(method, &path) {
+        return Decision::DenyAdminOnly;
+    }
     if let Some(rule) = find_rule(rules, &path) {
         if rule.allowed_roles.is_empty() {
             // Rule mutasi tanpa role bukan izin untuk semua orang: itu konfigurasi
@@ -210,13 +293,13 @@ pub fn decide(
             required_roles: rule.allowed_roles.clone(),
         };
     }
-    if method.eq_ignore_ascii_case("POST") && SELF_CHECK_PATHS.contains(&path.as_str()) {
+    if is_self_check {
         return Decision::Allow;
     }
     if is_admin_only(&path) {
         return Decision::DenyAdminOnly;
     }
-    if is_mutation(method) && !has_mutation_prefix(&path) {
+    if is_mutation(method) {
         return Decision::DenyMutationWithoutRule;
     }
     Decision::Allow
@@ -435,7 +518,7 @@ mod tests {
         for method in ["POST", "PUT", "PATCH", "DELETE"] {
             assert_eq!(
                 decide(false, &roles(&["operator"]), "/api/app-settings", method, &[]),
-                Decision::DenyMutationWithoutRule,
+                Decision::DenyAdminOnly,
                 "{method} /api/app-settings harus ditolak untuk non-admin"
             );
             assert_eq!(
@@ -454,7 +537,7 @@ mod tests {
         ] {
             assert_eq!(
                 decide(false, &roles(&["operator"]), path, method, &[]),
-                Decision::DenyMutationWithoutRule,
+                Decision::DenyAdminOnly,
                 "{method} {path} harus ditolak untuk non-admin"
             );
         }
@@ -462,38 +545,154 @@ mod tests {
 
     #[test]
     fn jurnal_skp_mutation_allowed_without_rule() {
-        for method in ["POST", "PUT", "DELETE"] {
+        for (path, method) in [
+            ("/api/skp/jurnal", "POST"),
+            ("/api/skp/jurnal/12", "PUT"),
+            ("/api/skp/jurnal/12", "DELETE"),
+            ("/api/skp/jurnal/12/foto", "POST"),
+        ] {
             assert_eq!(
-                decide(false, &roles(&[]), "/api/skp/jurnal/12", method, &[]),
+                decide(false, &roles(&[]), path, method, &[]),
                 Decision::Allow,
-                "{method} /api/skp/jurnal harus lolos, pemilik dijaga di handler"
+                "{method} {path} harus lolos, pemilik dijaga di handler"
             );
         }
     }
 
     #[test]
-    fn mutation_without_rule_needs_known_prefix() {
+    fn mutation_without_rule_is_denied() {
+        // Route data bersama tanpa rule tidak lagi lolos lewat prefix resource.
+        for (path, method) in [
+            ("/api/pekerjaan", "POST"),
+            ("/api/desa", "POST"),
+            ("/api/surat", "POST"),
+            ("/api/gudang", "DELETE"),
+        ] {
+            assert_eq!(
+                decide(false, &roles(&["operator"]), path, method, &[]),
+                Decision::DenyMutationWithoutRule,
+                "{method} {path} tanpa rule harus ditolak"
+            );
+        }
+        // GET tanpa rule tetap boleh.
         assert_eq!(
-            decide(false, &roles(&[]), "/api/pekerjaan", "POST", &[]),
+            decide(false, &roles(&[]), "/api/gudang", "GET", &[]),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn mutation_with_rule_checks_roles() {
+        let rules = [rule("/surat", "POST", &["operator"])];
+        assert_eq!(
+            decide(false, &roles(&["operator"]), "/api/surat", "POST", &rules),
             Decision::Allow
         );
         assert_eq!(
+            decide(false, &roles(&["pengawas"]), "/api/surat", "POST", &rules),
+            Decision::DenyRule {
+                required_roles: roles(&["operator"])
+            }
+        );
+    }
+
+    #[test]
+    fn self_service_allowed_without_rule_and_despite_admin_rule() {
+        // Catatan dan OCR kini terbuka untuk user login tanpa rule.
+        for (path, method) in [
+            ("/api/catatan", "POST"),
+            ("/api/catatan/7", "PUT"),
+            ("/api/catatan/7", "DELETE"),
+            ("/api/ocr/ekstrak", "POST"),
+            ("/api/rab/analisa", "POST"),
+            ("/api/lapangan-post", "POST"),
+            ("/api/plus/pekerjaan/9/catatan", "POST"),
+        ] {
+            assert_eq!(
+                decide(false, &roles(&["user"]), path, method, &[]),
+                Decision::Allow,
+                "{method} {path} harus boleh untuk user login"
+            );
+        }
+        // Rule hasil sinkronisasi otomatis ["admin"] tidak menutup layanan mandiri.
+        for (path, method) in [
+            ("/api/tool-pdfs", "POST"),
+            ("/api/tool-pdfs/3", "DELETE"),
+            ("/api/user-drive/files", "POST"),
+            ("/api/user-drive/3/share", "POST"),
+            ("/api/client-error-reports", "POST"),
+            ("/api/blog/4/comments", "POST"),
+            ("/api/signature-libraries", "POST"),
+        ] {
+            let pattern = path
+                .replace("/3/share", "/:id/share")
+                .replace("/3", "/:id")
+                .replace("/4/comments", "/:id/comments");
+            let rules = [rule(&pattern, method, &["admin"])];
+            assert_eq!(
+                decide(false, &roles(&["user"]), path, method, &rules),
+                Decision::Allow,
+                "{method} {path} layanan mandiri tidak boleh ditutup rule admin"
+            );
+        }
+        // Method lain di path yang sama tidak ikut terbuka.
+        assert_eq!(
+            decide(false, &roles(&["user"]), "/api/catatan/7", "PATCH", &[]),
+            Decision::DenyMutationWithoutRule
+        );
+    }
+
+    #[test]
+    fn admin_only_mutation_denied_despite_rule() {
+        // Rule prod broadcast memberi role pengawas, gate tetap menolak.
+        let rules = [rule(
+            "/notifications/broadcast",
+            "POST",
+            &["pengawas", "konsultan_pengawas"],
+        )];
+        assert_eq!(
             decide(
                 false,
-                &roles(&[]),
-                "/api/pekerjaan-checklist-x",
+                &roles(&["pengawas"]),
+                "/api/notifications/broadcast",
+                "POST",
+                &rules
+            ),
+            Decision::DenyAdminOnly
+        );
+        for (path, method) in [
+            ("/api/survey-tugas", "POST"),
+            ("/api/survey-tugas/2", "DELETE"),
+            ("/api/pekerjaan/2/nphd-data", "PUT"),
+            ("/api/signature-libraries/2", "DELETE"),
+            ("/api/auth/impersonate/2", "POST"),
+            ("/api/users/2/bidangs", "PUT"),
+            ("/api/kanban/cards", "POST"),
+            ("/api/error-logs/empty", "POST"),
+        ] {
+            assert_eq!(
+                decide(false, &roles(&["operator"]), path, method, &[]),
+                Decision::DenyAdminOnly,
+                "{method} {path} harus khusus admin"
+            );
+            assert_eq!(
+                decide(true, &roles(&[]), path, method, &[]),
+                Decision::Allow
+            );
+        }
+        // Berhenti impersonate tetap boleh, dan GET segmen baru tidak ditutup di sini.
+        assert_eq!(
+            decide(
+                false,
+                &roles(&["user"]),
+                "/api/auth/impersonate/stop",
                 "POST",
                 &[]
             ),
-            Decision::DenyMutationWithoutRule
+            Decision::Allow
         );
         assert_eq!(
-            decide(false, &roles(&[]), "/api/gudang", "DELETE", &[]),
-            Decision::DenyMutationWithoutRule
-        );
-        // GET tanpa rule selalu boleh.
-        assert_eq!(
-            decide(false, &roles(&[]), "/api/gudang", "GET", &[]),
+            decide(false, &roles(&["operator"]), "/api/kanban/cards", "GET", &[]),
             Decision::Allow
         );
     }
@@ -526,7 +725,12 @@ mod tests {
                 },
             ),
             (&["pengawas"], "/api/users", "GET", Decision::DenyAdminOnly),
-            (&["pengawas"], "/api/desa", "POST", Decision::Allow),
+            (
+                &["pengawas"],
+                "/api/desa",
+                "POST",
+                Decision::DenyMutationWithoutRule,
+            ),
             (
                 &["tamu"],
                 "/api/gudang",
