@@ -32,6 +32,35 @@ fn lantai_deret(counter: i64, maks_surat: i64, maks_register: i64) -> i64 {
     counter.max(maks_surat).max(maks_register)
 }
 
+/// Lantai deret tahun itu dari database: `lantai_deret` atas counter yang sudah dibaca pemanggil
+/// (di bawah `FOR UPDATE` pada jalur tulis) dan nomor urut terbesar yang sudah terbit di surat
+/// dan register. Dipakai endpoint set-sequence dan semua jalur generate/pratinjau, supaya counter
+/// yang terlanjur di belakang nomor terbit tidak menerbitkan ulang urutan yang sama: urutan
+/// berikutnya selalu lantai + 1.
+pub(crate) async fn lantai_deret_tahun(
+    conn: &mut sqlx::MySqlConnection,
+    year: i64,
+    counter: i64,
+) -> Result<i64, sqlx::Error> {
+    let maks_surat: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(MAX(sequence_number) AS SIGNED) FROM surat WHERE tahun = ?",
+    )
+    .bind(year)
+    .fetch_one(&mut *conn)
+    .await?;
+    let maks_register: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(MAX(sequence_number) AS SIGNED) FROM tbl_document_registers WHERE year = ?",
+    )
+    .bind(year)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(lantai_deret(
+        counter,
+        maks_surat.unwrap_or(0),
+        maks_register.unwrap_or(0),
+    ))
+}
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
@@ -100,25 +129,9 @@ pub async fn update_sequence(
     .fetch_optional(&mut *tx)
     .await
     .map_err(internal)?;
-    let maks_surat: Option<i64> = sqlx::query_scalar(
-        "SELECT CAST(MAX(sequence_number) AS SIGNED) FROM surat WHERE tahun = ?",
-    )
-    .bind(year)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let maks_register: Option<i64> = sqlx::query_scalar(
-        "SELECT CAST(MAX(sequence_number) AS SIGNED) FROM tbl_document_registers WHERE year = ?",
-    )
-    .bind(year)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let lantai = lantai_deret(
-        counter.flatten().unwrap_or(0),
-        maks_surat.unwrap_or(0),
-        maks_register.unwrap_or(0),
-    );
+    let lantai = lantai_deret_tahun(&mut *tx, year, counter.flatten().unwrap_or(0))
+        .await
+        .map_err(internal)?;
     if last < lantai {
         tx.rollback().await.map_err(internal)?;
         let pesan = format!(

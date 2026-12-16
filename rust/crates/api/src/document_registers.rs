@@ -26,6 +26,7 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::{
+    berita_acara::lantai_deret_tahun,
     format::number_like_php,
     lookup::{carbon_json, document_type_json, DocumentTypeRow},
     pagination::{self, PageParams},
@@ -529,7 +530,12 @@ async fn create_in_tx(
             .fetch_optional(&mut **tx)
             .await
             .map_err(|e| e.to_string())?;
-            last.flatten().map_or(1, |l| l + 1)
+            // Urutan berikutnya dari lantai deret, bukan counter + 1: counter yang terlanjur di
+            // belakang nomor surat/register terbit tidak menerbitkan ulang urutan yang sama.
+            let lantai = lantai_deret_tahun(&mut **tx, year, last.flatten().unwrap_or(0))
+                .await
+                .map_err(|e| e.to_string())?;
+            lantai + 1
         }
     };
     // Deret hanya boleh naik: sequence manual yang mengisi celah lama tidak memundurkan counter.

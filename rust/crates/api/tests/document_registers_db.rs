@@ -92,6 +92,7 @@ async fn admin_token(pool: &MySqlPool) -> String {
 
 /// Bersihkan register, sequence, dan tipe uji. Tahun uji dipakai agar tidak menyentuh data lain.
 async fn cleanup(pool: &MySqlPool) {
+    sqlx::query("DELETE FROM surat WHERE tahun = ?").bind(YEAR).execute(pool).await.unwrap();
     sqlx::query("DELETE FROM tbl_document_registers WHERE year = ?").bind(YEAR).execute(pool).await.unwrap();
     sqlx::query("DELETE FROM tbl_document_sequences WHERE year = ? AND type = 'berita-acara'")
         .bind(YEAR)
@@ -274,6 +275,82 @@ async fn document_registers_numbering_and_crud() {
         .await
         .unwrap();
     assert_eq!(last, 5);
+
+    // Counter terlanjur di belakang nomor terbit (mis. data lama sebelum deret monoton):
+    // surat urutan 8 sudah terbit, counter disetel paksa ke 2 lewat SQL. Pratinjau dan generate
+    // berikutnya harus melompat melewati urutan terbit tertinggi, bukan menerbitkan ulang 3..8.
+    sqlx::query("INSERT INTO surat (tahun, sequence_number, type_id, nomor, tanggal, perihal, created_at, updated_at) VALUES (?, 8, ?, ?, '2099-03-05', 'Uji lantai generate', NOW(), NOW())")
+        .bind(YEAR)
+        .bind(type_id)
+        .bind(format!("008/{CODE}-UJI/III/{YEAR}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tbl_document_sequences SET last_number = 2 WHERE year = ? AND type = 'berita-acara'")
+        .bind(YEAR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/surat/pratinjau?type_id={type_id}&tanggal=2099-03-05"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["sequence_number"], 9, "{body}");
+    assert_eq!(
+        body["data"]["nomor"],
+        format!("009/{CODE}-UJI/III/{YEAR}"),
+        "{body}"
+    );
+
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        "/api/document-registers",
+        Some(&token),
+        Some(reg(json!({}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["sequence_number"], 9, "{body}");
+    let last: i64 = sqlx::query_scalar("SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = 'berita-acara'")
+        .bind(YEAR)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(last, 9);
+
+    // Sama untuk surat: counter dimundurkan paksa lagi, generate surat melompat ke 10.
+    sqlx::query("UPDATE tbl_document_sequences SET last_number = 2 WHERE year = ? AND type = 'berita-acara'")
+        .bind(YEAR)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        "/api/surat",
+        Some(&token),
+        Some(json!({ "type_id": type_id, "tanggal": "2099-03-05", "perihal": "Uji lantai generate" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["data"]["sequence_number"], 10, "{body}");
+    assert_eq!(
+        body["data"]["nomor"],
+        format!("010/{CODE}-UJI/III/{YEAR}"),
+        "{body}"
+    );
+    let last: i64 = sqlx::query_scalar("SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = 'berita-acara'")
+        .bind(YEAR)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(last, 10);
 
     let (status, _) = send(&pool, Method::DELETE, &format!("/api/document-registers/{second}"), Some(&token), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
