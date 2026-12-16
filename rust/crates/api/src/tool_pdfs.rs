@@ -5,8 +5,8 @@
 //! ditulis. Tidak ada mesin HTML-ke-PDF. Bulk download menyusun zip dari berkas sumber (`zip` crate).
 //!
 //! Akses: index hanya milik user sendiri, termasuk untuk admin. Download dan destroy memakai `canManage`
-//! (pemilik atau admin). Gate `route_permission::check` tidak diubah: `/tool-pdfs` ada di
-//! `MUTATION_RESOURCE_PREFIXES`, jadi mutasi dari non-admin tetap lolos seperti di Laravel.
+//! (pemilik atau admin). Route mutasi tool-pdfs ada di `SELF_SERVICE_ROUTES`, jadi mutasi dari user login
+//! lolos gate dan kepemilikan dijaga di handler.
 //!
 //! Deviasi (dicatat, bukan diputuskan ulang):
 //! - `mimes:pdf` di Laravel memeriksa tipe MIME dari isi berkas. Di sini: ekstensi `.pdf` dan awalan `%PDF-`.

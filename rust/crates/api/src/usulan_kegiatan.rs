@@ -3,8 +3,7 @@
 //!
 //! Akses: admin melihat dan mengubah semua usulan. Role lain hanya usulan miliknya (index, show, update,
 //! destroy). Export Excel tidak memakai scope, sama dengan Laravel: user yang login mendapat semua baris.
-//! Gate `route_permission::check` tidak diubah. `/usulan-kegiatan` tidak ada di `MUTATION_RESOURCE_PREFIXES`,
-//! jadi POST/PUT/DELETE dari non-admin ditolak kecuali ada rule di DB, seperti di Laravel.
+//! Gate fail-closed: POST/PUT/DELETE dari non-admin ditolak kecuali ada rule di DB.
 //!
 //! Deviasi (dicatat, bukan diputuskan ulang):
 //! - Notifikasi `store` dikirim ke semua admin termasuk pelaku (`Notification::send` tanpa pengecualian).
