@@ -2,11 +2,12 @@
 //!
 //! Urutan keputusan (sama dengan Laravel):
 //! 1. Admin selalu boleh.
-//! 2. Path di whitelist boleh.
+//! 2. Path di whitelist boleh; `/app-settings` hanya untuk GET.
 //! 3. Ada rule aktif untuk path + method (exact, lalu pola `:param`): cek `allowed_roles`.
 //!    Rule mutasi dengan `allowed_roles` kosong ditolak untuk non-admin (fail-closed);
 //!    rule baca kosong tetap berarti semua pengguna yang login boleh.
-//! 4. Tanpa rule: route admin-only ditolak.
+//! 4. Tanpa rule: `POST .../check-access` boleh (handler hanya menilai akses pemanggil
+//!    sendiri), route admin-only lain ditolak.
 //! 5. Tanpa rule: method mutasi ditolak kecuali prefix path ada di daftar resource.
 //! 6. Selain itu boleh.
 
@@ -24,7 +25,19 @@ pub const WHITELIST: &[&str] = &[
     "/route-permissions/rules",
     "/route-permissions/user/accessible",
     "/dashboard/stats",
-    "/app-settings",
+];
+
+/// Path yang hanya boleh dibaca tanpa rule. Menulis `/app-settings` adalah urusan
+/// admin: handler-nya memang `require_admin`, gate kini ikut menahan.
+pub const WHITELIST_GET_ONLY: &[&str] = &["/app-settings"];
+
+/// Path persis yang boleh di-POST user login untuk mengecek aksesnya sendiri,
+/// walaupun segmen induknya admin-only. Handler tidak menerima user/role lain
+/// dari body; yang dinilai selalu pemanggil. Rule DB yang cocok tetap berlaku
+/// lebih dulu, daftar ini hanya menggantikan penolakan admin-only tanpa rule.
+pub const SELF_CHECK_PATHS: &[&str] = &[
+    "/route-permissions/check-access",
+    "/menu-permissions/check-access",
 ];
 
 /// Route yang hanya admin tanpa rule di database.
@@ -75,10 +88,7 @@ pub const MUTATION_RESOURCE_PREFIXES: &[&str] = &[
     "/auth/handoff",
     "/auth/impersonate",
     "/search",
-    "/menu-permissions/check-access",
-    "/route-permissions/check-access",
     "/dashboard",
-    "/app-settings",
     // Jurnal SKP: setiap pengguna hanya mengelola datanya sendiri (dijaga di handler `skp_jurnal`).
     "/skp",
     // Penomoran surat terpusat: satu deret nomor untuk semua pengguna yang berwenang.
@@ -179,6 +189,9 @@ pub fn decide(
     if WHITELIST.contains(&path.as_str()) {
         return Decision::Allow;
     }
+    if method.eq_ignore_ascii_case("GET") && WHITELIST_GET_ONLY.contains(&path.as_str()) {
+        return Decision::Allow;
+    }
     if let Some(rule) = find_rule(rules, &path) {
         if rule.allowed_roles.is_empty() {
             // Rule mutasi tanpa role bukan izin untuk semua orang: itu konfigurasi
@@ -196,6 +209,9 @@ pub fn decide(
         return Decision::DenyRule {
             required_roles: rule.allowed_roles.clone(),
         };
+    }
+    if method.eq_ignore_ascii_case("POST") && SELF_CHECK_PATHS.contains(&path.as_str()) {
+        return Decision::Allow;
     }
     if is_admin_only(&path) {
         return Decision::DenyAdminOnly;
@@ -353,6 +369,95 @@ mod tests {
             decide(false, &roles(&["pengawas"]), "/api/roles", "GET", &[]),
             Decision::DenyAdminOnly
         );
+    }
+
+    #[test]
+    fn check_access_allowed_for_non_admin_but_segment_stays_admin_only() {
+        for path in [
+            "/api/route-permissions/check-access",
+            "/api/menu-permissions/check-access",
+        ] {
+            assert_eq!(
+                decide(false, &roles(&["pengawas"]), path, "POST", &[]),
+                Decision::Allow,
+                "{path} harus boleh untuk user login non-admin"
+            );
+        }
+        // Route lain di segmen yang sama tetap admin-only, GET maupun mutasi.
+        for (path, method) in [
+            ("/api/route-permissions", "GET"),
+            ("/api/route-permissions", "POST"),
+            ("/api/route-permissions/3", "DELETE"),
+            ("/api/menu-permissions", "GET"),
+            ("/api/menu-permissions/3", "PUT"),
+            // check-access hanya POST; method lain tidak ikut terbuka.
+            ("/api/route-permissions/check-access", "GET"),
+        ] {
+            assert_eq!(
+                decide(false, &roles(&["pengawas"]), path, method, &[]),
+                Decision::DenyAdminOnly,
+                "{method} {path} harus tetap admin-only"
+            );
+        }
+        // Rule DB yang cocok tetap berlaku di atas allowlist check-access.
+        let rules = [rule("/route-permissions/check-access", "POST", &["manager"])];
+        assert_eq!(
+            decide(
+                false,
+                &roles(&["pengawas"]),
+                "/api/route-permissions/check-access",
+                "POST",
+                &rules
+            ),
+            Decision::DenyRule {
+                required_roles: roles(&["manager"])
+            }
+        );
+        // Admin tetap boleh.
+        assert_eq!(
+            decide(
+                true,
+                &roles(&[]),
+                "/api/route-permissions/check-access",
+                "POST",
+                &[]
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn app_settings_readable_but_writes_denied_for_non_admin() {
+        assert_eq!(
+            decide(false, &roles(&[]), "/api/app-settings", "GET", &[]),
+            Decision::Allow
+        );
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert_eq!(
+                decide(false, &roles(&["operator"]), "/api/app-settings", method, &[]),
+                Decision::DenyMutationWithoutRule,
+                "{method} /api/app-settings harus ditolak untuk non-admin"
+            );
+            assert_eq!(
+                decide(true, &roles(&[]), "/api/app-settings", method, &[]),
+                Decision::Allow
+            );
+        }
+        // Mutasi subpath app-settings (backup, restore, mail, gdrive) semuanya
+        // admin di handler, jadi gate menolaknya tanpa rule juga.
+        for (path, method) in [
+            ("/api/app-settings/backups", "POST"),
+            ("/api/app-settings/backups/restore", "POST"),
+            ("/api/app-settings/backups/x.zip", "DELETE"),
+            ("/api/app-settings/test-mail-connection", "POST"),
+            ("/api/app-settings/backups/google-drive", "DELETE"),
+        ] {
+            assert_eq!(
+                decide(false, &roles(&["operator"]), path, method, &[]),
+                Decision::DenyMutationWithoutRule,
+                "{method} {path} harus ditolak untuk non-admin"
+            );
+        }
     }
 
     #[test]

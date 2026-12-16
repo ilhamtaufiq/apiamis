@@ -9,8 +9,10 @@
 //! - Di Laravel semua rute ini hanya `auth:sanctum`. Pembatasan non-admin datang dari middleware
 //!   `check.route.permission` (`route_permission::check`) yang juga membungkus rute ini lewat
 //!   `route_layer`. Handler tidak memeriksa admin sendiri, sama seperti Laravel. Akibatnya non-admin
-//!   ditolak di `index`, `store`, `show`, `update`, `destroy`, dan `check-access` kecuali ada rule
+//!   ditolak di `index`, `store`, `show`, `update`, dan `destroy` kecuali ada rule
 //!   aktif untuk path+method tersebut (`/route-permissions` termasuk `ADMIN_ONLY_ROUTES`).
+//!   `check-access` dikecualikan gate (`SELF_CHECK_PATHS`): handler hanya menilai akses
+//!   pemanggil sendiri, body tidak bisa menyebut user/role lain.
 //! - `check-access` memakai `route_path` mentah dari body (tanpa normalisasi `/api`), seperti Laravel.
 //! - `user/accessible` membalas objek ber-kunci (indeks asli) bila ada rule yang tersaring, karena
 //!   Laravel memakai `Collection::filter()` lalu `response()->json()`. Bila tidak ada yang tersaring,
