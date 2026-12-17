@@ -454,6 +454,8 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route("/api/catatan/{id}", axum::routing::put(catatan::update).delete(catatan::destroy))
         .route("/api/surat", get(surat::index).post(surat::store))
         .route("/api/penomoran", get(penomoran::index))
+        .route("/api/penomoran/ambil", post(penomoran::ambil))
+        .route("/api/penomoran/manual", post(penomoran::manual))
         .route("/api/penomoran/{id}/batal", post(penomoran::batal))
         .route("/api/informasi", get(informasi::index).post(informasi::store))
         .route(

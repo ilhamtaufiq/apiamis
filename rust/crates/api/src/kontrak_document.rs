@@ -18,7 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use regex::Regex;
 use serde_json::{json, Value};
 use shared::ApiError;
@@ -32,7 +32,7 @@ use crate::{
         self as data, DocCtx, DocSettings, KegiatanDoc, Overrides, PekerjaanDoc,
         PekerjaanKontrakDoc, PenyediaDoc, RawDocSettings, RegisterDoc,
     },
-    berkas, kontrak_register_gap, mailer, media, onlyoffice, require_auth, AppState,
+    berkas, kontrak_register_gap, mailer, media, onlyoffice, penomoran, require_auth, AppState,
 };
 
 const APP_SETTING_MODEL: &str = "App\\Models\\AppSetting";
@@ -904,6 +904,47 @@ async fn render_bmd(
     Ok((filled, name))
 }
 
+/// Catat nomor manual dokumen ekspor (BMD/suket) ke ledger satu pintu.
+/// Idempoten untuk kontrak yang sama supaya ekspor ulang tidak ditolak;
+/// nomor yang sudah aktif untuk kontrak lain ditolak 422. Nomor existing
+/// tidak diubah, pencatatan hanya berlaku untuk ekspor sesudah deploy.
+async fn catat_nomor_ekspor(
+    state: &AppState,
+    user_id: u64,
+    kontrak: &KontrakRow,
+    modul: &'static str,
+    nomor: &str,
+    tanggal: NaiveDate,
+    perihal: &str,
+) -> Result<(), ApiError> {
+    let nomor = nomor.trim();
+    if nomor.is_empty() {
+        return Ok(());
+    }
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let catatan = penomoran::Catatan {
+        tahun_anggaran: penomoran::tahun_dari_nomor(nomor, tanggal.year() as i64),
+        sequence_number: None,
+        nomor: nomor.to_string(),
+        type_id: None,
+        modul,
+        pekerjaan_id: kontrak.id_pekerjaan,
+        kontrak_id: Some(kontrak.id),
+        ref_id: Some(kontrak.id),
+        perihal: Some(perihal.to_string()),
+        tanggal_dokumen: Some(tanggal),
+        created_by: Some(user_id),
+    };
+    match penomoran::taut_atau_catat_manual_tx(&mut tx, &catatan).await {
+        Ok(_) => tx.commit().await.map_err(internal),
+        Err(penomoran::CatatError::Duplikat(n)) => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Nomor {n} sudah tercatat aktif untuk kontrak lain pada tahun yang sama."),
+        )),
+        Err(penomoran::CatatError::Db(e)) => Err(internal(e)),
+    }
+}
+
 /// `POST /api/kontrak/{id}/export-bmd`: unduh surat pernyataan pencatatan BMD (.docx).
 /// Body: `nomor_surat`, `tanggal_surat`, `tanggal_perolehan`. Data pejabat dari pengaturan `bmd_*`.
 pub async fn export_bmd(
@@ -912,12 +953,22 @@ pub async fn export_bmd(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
     let kontrak = find_kontrak(&state.pool, parse_id(&id)?).await?;
     let form = bmd_data::parse_form(&body)?;
-    let ctx = load_ctx(&state.pool, kontrak).await?;
+    let ctx = load_ctx(&state.pool, kontrak.clone()).await?;
     let pejabat = load_bmd_pejabat(&state.pool).await?;
     let (bytes, name) = render_bmd(&state.pool, &ctx, &form, &pejabat).await?;
+    catat_nomor_ekspor(
+        &state,
+        user.user_id,
+        &kontrak,
+        "bmd",
+        &form.nomor_surat,
+        form.tanggal_surat,
+        "Surat pernyataan BMD",
+    )
+    .await?;
     Ok(file_response(bytes, &name, DOCX_MIME))
 }
 
@@ -951,11 +1002,31 @@ pub async fn export_suket_desa(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
     let kontrak = find_kontrak(&state.pool, parse_id(&id)?).await?;
     let form = suket_data::parse_form(&body)?;
-    let ctx = load_ctx(&state.pool, kontrak).await?;
+    let ctx = load_ctx(&state.pool, kontrak.clone()).await?;
     let (bytes, name) = render_suket(&state.pool, &ctx, &form).await?;
+    catat_nomor_ekspor(
+        &state,
+        user.user_id,
+        &kontrak,
+        "suket",
+        &form.nomor_surat,
+        form.tanggal_surat,
+        "Surat keterangan desa",
+    )
+    .await?;
+    catat_nomor_ekspor(
+        &state,
+        user.user_id,
+        &kontrak,
+        "suket",
+        &form.nomor_ba,
+        form.tanggal_ba,
+        "Berita acara serah terima suket desa",
+    )
+    .await?;
     Ok(file_response(bytes, &name, DOCX_MIME))
 }
 

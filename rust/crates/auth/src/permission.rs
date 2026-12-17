@@ -155,7 +155,6 @@ pub const ADMIN_ONLY_MUTATION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/auth/impersonate/:user"),
     ("PUT", "/pekerjaan/:id/nphd-data"),
     ("DELETE", "/signature-libraries/:id"),
-    ("POST", "/penomoran/:id/batal"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,7 +669,6 @@ mod tests {
             ("/api/users/2/bidangs", "PUT"),
             ("/api/kanban/cards", "POST"),
             ("/api/error-logs/empty", "POST"),
-            ("/api/penomoran/2/batal", "POST"),
         ] {
             assert_eq!(
                 decide(false, &roles(&["operator"]), path, method, &[]),
@@ -682,6 +680,17 @@ mod tests {
                 Decision::Allow
             );
         }
+        // Batal penomoran: operator boleh dengan rule seed tahap 2, kepemilikan
+        // baris dicek handler; tanpa rule tetap tertutup fail-closed.
+        let batal_rules = [rule("/penomoran/:id/batal", "POST", &["operator"])];
+        assert_eq!(
+            decide(false, &roles(&["operator"]), "/api/penomoran/2/batal", "POST", &batal_rules),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(false, &roles(&["operator"]), "/api/penomoran/2/batal", "POST", &[]),
+            Decision::DenyMutationWithoutRule
+        );
         // Berhenti impersonate tetap boleh, dan GET segmen baru tidak ditutup di sini.
         assert_eq!(
             decide(

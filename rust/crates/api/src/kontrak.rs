@@ -15,15 +15,15 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde_json::{json, Map, Value};
 use shared::ApiError;
 use sqlx::{MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::{
     changes, format::iso8601_utc, format::number_like_php, foto, kegiatan, lookup::carbon_json,
-    media, pagination, pekerjaan, pekerjaan_detail, pekerjaan_rel, penyedia, require_auth,
-    AppState,
+    media, pagination, pekerjaan, pekerjaan_detail, pekerjaan_rel, penomoran, penyedia,
+    require_auth, AppState,
 };
 
 const MODEL_ADDENDUM: &str = "App\\Models\\KontrakAddendum";
@@ -1172,6 +1172,64 @@ pub async fn by_penyedia(
     .await
 }
 
+/// Catat/tautkan nomor SPPBJ/SPK/SPMK ke ledger satu pintu. Reservasi dari
+/// tombol Buat nomor ditautkan ke kontrak ini; nomor ketik bebas yang belum
+/// tercatat dicatat manual tanpa urutan. Hanya dipanggil untuk nilai baru
+/// (store) atau yang berubah (update), jadi nomor existing yang tidak
+/// berubah tidak divalidasi ulang terhadap duplikat legacy.
+async fn catat_nomor_kontrak(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    row: &KontrakRow,
+    user_id: u64,
+    hanya: Option<&[&str]>,
+) -> Result<(), ApiError> {
+    let kolom: [(&str, &Option<String>, Option<NaiveDate>, &str); 3] = [
+        ("sppbj", &row.sppbj, row.tgl_sppbj, "SPPBJ"),
+        ("spk", &row.spk, row.tgl_spk, "SPK"),
+        ("spmk", &row.spmk, row.tgl_spmk, "SPMK"),
+    ];
+    for (field, nomor, tanggal, jenis) in kolom {
+        if hanya.is_some_and(|h| !h.contains(&field)) {
+            continue;
+        }
+        let Some(nomor) = nomor.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        let tahun = penomoran::tahun_dari_nomor(
+            nomor,
+            tanggal.map_or_else(|| Utc::now().year() as i64, |d| d.year() as i64),
+        );
+        let catatan = penomoran::Catatan {
+            tahun_anggaran: tahun,
+            sequence_number: None,
+            nomor: nomor.to_string(),
+            type_id: None,
+            modul: "kontrak",
+            pekerjaan_id: row.id_pekerjaan,
+            kontrak_id: Some(row.id),
+            ref_id: Some(row.id),
+            perihal: Some(jenis.to_string()),
+            tanggal_dokumen: tanggal,
+            created_by: Some(user_id),
+        };
+        match penomoran::taut_atau_catat_manual_tx(tx, &catatan).await {
+            Ok(_) => {}
+            Err(penomoran::CatatError::Duplikat(n)) => {
+                let mut errors = BTreeMap::new();
+                errors.insert(
+                    field.to_string(),
+                    vec![format!(
+                        "Nomor {n} sudah tercatat aktif untuk kontrak lain pada tahun yang sama."
+                    )],
+                );
+                return Err(ApiError::validation("The given data was invalid.", errors));
+            }
+            Err(penomoran::CatatError::Db(e)) => return Err(internal(e)),
+        }
+    }
+    Ok(())
+}
+
 /// `POST /api/kontrak`.
 pub async fn store(
     State(state): State<AppState>,
@@ -1238,6 +1296,7 @@ pub async fn store(
         .await
         .map_err(internal)?
         .ok_or_else(|| internal("kontrak baru tidak terbaca"))?;
+    catat_nomor_kontrak(&mut tx, &row, user.user_id, None).await?;
     changes::log(
         &mut tx,
         &headers,
@@ -1397,6 +1456,7 @@ pub async fn update(
         .await
         .map_err(internal)?
         .ok_or_else(|| internal("kontrak hilang"))?;
+    catat_nomor_kontrak(&mut tx, &after, user.user_id, Some(&changed)).await?;
     if !changed.is_empty() {
         let mut old = Map::new();
         let mut new = Map::new();

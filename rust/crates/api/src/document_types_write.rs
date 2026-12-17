@@ -17,6 +17,7 @@ use sqlx::{MySqlPool, Row};
 
 use crate::{
     lookup::{document_type_json, DocumentTypeRow},
+    penomoran::template_punya_urutan,
     require_auth,
     validation::Errors,
     AppState,
@@ -110,6 +111,21 @@ async fn code_taken(pool: &MySqlPool, code: &str, except: Option<u64>) -> Result
     Ok(count > 0)
 }
 
+/// Template yang dikirim wajib memuat token urutan supaya nomor otomatis satu
+/// pintu tidak menghasilkan teks yang sama terus. Template existing yang tidak
+/// sedang diedit tidak divalidasi ulang, dan template kosong memakai bawaan
+/// yang sudah memuat `{sequence}`.
+fn cek_template(e: &mut Errors, format: &Option<Option<String>>) {
+    if let Some(Some(t)) = format {
+        if !t.trim().is_empty() && !template_punya_urutan(Some(t)) {
+            e.add(
+                "format_template",
+                "Format template wajib memuat {sequence} atau {nomor_urut_surat}.",
+            );
+        }
+    }
+}
+
 /// `POST /api/document-types`: 201.
 pub async fn store_type(
     State(state): State<AppState>,
@@ -122,6 +138,7 @@ pub async fn store_type(
     let name = required_string(&mut e, &input, "name");
     let code = required_string(&mut e, &input, "code");
     let format = nullable_string(&mut e, &input, "format_template");
+    cek_template(&mut e, &format);
     if let Some(c) = &code {
         if code_taken(&state.pool, c, None).await? {
             e.add("code", "The code has already been taken.");
@@ -163,6 +180,11 @@ pub async fn update_type(
     let name = required_string(&mut e, &input, "name");
     let code = required_string(&mut e, &input, "code");
     let format = nullable_string(&mut e, &input, "format_template");
+    // Hanya template yang benar-benar berubah yang divalidasi: mengedit nama
+    // tipe lama tidak boleh ditolak karena template existing-nya.
+    if format.as_ref().is_some_and(|f| *f != current.format_template) {
+        cek_template(&mut e, &format);
+    }
     if let Some(c) = &code {
         if code_taken(&state.pool, c, Some(current.id)).await? {
             e.add("code", "The code has already been taken.");
