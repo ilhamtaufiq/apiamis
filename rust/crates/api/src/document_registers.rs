@@ -26,19 +26,19 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::{
-    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
     format::number_like_php,
     lookup::{carbon_json, document_type_json, DocumentTypeRow},
     pagination::{self, PageParams},
     pekerjaan::{laravel_page_url, laravel_query_pairs},
     pekerjaan_doc_register::{read, select_list, K, KONTRAK_COLS, PEKERJAAN_COLS, PENYEDIA_COLS, PHP_TRIM},
+    penomoran::{
+        ambil_urutan_tx, batalkan_ref_tx, catat_tx, format_nomor, kunci_dan_naikkan_counter_tx,
+        sinkron_tx, CatatError, Catatan,
+    },
     require_auth,
     validation::Errors,
     AppState,
 };
-
-const SEQ_TYPE: &str = "berita-acara";
-const DEFAULT_TEMPLATE: &str = "{sequence}/{code}-AMIS/{month}/{year}";
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -364,7 +364,8 @@ async fn addendum_json(pool: &MySqlPool, id: i64) -> Result<Value, ApiError> {
     model_json(pool, "tbl_kontrak_addendums", ADDENDUM_COLS, id).await
 }
 
-/// Bentuk generik `{sequence}` dst. dari `generateNumber`.
+/// Bentuk generik `{sequence}` dst. dari `generateNumber`, lewat format
+/// satu pintu yang sama dengan modul lain.
 fn generate_number(
     template: Option<&str>,
     code: &str,
@@ -373,25 +374,11 @@ fn generate_number(
     kontrak_id: i64,
     id_pekerjaan: Option<i64>,
 ) -> String {
-    let template = template.filter(|t| !t.is_empty()).unwrap_or(DEFAULT_TEMPLATE);
-    const ROMAN: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
-    use chrono::Datelike;
-    let year = date.year().to_string();
-    let month = ROMAN[(date.month() - 1) as usize];
-    let mut out = template
-        .replace("{sequence}", &format!("{sequence:03}"))
-        .replace("{nomor_urut_surat}", &sequence.to_string())
-        .replace("{code}", code)
-        .replace("{year}", &year)
-        .replace("{tahun}", &year)
-        .replace("{month}", month)
-        .replace("{day}", &format!("{:02}", date.day()))
-        .replace("{kontrak_id}", &kontrak_id.to_string());
-    out = out.replace("{id_pekerjaan}", &id_pekerjaan.map(|v| v.to_string()).unwrap_or_default());
-    out
+    format_nomor(template, code, date, sequence, Some(kontrak_id), id_pekerjaan)
 }
 
 struct NewReg<'a> {
+    created_by: u64,
     kontrak_id: i64,
     type_id: i64,
     addendum_id: Option<i64>,
@@ -408,7 +395,7 @@ pub async fn store(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
     let input = parse_body(&body);
     let mut e = Errors::default();
 
@@ -443,6 +430,7 @@ pub async fn store(
         return Err(internal("validasi tidak lengkap"));
     };
     let new = NewReg {
+        created_by: user.user_id,
         kontrak_id,
         type_id,
         addendum_id,
@@ -494,13 +482,13 @@ async fn create_in_tx(
 ) -> Result<i64, String> {
     use chrono::Datelike;
     let year = new.tanggal.year() as i64;
-    // Kunci baris deret tahun ini lebih dulu, urutan lock yang sama untuk sequence manual dan
-    // generate otomatis, supaya keduanya tidak balapan.
-    let counter = kunci_deret_tahun(&mut **tx, year)
-        .await
-        .map_err(|e| e.to_string())?;
     let sequence = match new.sequence {
         Some(seq) => {
+            // Kunci baris deret lebih dulu, urutan lock yang sama dengan jalur
+            // otomatis, supaya sequence manual tidak balapan dengan generate.
+            kunci_dan_naikkan_counter_tx(&mut **tx, year, seq)
+                .await
+                .map_err(|e| e.to_string())?;
             let used: i64 = sqlx::query_scalar(
                 "SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_document_registers WHERE year = ? AND sequence_number = ?",
             )
@@ -514,26 +502,12 @@ async fn create_in_tx(
             }
             seq
         }
-        None => {
-            // Urutan berikutnya dari lantai deret, bukan counter + 1: counter yang terlanjur di
-            // belakang nomor surat/register terbit tidak menerbitkan ulang urutan yang sama.
-            let lantai = lantai_deret_tahun(&mut **tx, year, counter)
-                .await
-                .map_err(|e| e.to_string())?;
-            lantai + 1
-        }
+        // Urutan berikutnya dari fungsi satu pintu: lantai deret + 1 di bawah
+        // lock, counter hanya naik.
+        None => ambil_urutan_tx(&mut **tx, year)
+            .await
+            .map_err(|e| e.to_string())?,
     };
-    // Deret hanya boleh naik: sequence manual yang mengisi celah lama tidak memundurkan counter.
-    sqlx::query(
-        "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, ?, ?) \
-         ON DUPLICATE KEY UPDATE last_number = GREATEST(last_number, VALUES(last_number))",
-    )
-    .bind(year)
-    .bind(SEQ_TYPE)
-    .bind(sequence)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| e.to_string())?;
 
     let nomor = match new.nomor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(n) => n.to_string(),
@@ -564,7 +538,33 @@ async fn create_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(|e| e.to_string())?;
-    Ok(res.last_insert_id() as i64)
+    let id = res.last_insert_id() as i64;
+    // Dual-write ledger satu pintu dalam transaksi yang sama. Bentrok dengan
+    // nomor aktif modul lain menjadi 422, bukan nomor ganda.
+    catat_tx(
+        &mut **tx,
+        &Catatan {
+            tahun_anggaran: year,
+            sequence_number: Some(sequence),
+            nomor: nomor.clone(),
+            type_id: Some(new.type_id),
+            modul: "register",
+            pekerjaan_id: id_pekerjaan.filter(|v| *v > 0),
+            kontrak_id: Some(new.kontrak_id),
+            ref_id: Some(id),
+            perihal: new.description.map(|d| d.chars().take(500).collect()),
+            tanggal_dokumen: Some(new.tanggal),
+            created_by: Some(new.created_by),
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        CatatError::Duplikat(n) => {
+            format!("Nomor dokumen {n} sudah terdaftar pada tahun {year}.")
+        }
+        CatatError::Db(e) => e.to_string(),
+    })?;
+    Ok(id)
 }
 
 /// `required|exists:tabel,id` (atau `nullable`). Mengembalikan id bila valid.
@@ -751,6 +751,7 @@ pub async fn update(
     if input.contains_key("addendum_id") {
         sets.push("addendum_id = ?");
     }
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     if !sets.is_empty() {
         let sql = format!("UPDATE tbl_document_registers SET {}, updated_at = NOW() WHERE id = ?", sets.join(", "));
         let mut q = sqlx::query(&sql);
@@ -769,8 +770,53 @@ pub async fn update(
         if input.contains_key("addendum_id") {
             q = q.bind(addendum);
         }
-        q.bind(current.id).execute(&state.pool).await.map_err(internal)?;
+        q.bind(current.id).execute(&mut *tx).await.map_err(internal)?;
     }
+    // Sinkronkan ledger dalam transaksi yang sama. Tahun anggaran mengikuti
+    // kolom year register yang tidak berubah, sama seperti deretnya.
+    let nomor_baru = nomor.clone().unwrap_or_else(|| current.nomor.clone());
+    let tanggal_baru = tanggal.or(current.tanggal);
+    let perihal_baru = match &description {
+        Some(d) => d.clone(),
+        None => current.description.clone(),
+    };
+    let id_pekerjaan: Option<i64> =
+        sqlx::query_scalar("SELECT CAST(id_pekerjaan AS SIGNED) FROM tbl_kontrak WHERE id = ?")
+            .bind(current.kontrak_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?
+            .flatten()
+            .filter(|v| *v > 0);
+    let sinkron = sinkron_tx(
+        &mut *tx,
+        &Catatan {
+            tahun_anggaran: current.year,
+            sequence_number: (current.sequence_number > 0).then_some(current.sequence_number),
+            nomor: nomor_baru.clone(),
+            type_id: Some(current.type_id),
+            modul: "register",
+            pekerjaan_id: id_pekerjaan,
+            kontrak_id: Some(current.kontrak_id),
+            ref_id: Some(current.id),
+            perihal: perihal_baru.map(|d| d.chars().take(500).collect()),
+            tanggal_dokumen: tanggal_baru,
+            created_by: None,
+        },
+    )
+    .await;
+    if let Err(e) = sinkron {
+        tx.rollback().await.map_err(internal)?;
+        return match e {
+            CatatError::Duplikat(n) => Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "message": format!("Nomor dokumen {n} sudah terdaftar pada tahun {}.", current.year) })),
+            )
+                .into_response()),
+            CatatError::Db(e) => Err(internal(e)),
+        };
+    }
+    tx.commit().await.map_err(internal)?;
     let fresh = find(&state.pool, current.id).await?;
     Ok(Json(with_type(&state.pool, &fresh).await?).into_response())
 }
@@ -785,10 +831,16 @@ pub async fn destroy(
     require_auth(&state, &headers).await?;
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
     let row = find(&state.pool, id).await?;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     sqlx::query("DELETE FROM tbl_document_registers WHERE id = ?")
         .bind(row.id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
+    // Baris ledger ditandai batal, tidak dihapus: nomornya tetap tercatat.
+    batalkan_ref_tx(&mut *tx, "register", row.id, "Register dihapus")
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     Ok(Json(json!({ "message": "Register deleted" })).into_response())
 }
