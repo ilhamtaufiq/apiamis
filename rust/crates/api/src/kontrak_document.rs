@@ -161,7 +161,8 @@ async fn load_pekerjaan(
 async fn load_kegiatan(pool: &MySqlPool, id: i64) -> Result<Option<KegiatanDoc>, ApiError> {
     let Some(row) = sqlx::query(
         "SELECT CAST(nama_program AS CHAR) AS nama_program, CAST(nama_kegiatan AS CHAR) AS nama_kegiatan, \
-         CAST(nama_sub_kegiatan AS CHAR) AS nama_sub_kegiatan, CAST(sub_bidang AS CHAR) AS sub_bidang, \
+         CAST(nama_sub_kegiatan AS CHAR) AS nama_sub_kegiatan, CAST(kode_sub_giat AS CHAR) AS kode_sub_giat, \
+         CAST(sub_bidang AS CHAR) AS sub_bidang, \
          CAST(tahun_anggaran AS SIGNED) AS tahun_anggaran, CAST(sumber_dana AS CHAR) AS sumber_dana, \
          CAST(nama_pptk AS CHAR) AS nama_pptk, CAST(nip_pptk AS CHAR) AS nip_pptk \
          FROM tbl_kegiatan WHERE id = ?",
@@ -177,6 +178,7 @@ async fn load_kegiatan(pool: &MySqlPool, id: i64) -> Result<Option<KegiatanDoc>,
         nama_program: str_col(&row, "nama_program")?,
         nama_kegiatan: str_col(&row, "nama_kegiatan")?,
         nama_sub_kegiatan: str_col(&row, "nama_sub_kegiatan")?,
+        kode_sub_giat: str_col(&row, "kode_sub_giat")?,
         sub_bidang: str_col(&row, "sub_bidang")?,
         tahun_anggaran: row.try_get("tahun_anggaran").map_err(internal)?,
         sumber_dana: str_col(&row, "sumber_dana")?,
