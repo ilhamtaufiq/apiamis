@@ -211,6 +211,24 @@ pub fn nama_penyedia(penyedia: Option<&PenyediaDoc>) -> String {
     }
 }
 
+/// Turunkan kode belanja (kode sub kegiatan, enam segmen) dari kode rekening pekerjaan, hanya bila
+/// bentuknya jelas. Kode lengkap gabungan ditandai segmen ketujuh `5` (awal kode rekening belanja),
+/// sehingga enam segmen pertamanya adalah kode sub kegiatan. Kode enam segmen yang tidak diawali `5`
+/// sudah berbentuk kode sub kegiatan. Bentuk lain tidak ditebak dan menghasilkan string kosong.
+fn kode_belanja_dari_kode_rekening(kode_rekening: &str) -> String {
+    let segmen: Vec<&str> = kode_rekening.split('.').map(str::trim).collect();
+    if segmen.iter().any(|s| s.is_empty()) {
+        return String::new();
+    }
+    if segmen.len() > 6 && segmen[6] == "5" {
+        segmen[..6].join(".")
+    } else if segmen.len() == 6 && segmen[0] != "5" {
+        segmen.join(".")
+    } else {
+        String::new()
+    }
+}
+
 /// Nilai placeholder (key, value) untuk template BMD. Nama barang berisi satu baris per pekerjaan kontrak.
 pub fn build(ctx: &DocCtx, form: &BmdForm, pej: &BmdPejabat) -> Vec<(String, String)> {
     let kontrak = &ctx.kontrak;
@@ -225,6 +243,20 @@ pub fn build(ctx: &DocCtx, form: &BmdForm, pej: &BmdPejabat) -> Vec<(String, Str
     if nama_barang.is_empty() {
         nama_barang.extend(pekerjaan.and_then(|p| non_empty(p.nama_paket.as_deref())));
     }
+
+    // Kode belanja dan kode rekening berbeda sumber: kode belanja adalah kode sub kegiatan
+    // (`kegiatan.kode_sub_giat`), sedangkan kode rekening adalah kode lengkap pekerjaan
+    // (`pekerjaan.kode_rekening`). Untuk kegiatan lama yang belum punya `kode_sub_giat`,
+    // kode belanja diturunkan dari kode rekening hanya bila bentuknya jelas.
+    let kode_rekening = ctx
+        .pekerjaan_kontrak
+        .iter()
+        .find_map(|p| non_empty(p.kode_rekening.as_deref()))
+        .or_else(|| pekerjaan.and_then(|p| non_empty(p.kode_rekening.as_deref())))
+        .unwrap_or_default();
+    let kode_belanja = kegiatan
+        .and_then(|k| non_empty(k.kode_sub_giat.as_deref()))
+        .unwrap_or_else(|| kode_belanja_dari_kode_rekening(&kode_rekening));
 
     let values = [
         ("nomor_surat", form.nomor_surat.clone()),
@@ -248,15 +280,8 @@ pub fn build(ctx: &DocCtx, form: &BmdForm, pej: &BmdPejabat) -> Vec<(String, Str
                 .and_then(|k| non_empty(k.nama_sub_kegiatan.as_deref()))
                 .unwrap_or_default(),
         ),
-        (
-            "kode_belanja",
-            // Kode dari pekerjaan pertama kontrak yang punya kode; bila tidak ada, dari pekerjaan utama.
-            ctx.pekerjaan_kontrak
-                .iter()
-                .find_map(|p| non_empty(p.kode_rekening.as_deref()))
-                .or_else(|| pekerjaan.and_then(|p| non_empty(p.kode_rekening.as_deref())))
-                .unwrap_or_default(),
-        ),
+        ("kode_belanja", kode_belanja),
+        ("kode_rekening", kode_rekening),
         ("nama_barang", nama_barang.join("\n")),
         ("nama_penyedia", nama_penyedia(ctx.penyedia.as_ref())),
         (
@@ -492,7 +517,16 @@ mod tests {
     fn build_mengisi_semua_key_dengan_nama_barang_per_baris() {
         let values = build(&sample_with_pekerjaan(), &form(), &pejabat_lengkap());
         assert_eq!(value(&values, "nama_barang"), "Pembangunan Jalan\nPembangunan Drainase");
-        assert_eq!(value(&values, "kode_belanja"), "1.03.05.2.01.0044.5.1.02.01.001.00039");
+        // Kode belanja dari kode sub kegiatan, kode rekening dari kode lengkap pekerjaan; keduanya berbeda.
+        assert_eq!(value(&values, "kode_belanja"), "1.03.05.2.01.0044");
+        assert_eq!(
+            value(&values, "kode_rekening"),
+            "1.03.05.2.01.0044.5.1.02.01.001.00039"
+        );
+        assert_ne!(
+            value(&values, "kode_belanja"),
+            value(&values, "kode_rekening")
+        );
         assert_eq!(value(&values, "nomor_kontrak"), "SPK/1");
         assert_eq!(value(&values, "tgl_nomor_kontrak"), "10 Januari 2026");
         assert_eq!(value(&values, "tanggal_kontrak"), "10 Januari s/d 11 April 2026");
@@ -504,12 +538,66 @@ mod tests {
     }
 
     #[test]
+    fn kode_belanja_diturunkan_hanya_dari_bentuk_yang_jelas() {
+        // Kode lengkap gabungan: enam segmen pertama adalah kode sub kegiatan.
+        assert_eq!(
+            kode_belanja_dari_kode_rekening("1.03.05.2.01.0022.5.1.02.01.001.00039"),
+            "1.03.05.2.01.0022"
+        );
+        // Kode enam segmen yang tidak diawali `5` sudah berbentuk kode sub kegiatan.
+        assert_eq!(
+            kode_belanja_dari_kode_rekening("1.03.05.2.01.0022"),
+            "1.03.05.2.01.0022"
+        );
+        // Bentuk lain tidak ditebak: kode rekening belanja murni, segmen ketujuh bukan `5`,
+        // kode terlalu pendek, dan kode kosong.
+        assert_eq!(kode_belanja_dari_kode_rekening("5.1.02.01.001.00039"), "");
+        assert_eq!(
+            kode_belanja_dari_kode_rekening("1.03.05.2.01.0022.4.1.02.01.001.00039"),
+            ""
+        );
+        assert_eq!(kode_belanja_dari_kode_rekening("1.03.05"), "");
+        assert_eq!(kode_belanja_dari_kode_rekening(""), "");
+    }
+
+    #[test]
+    fn build_kode_belanja_mengutamakan_kode_sub_giat_lalu_fallback() {
+        let mut ctx = sample_with_pekerjaan();
+        ctx.pekerjaan_kontrak[0].kode_rekening =
+            Some("1.03.05.2.01.0022.5.1.02.01.001.00039".into());
+
+        // Kegiatan lama tanpa `kode_sub_giat`: kode belanja diturunkan dari kode rekening lengkap.
+        if let Some(kegiatan) = ctx.kegiatan.as_mut() {
+            kegiatan.kode_sub_giat = Some("  ".into());
+        }
+        let values = build(&ctx, &form(), &pejabat_lengkap());
+        assert_eq!(value(&values, "kode_belanja"), "1.03.05.2.01.0022");
+        assert_eq!(
+            value(&values, "kode_rekening"),
+            "1.03.05.2.01.0022.5.1.02.01.001.00039"
+        );
+
+        // Bila `kode_sub_giat` terisi, nilai itulah yang dipakai, bukan hasil penurunan.
+        if let Some(kegiatan) = ctx.kegiatan.as_mut() {
+            kegiatan.kode_sub_giat = Some("1.03.05.2.01.0099".into());
+        }
+        let values = build(&ctx, &form(), &pejabat_lengkap());
+        assert_eq!(value(&values, "kode_belanja"), "1.03.05.2.01.0099");
+        assert_eq!(
+            value(&values, "kode_rekening"),
+            "1.03.05.2.01.0022.5.1.02.01.001.00039"
+        );
+    }
+
+    #[test]
     fn template_default_terisi_penuh() {
         let template = std::fs::read(template_dir().join("surat_pernyataan_bmd_template.docx"))
             .expect("template BMD ada");
         let values = build(&sample_with_pekerjaan(), &form(), &pejabat_lengkap());
 
-        // Setiap placeholder di template harus dikenal oleh `build`, dan setiap key dari `build` harus ada di template.
+        // Setiap placeholder di template bawaan harus dikenal oleh `build`, dan setiap key dari `build`
+        // kecuali `kode_rekening` harus ada di template bawaan. Template bawaan tidak memuat
+        // `{kode_rekening}`; key itu disediakan untuk template unggahan yang memuatnya.
         let mut archive = ZipArchive::new(std::io::Cursor::new(&template)).unwrap();
         let mut raw = String::new();
         archive
@@ -522,7 +610,7 @@ mod tests {
             let key = &cap[1];
             assert!(values.iter().any(|(k, _)| k == key), "placeholder tak dikenal: {key}");
         }
-        for (key, _) in &values {
+        for (key, _) in values.iter().filter(|(key, _)| key != "kode_rekening") {
             assert!(raw.contains(&format!("{{{key}}}")), "key tidak ada di template: {key}");
         }
 
