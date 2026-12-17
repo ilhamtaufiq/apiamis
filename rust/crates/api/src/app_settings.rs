@@ -43,7 +43,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::{
     app_settings_backup, audit, format::iso8601_utc, kontrak_document, lookup, mailer, media,
-    notifications::require_admin, notify::new_uuid, require_auth, AppState,
+    notifications::require_admin, notify::new_uuid, penomoran::parse_tahun_anggaran, require_auth,
+    AppState,
 };
 
 /// Batas body route `store` (template kontrak 10 MB ditambah multipart).
@@ -481,7 +482,18 @@ fn validate(input: &Input) -> Result<(), ApiError> {
     let mut e = Errs::new();
     check_max_chars(&mut e, input, "app_name", 255);
     check_max_chars(&mut e, input, "app_description", 500);
-    check_max_chars(&mut e, input, "tahun_anggaran", 4);
+    // Tahun anggaran menentukan deret penomoran satu pintu: bila dikirim,
+    // harus tahun yang masuk akal dan tidak boleh dikosongkan. Tidak
+    // dikirim berarti tidak diubah. Jalur ini admin saja (`store`).
+    if input.has("tahun_anggaran")
+        && parse_tahun_anggaran(input.text("tahun_anggaran").as_deref()).is_none()
+    {
+        add(
+            &mut e,
+            "tahun_anggaran",
+            "The tahun anggaran field must be a year between 2000 and 2100.".to_string(),
+        );
+    }
     for key in [
         "landing_page_active",
         "spm_detail_page_active",
@@ -738,6 +750,35 @@ async fn apply(
     pending: &mut Pending,
 ) -> Result<(), ApiError> {
     for (key, value, kind) in text_settings(input) {
+        if key == "tahun_anggaran" {
+            // Ganti tahun anggaran: baris deret tahun baru dibuat mulai 0
+            // bila belum ada (urutan pertama 1), deret tahun lama tidak
+            // disentuh. Turun kembali ke tahun lama tidak memundurkan
+            // counter karena barisnya sudah ada dan lantai deret menjaga
+            // nomor terpakai. Riwayat siapa/kapan/dari-ke tercatat di audit
+            // `upsert_setting` seperti setting lain.
+            let lama: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT CAST(`value` AS CHAR) FROM app_settings WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+            )
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(internal)?;
+            let lama = parse_tahun_anggaran(lama.flatten().as_deref());
+            upsert_setting(tx, actor, url, headers, key, value.as_deref(), kind).await?;
+            if let Some(baru) = parse_tahun_anggaran(value.as_deref()) {
+                if lama != Some(baru) {
+                    sqlx::query(
+                        "INSERT IGNORE INTO tbl_document_sequences (year, type, last_number) \
+                         VALUES (?, 'berita-acara', 0)",
+                    )
+                    .bind(baru)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(internal)?;
+                }
+            }
+            continue;
+        }
         upsert_setting(tx, actor, url, headers, key, value.as_deref(), kind).await?;
     }
     for spec in FILE_SPECS {
@@ -902,7 +943,8 @@ const KONTRAK_TEMPLATES: &[KontrakTemplate] = &[
     KontrakTemplate {
         key: "kontrak_template_nphd",
         label: "NPHD + BA Serah Terima",
-        description: "Naskah perjanjian hibah daerah dan berita acara serah terima dalam satu berkas.",
+        description:
+            "Naskah perjanjian hibah daerah dan berita acara serah terima dalam satu berkas.",
         default_name: "nphd_template.docx",
         format: "docx",
     },

@@ -158,7 +158,9 @@ pub async fn update(
     }
 
     // Nomor NPHD baru/berubah tercatat ke ledger satu pintu; nomor existing
-    // yang sama tidak divalidasi ulang.
+    // yang sama tidak divalidasi ulang. NPHD tidak punya tanggal dokumen di
+    // jalur ini, jadi tahun ledger dari akhiran teks nomor, atau tahun
+    // berjalan bila tidak ada.
     let nomor_lama: Option<String> = sqlx::query_scalar(
         "SELECT nomor_nphd FROM nphd_pekerjaan WHERE pekerjaan_id = ?",
     )

@@ -1,7 +1,9 @@
 //! Nomor urut berita acara per tahun (`BeritaAcaraController`). Baris di `tbl_document_sequences`
 //! dengan `type = 'berita-acara'`, deret bersama Penomoran Surat, Register Dokumen, dan
 //! `kontrak_addendum`. Deret itu hanya boleh naik: menyetelnya ke bawah nomor yang sudah terpakai
-//! ditolak, supaya nomor urut tidak terbit ulang.
+//! ditolak, supaya nomor urut tidak terbit ulang. Sejak tahap 3 deret mengikuti tahun anggaran
+//! aktif: endpoint set-sequence hanya untuk admin dan hanya boleh menyentuh tahun anggaran
+//! aktif, jadi deret tahun lama yang sudah terkunci tidak bisa digeser lagi.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -17,6 +19,8 @@ use shared::ApiError;
 use sqlx::MySqlPool;
 
 use crate::{
+    notifications::require_admin,
+    penomoran::tahun_anggaran_aktif,
     require_auth,
     validation::{int_rule, json_text, Errors},
     AppState,
@@ -28,15 +32,18 @@ const MIN_YEAR: i64 = 2020;
 /// Lantai deret tahun itu: nilai terkecil yang boleh disetel. Counter saat ini dan nomor urut
 /// terbesar yang sudah terbit di surat/register sama-sama tidak boleh dilewati ke bawah, termasuk
 /// bila counter terlanjur berada di belakang nomor terbit.
-fn lantai_deret(counter: i64, maks_surat: i64, maks_register: i64) -> i64 {
-    counter.max(maks_surat).max(maks_register)
+fn lantai_deret(counter: i64, maks_surat: i64, maks_register: i64, maks_ledger: i64) -> i64 {
+    counter.max(maks_surat).max(maks_register).max(maks_ledger)
 }
 
 /// Lantai deret tahun itu dari database: `lantai_deret` atas counter yang sudah dibaca pemanggil
-/// (di bawah `FOR UPDATE` pada jalur tulis) dan nomor urut terbesar yang sudah terbit di surat
-/// dan register. Dipakai endpoint set-sequence dan semua jalur generate/pratinjau, supaya counter
-/// yang terlanjur di belakang nomor terbit tidak menerbitkan ulang urutan yang sama: urutan
-/// berikutnya selalu lantai + 1.
+/// (di bawah `FOR UPDATE` pada jalur tulis) dan nomor urut terbesar yang sudah terbit di surat,
+/// register, dan ledger aktif/batal (reservasi satu pintu yang belum jadi baris modul). Tahun
+/// baru yang kosong lantainya 0, jadi urutan pertama 1. Dipakai endpoint set-sequence dan semua
+/// jalur generate/pratinjau, supaya counter yang terlanjur di belakang nomor terbit tidak
+/// menerbitkan ulang urutan yang sama: urutan berikutnya selalu lantai + 1. Menurunkan tahun
+/// anggaran kembali ke tahun lama tidak memundurkan counter karena lantai tahun itu tetap
+/// nomor terbesar yang sudah terpakai.
 pub(crate) async fn lantai_deret_tahun(
     conn: &mut sqlx::MySqlConnection,
     year: i64,
@@ -54,10 +61,18 @@ pub(crate) async fn lantai_deret_tahun(
     .bind(year)
     .fetch_one(&mut *conn)
     .await?;
+    let maks_ledger: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(MAX(sequence_number) AS SIGNED) FROM tbl_penomoran_ledger \
+         WHERE tahun_anggaran = ? AND status IN ('aktif', 'batal')",
+    )
+    .bind(year)
+    .fetch_one(&mut *conn)
+    .await?;
     Ok(lantai_deret(
         counter,
         maks_surat.unwrap_or(0),
         maks_register.unwrap_or(0),
+        maks_ledger.unwrap_or(0),
     ))
 }
 
@@ -120,13 +135,16 @@ pub async fn get_sequence(
 }
 
 /// `POST /api/berita-acara/sequence` dengan `{year, last_number}`: menyimpan nomor terakhir (upsert).
-/// Nilai di bawah lantai deret (lihat `lantai_deret`) ditolak 422; sama atau naik boleh.
+/// Hanya admin, dan `year` harus tahun anggaran aktif: deret tahun lama terkunci dan tidak
+/// bisa digeser lewat endpoint ini. Nilai di bawah lantai deret (lihat `lantai_deret`) ditolak
+/// 422; sama atau naik boleh. Bentuk respons tidak berubah.
 pub async fn update_sequence(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
+    require_admin(&state.pool, user.user_id).await?;
     let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let mut errors = Errors::default();
     let year = errors.check(
@@ -142,6 +160,16 @@ pub async fn update_sequence(
     errors.finish()?;
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
+    let tahun_aktif = tahun_anggaran_aktif(&mut tx).await.map_err(internal)?;
+    if year != tahun_aktif {
+        tx.rollback().await.map_err(internal)?;
+        let pesan = format!(
+            "Deret tahun {year} terkunci. Nomor urut hanya dapat disetel untuk tahun anggaran aktif {tahun_aktif}."
+        );
+        let mut errors = BTreeMap::new();
+        errors.insert("year".to_string(), vec![pesan.clone()]);
+        return Err(ApiError::validation(pesan, errors));
+    }
     // Kunci baris deret tahun ini sampai commit, sama seperti jalur generate surat/register.
     let counter = kunci_deret_tahun(&mut *tx, year).await.map_err(internal)?;
     let lantai = lantai_deret_tahun(&mut *tx, year, counter)
@@ -192,18 +220,20 @@ mod tests {
 
     #[test]
     fn lantai_mengikuti_counter_bila_paling_besar() {
-        assert_eq!(lantai_deret(9, 7, 5), 9);
+        assert_eq!(lantai_deret(9, 7, 5, 4), 9);
     }
 
     #[test]
     fn lantai_menutup_counter_yang_tertinggal_dari_nomor_terbit() {
         // Counter terlanjur di belakang surat/register yang sudah terbit: lantai dari nomor terbit.
-        assert_eq!(lantai_deret(3, 12, 11), 12);
-        assert_eq!(lantai_deret(3, 11, 12), 12);
+        assert_eq!(lantai_deret(3, 12, 11, 10), 12);
+        assert_eq!(lantai_deret(3, 11, 12, 10), 12);
+        // Reservasi ledger yang belum jadi baris modul ikut jadi lantai.
+        assert_eq!(lantai_deret(3, 11, 10, 12), 12);
     }
 
     #[test]
     fn lantai_tahun_baru_nol() {
-        assert_eq!(lantai_deret(0, 0, 0), 0);
+        assert_eq!(lantai_deret(0, 0, 0, 0), 0);
     }
 }

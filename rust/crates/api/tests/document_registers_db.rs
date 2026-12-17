@@ -102,12 +102,67 @@ async fn cleanup(pool: &MySqlPool) {
     sqlx::query("DELETE FROM tbl_document_types WHERE code = ?").bind(CODE).execute(pool).await.unwrap();
 }
 
+
+/// Tahun deret mengikuti tahun anggaran aktif sejak tahap 3: setel TA ke
+/// tahun uji dan kembalikan nilai lama sesudah tes. Jalankan tes penomoran
+/// serial (`--test-threads=1`) karena TA aktif bersifat global di DB uji.
+async fn set_tahun_anggaran(pool: &MySqlPool, tahun: i64) -> Option<String> {
+    let lama: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT CAST(`value` AS CHAR) FROM app_settings WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_settings (`key`, `value`, `type`, created_at, updated_at) \
+         VALUES ('tahun_anggaran', ?, 'text', NOW(), NOW()) \
+         ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = NOW()",
+    )
+    .bind(tahun.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    // app_settings tidak unik per key di skema lama: pastikan baris pertama
+    // yang dibaca aplikasi ikut berubah.
+    sqlx::query(
+        "UPDATE app_settings SET `value` = ?, updated_at = NOW() \
+         WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+    )
+    .bind(tahun.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    lama.flatten()
+}
+
+async fn pulihkan_tahun_anggaran(pool: &MySqlPool, lama: Option<String>) {
+    match lama {
+        Some(v) => {
+            sqlx::query(
+                "UPDATE app_settings SET `value` = ?, updated_at = NOW() \
+                 WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+            )
+            .bind(v)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        None => {
+            sqlx::query("DELETE FROM app_settings WHERE `key` = 'tahun_anggaran'")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "butuh DATABASE_URL"]
 async fn document_registers_numbering_and_crud() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL belum di-set");
     let pool = sqlx::MySqlPool::connect(&url).await.unwrap();
     cleanup(&pool).await;
+    let ta_lama = set_tahun_anggaran(&pool, YEAR).await;
     let token = admin_token(&pool).await;
 
     sqlx::query("INSERT INTO tbl_document_types (name, code, format_template, created_at, updated_at) VALUES ('Uji', ?, '{sequence}/{code}-UJI/{month}/{year}', NOW(), NOW())")
@@ -355,6 +410,7 @@ async fn document_registers_numbering_and_crud() {
     let (status, _) = send(&pool, Method::DELETE, &format!("/api/document-registers/{second}"), Some(&token), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    pulihkan_tahun_anggaran(&pool, ta_lama).await;
     cleanup(&pool).await;
     sqlx::query("DELETE FROM tbl_kontrak WHERE id = ?").bind(kontrak).execute(&pool).await.unwrap();
 }

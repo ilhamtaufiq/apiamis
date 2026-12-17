@@ -18,9 +18,15 @@
 //!   atau pembuat barisnya sendiri. Baris ledger tidak dihapus dan nomornya
 //!   tidak dipakai ulang oleh deret.
 //! - `POST /api/penomoran/ambil` (tahap 2): reservasi nomor otomatis dari
-//!   deret bersama, format template master tipe, tahun ikut tanggal dokumen.
+//!   deret bersama, format template master tipe. Tahun deret dan token
+//!   `{year}`/`{tahun}` ikut tahun anggaran aktif (`app_settings`), bukan
+//!   tahun tanggal dokumen (tahap 3): dokumen Desember yang dinomori sesudah
+//!   admin mengganti tahun anggaran masuk deret tahun baru mulai urutan 1,
+//!   dan tahun lama terkunci karena tidak ada parameter tahun yang bisa
+//!   menembusnya. `tanggal_dokumen` tetap tanggal asli.
 //! - `POST /api/penomoran/manual` (tahap 2): catat nomor ketik bebas tanpa
-//!   mengambil urutan, ditolak bila teksnya sudah aktif di tahun yang sama.
+//!   mengambil urutan. Tahun anggaran ledger ikut tahun tanggal dokumen,
+//!   ditolak bila teksnya sudah aktif di tahun itu.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -88,13 +94,42 @@ impl From<sqlx::Error> for CatatError {
     }
 }
 
+/// Tahun anggaran yang masuk akal untuk deret penomoran.
+pub(crate) fn parse_tahun_anggaran(nilai: Option<&str>) -> Option<i64> {
+    let teks = nilai?.trim();
+    if teks.len() != 4 || !teks.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    teks.parse::<i64>()
+        .ok()
+        .filter(|t| (2000..=2100).contains(t))
+}
+
+/// Tahun anggaran aktif dari `app_settings.tahun_anggaran`. Bila setting
+/// belum ada atau tidak valid, tahun berjalan dipakai supaya deret tidak
+/// pernah mengikuti tahun tanggal dokumen lama. Di produksi setting terisi
+/// (2026), jadi perilaku tidak berubah selama admin belum menggantinya.
+pub(crate) async fn tahun_anggaran_aktif(conn: &mut MySqlConnection) -> Result<i64, sqlx::Error> {
+    let nilai: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT CAST(`value` AS CHAR) FROM app_settings WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(
+        parse_tahun_anggaran(nilai.flatten().as_deref())
+            .unwrap_or_else(|| Utc::now().year() as i64),
+    )
+}
+
 /// Format nomor dari template tipe, token sama untuk semua modul:
-/// `{sequence}` (3 digit), `{nomor_urut_surat}`, `{code}`, `{year}`/`{tahun}`,
-/// `{month}` (romawi), `{day}`, `{kontrak_id}`, `{id_pekerjaan}`.
+/// `{sequence}` (3 digit), `{nomor_urut_surat}`, `{code}`, `{year}`/`{tahun}`
+/// (tahun anggaran aktif, bukan tahun tanggal), `{month}` (romawi dari
+/// tanggal dokumen), `{day}`, `{kontrak_id}`, `{id_pekerjaan}`.
 pub(crate) fn format_nomor(
     template: Option<&str>,
     code: &str,
     tanggal: NaiveDate,
+    tahun_anggaran: i64,
     sequence: i64,
     kontrak_id: Option<i64>,
     id_pekerjaan: Option<i64>,
@@ -105,7 +140,7 @@ pub(crate) fn format_nomor(
     let template = template
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(TEMPLATE_DEFAULT);
-    let tahun = tanggal.year().to_string();
+    let tahun = tahun_anggaran.to_string();
     template
         .replace("{sequence}", &format!("{sequence:03}"))
         .replace("{nomor_urut_surat}", &sequence.to_string())
@@ -289,11 +324,23 @@ pub(crate) async fn taut_atau_catat_manual_tx(
     conn: &mut MySqlConnection,
     catatan: &Catatan,
 ) -> Result<i64, CatatError> {
+    // Reservasi otomatis tercatat di tahun anggaran aktif, sedangkan catatan
+    // manual ini memakai tahun tanggal dokumen; keduanya bisa beda tahun
+    // (dokumen Desember dinomori sesudah ganti tahun anggaran). Baris aktif
+    // berurutan deret dengan teks sama karena itu ikut dicari supaya
+    // reservasi tertaut, bukan tercatat ganda sebagai manual. Baris manual
+    // tahun lain tidak ikut: cek duplikat manual tetap per tahun dokumen.
     let ada = sqlx::query(
-        "SELECT CAST(id AS SIGNED) AS id, CAST(kontrak_id AS SIGNED) AS kontrak_id,          CAST(ref_id AS SIGNED) AS ref_id, modul FROM tbl_penomoran_ledger          WHERE tahun_anggaran = ? AND nomor = ? AND status = 'aktif' LIMIT 1",
+        "SELECT CAST(id AS SIGNED) AS id, CAST(kontrak_id AS SIGNED) AS kontrak_id, \
+         CAST(ref_id AS SIGNED) AS ref_id, modul FROM tbl_penomoran_ledger \
+         WHERE nomor = ? AND status = 'aktif' \
+         AND (tahun_anggaran = ? OR sequence_number IS NOT NULL) \
+         ORDER BY (tahun_anggaran = ?) DESC, (sequence_number IS NOT NULL) DESC, id \
+         LIMIT 1",
     )
-    .bind(catatan.tahun_anggaran)
     .bind(&catatan.nomor)
+    .bind(catatan.tahun_anggaran)
+    .bind(catatan.tahun_anggaran)
     .fetch_optional(&mut *conn)
     .await
     .map_err(CatatError::from)?;
@@ -493,8 +540,13 @@ pub async fn index(
         .collect::<Result<Vec<_>, _>>()?;
     let last_page = ((total as u64).div_ceil(per_page as u64)).max(1);
 
+    let mut conn = state.pool.acquire().await.map_err(internal)?;
+    let tahun_aktif = tahun_anggaran_aktif(&mut conn).await.map_err(internal)?;
+    drop(conn);
+
     // Ringkasan per tahun anggaran: posisi counter deret bersama dan jumlah
-    // baris ledger per status. Tahun yang hanya ada di counter ikut tampil.
+    // baris ledger per status. Tahun yang hanya ada di counter ikut tampil,
+    // begitu juga tahun anggaran aktif walaupun deretnya belum pernah dipakai.
     let ringkasan_rows = sqlx::query(
         "SELECT CAST(y.tahun AS SIGNED) AS tahun_anggaran, \
          CAST((SELECT last_number FROM tbl_document_sequences s WHERE s.year = y.tahun AND s.type = 'berita-acara') AS SIGNED) AS counter, \
@@ -504,9 +556,11 @@ pub async fn index(
          CAST((SELECT COUNT(*) FROM tbl_penomoran_ledger l WHERE l.tahun_anggaran = y.tahun AND l.status = 'legacy') AS SIGNED) AS legacy, \
          CAST((SELECT COUNT(*) FROM tbl_penomoran_ledger l WHERE l.tahun_anggaran = y.tahun AND l.status = 'perlu_cek') AS SIGNED) AS perlu_cek \
          FROM (SELECT tahun_anggaran AS tahun FROM tbl_penomoran_ledger \
-               UNION SELECT year FROM tbl_document_sequences WHERE type = 'berita-acara') y \
+               UNION SELECT year FROM tbl_document_sequences WHERE type = 'berita-acara' \
+               UNION SELECT ? AS tahun) y \
          ORDER BY y.tahun DESC",
     )
+    .bind(tahun_aktif)
     .fetch_all(&state.pool)
     .await
     .map_err(internal)?;
@@ -523,10 +577,49 @@ pub async fn index(
         }));
     }
 
+    // Riwayat ganti tahun anggaran dari audit `app_settings` yang sudah ada:
+    // siapa, kapan, dari tahun berapa ke berapa. Nilai lama/baru hanya
+    // diambil bila berbentuk tahun yang masuk akal.
+    let riwayat_rows = sqlx::query(
+        "SELECT CAST(a.user_id AS SIGNED) AS user_id, u.name AS user_name, \
+         DATE_FORMAT(a.created_at, '%Y-%m-%d %H:%i:%s') AS created_at, \
+         a.old_values, a.new_values \
+         FROM tbl_audit_logs a \
+         JOIN app_settings s ON s.`key` = 'tahun_anggaran' AND a.auditable_id = s.id \
+         LEFT JOIN users u ON u.id = a.user_id \
+         WHERE a.auditable_type = ? \
+         ORDER BY a.id DESC LIMIT 50",
+    )
+    .bind("App\\Models\\AppSetting")
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
+    let mut riwayat = Vec::new();
+    for r in &riwayat_rows {
+        let nilai = |kolom: &str| -> Option<i64> {
+            let teks: Option<String> = r.try_get(kolom).ok().flatten();
+            let v: Value = serde_json::from_str(teks.as_deref()?).ok()?;
+            parse_tahun_anggaran(v.get("value")?.as_str())
+        };
+        let (dari, ke) = (nilai("old_values"), nilai("new_values"));
+        if dari.is_none() && ke.is_none() {
+            continue;
+        }
+        riwayat.push(json!({
+            "user_id": r.try_get::<Option<i64>, _>("user_id").map_err(internal)?,
+            "user_name": r.try_get::<Option<String>, _>("user_name").map_err(internal)?,
+            "dari": dari,
+            "ke": ke,
+            "created_at": r.try_get::<Option<String>, _>("created_at").map_err(internal)?,
+        }));
+    }
+
     Ok(Json(json!({
         "data": data,
         "meta": { "page": page, "per_page": per_page, "total": total, "last_page": last_page },
+        "tahun_anggaran_aktif": tahun_aktif,
         "ringkasan": ringkasan,
+        "riwayat_tahun_anggaran": riwayat,
     })))
 }
 
@@ -713,9 +806,12 @@ fn duplikat_ke_api(nomor: &str) -> ApiError {
 }
 
 /// `POST /api/penomoran/ambil`: reservasi nomor otomatis satu pintu. Urutan
-/// diambil dari deret bersama tahun tanggal dokumen (lantai + 1, hanya naik),
-/// nomor diformat dari template master tipe, dan langsung tercatat aktif di
-/// ledger. Form yang batal membatalkan reservasi lewat endpoint batal.
+/// diambil dari deret bersama tahun anggaran aktif (lantai + 1, hanya naik;
+/// tahun baru tanpa baris deret mulai 1), token tahun template memakai tahun
+/// anggaran aktif, dan nomor langsung tercatat aktif di ledger dengan
+/// `tanggal_dokumen` asli. Parameter tahun di body tidak dipakai, jadi tahun
+/// lama yang sudah terkunci tidak bisa ditembus. Form yang batal
+/// membatalkan reservasi lewat endpoint batal.
 pub async fn ambil(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -733,7 +829,7 @@ pub async fn ambil(
     let Some(tipe) = tipe else {
         return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
     };
-    let tahun = tanggal.year() as i64;
+    let tahun = tahun_anggaran_aktif(&mut tx).await.map_err(internal)?;
     let sequence = ambil_urutan_tx(&mut tx, tahun).await.map_err(internal)?;
     let pekerjaan_id = id_positif(&body, "pekerjaan_id");
     let kontrak_id = id_positif(&body, "kontrak_id");
@@ -741,6 +837,7 @@ pub async fn ambil(
         tipe.format_template.as_deref(),
         &tipe.code,
         tanggal,
+        tahun,
         sequence,
         kontrak_id,
         pekerjaan_id,
@@ -779,7 +876,9 @@ pub async fn ambil(
 }
 
 /// `POST /api/penomoran/manual`: catat nomor ketik bebas tanpa mengambil
-/// urutan deret. Ditolak 422 bila teks nomor sudah aktif di tahun yang sama.
+/// urutan deret. Tahun anggaran ledger ikut tahun tanggal dokumen (bukan
+/// tahun anggaran aktif dan bukan akhiran teks nomor), dan ditolak 422 bila
+/// teks nomor sudah aktif di tahun dokumen itu.
 pub async fn manual(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -806,7 +905,7 @@ pub async fn manual(
         return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
     }
     let nomor = nomor.unwrap_or_default();
-    let tahun = tahun_dari_nomor(&nomor, tanggal.year() as i64);
+    let tahun = tanggal.year() as i64;
     let catatan = Catatan {
         tahun_anggaran: tahun,
         sequence_number: None,
@@ -861,12 +960,43 @@ mod tests {
     }
 
     #[test]
+    fn parse_tahun_anggaran_hanya_tahun_masuk_akal() {
+        assert_eq!(parse_tahun_anggaran(Some("2026")), Some(2026));
+        assert_eq!(parse_tahun_anggaran(Some(" 2027 ")), Some(2027));
+        assert_eq!(parse_tahun_anggaran(Some("")), None);
+        assert_eq!(parse_tahun_anggaran(Some("abcd")), None);
+        assert_eq!(parse_tahun_anggaran(Some("99")), None);
+        assert_eq!(parse_tahun_anggaran(Some("1999")), None);
+        assert_eq!(parse_tahun_anggaran(Some("2101")), None);
+        assert_eq!(parse_tahun_anggaran(None), None);
+    }
+
+    #[test]
+    fn dokumen_desember_sesudah_ganti_ta_memakai_token_tahun_baru() {
+        // Tanggal dokumen tetap Desember 2026, token tahun ikut TA aktif 2027
+        // dan urutan deret tahun baru mulai 1.
+        assert_eq!(
+            format_nomor(
+                Some("{sequence}/{code}-AMIS/{month}/{year}"),
+                "SRT",
+                tgl("2026-12-20"),
+                2027,
+                1,
+                None,
+                None
+            ),
+            "001/SRT-AMIS/XII/2027"
+        );
+    }
+
+    #[test]
     fn format_nomor_token_semua_modul() {
         assert_eq!(
             format_nomor(
                 Some("602.4/SPK-ADD/PPK/DISPERKIM-AMS.{kontrak_id}.{sequence}/{tahun}"),
                 "Add",
                 tgl("2026-05-03"),
+                2026,
                 7,
                 Some(42),
                 Some(9)
@@ -874,7 +1004,7 @@ mod tests {
             "602.4/SPK-ADD/PPK/DISPERKIM-AMS.42.007/2026"
         );
         assert_eq!(
-            format_nomor(None, "SRT", tgl("2026-01-10"), 41, None, None),
+            format_nomor(None, "SRT", tgl("2026-01-10"), 2026, 41, None, None),
             "041/SRT-AMIS/I/2026"
         );
         assert_eq!(
@@ -882,6 +1012,7 @@ mod tests {
                 Some("{nomor_urut_surat}-{id_pekerjaan}-{day}-{month}"),
                 "X",
                 tgl("2026-12-09"),
+                2026,
                 12,
                 None,
                 Some(5)
