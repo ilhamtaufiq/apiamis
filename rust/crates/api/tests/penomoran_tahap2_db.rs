@@ -141,12 +141,66 @@ async fn cleanup(pool: &MySqlPool) {
         .unwrap();
 }
 
+/// Tahun deret mengikuti tahun anggaran aktif sejak tahap 3: setel TA ke
+/// tahun uji dan kembalikan nilai lama sesudah tes. Jalankan tes penomoran
+/// serial (`--test-threads=1`) karena TA aktif bersifat global di DB uji.
+async fn set_tahun_anggaran(pool: &MySqlPool, tahun: i64) -> Option<String> {
+    let lama: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT CAST(`value` AS CHAR) FROM app_settings WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_settings (`key`, `value`, `type`, created_at, updated_at) \
+         VALUES ('tahun_anggaran', ?, 'text', NOW(), NOW()) \
+         ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = NOW()",
+    )
+    .bind(tahun.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    // app_settings tidak unik per key di skema lama: pastikan baris pertama
+    // yang dibaca aplikasi ikut berubah.
+    sqlx::query(
+        "UPDATE app_settings SET `value` = ?, updated_at = NOW() \
+         WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+    )
+    .bind(tahun.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    lama.flatten()
+}
+
+async fn pulihkan_tahun_anggaran(pool: &MySqlPool, lama: Option<String>) {
+    match lama {
+        Some(v) => {
+            sqlx::query(
+                "UPDATE app_settings SET `value` = ?, updated_at = NOW() \
+                 WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+            )
+            .bind(v)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        None => {
+            sqlx::query("DELETE FROM app_settings WHERE `key` = 'tahun_anggaran'")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "butuh DATABASE_URL"]
 async fn tahap2_ambil_manual_batal_dan_tautan_modul() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL belum di-set");
     let pool = sqlx::MySqlPool::connect(&url).await.unwrap();
     cleanup(&pool).await;
+    let ta_lama = set_tahun_anggaran(&pool, YEAR).await;
     let token = token_role(&pool, OPERATOR, "operator").await;
     let admin = token_role(&pool, "uji-tahap2-admin@example.test", "admin").await;
 
@@ -358,5 +412,6 @@ async fn tahap2_ambil_manual_batal_dan_tautan_modul() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
+    pulihkan_tahun_anggaran(&pool, ta_lama).await;
     cleanup(&pool).await;
 }

@@ -905,9 +905,10 @@ async fn render_bmd(
 }
 
 /// Catat nomor manual dokumen ekspor (BMD/suket) ke ledger satu pintu.
-/// Idempoten untuk kontrak yang sama supaya ekspor ulang tidak ditolak;
-/// nomor yang sudah aktif untuk kontrak lain ditolak 422. Nomor existing
-/// tidak diubah, pencatatan hanya berlaku untuk ekspor sesudah deploy.
+/// Tahun ledger ikut tahun tanggal dokumen ekspor. Idempoten untuk kontrak
+/// yang sama supaya ekspor ulang tidak ditolak; nomor yang sudah aktif untuk
+/// kontrak lain di tahun dokumen yang sama ditolak 422. Nomor existing tidak
+/// diubah, pencatatan hanya berlaku untuk ekspor sesudah deploy.
 async fn catat_nomor_ekspor(
     state: &AppState,
     user_id: u64,
@@ -923,7 +924,7 @@ async fn catat_nomor_ekspor(
     }
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let catatan = penomoran::Catatan {
-        tahun_anggaran: penomoran::tahun_dari_nomor(nomor, tanggal.year() as i64),
+        tahun_anggaran: tanggal.year() as i64,
         sequence_number: None,
         nomor: nomor.to_string(),
         type_id: None,

@@ -9,8 +9,12 @@
 //! - `GET /api/surat/pratinjau?tahun=&type_id=&tanggal=`: nomor yang akan dipakai, tanpa mengambil nomor urut.
 //! - `GET /api/surat/{id}`, `POST /api/surat`, `PUT /api/surat/{id}`, `DELETE /api/surat/{id}`.
 //!
-//! Nomor urut diambil di dalam transaksi dengan `FOR UPDATE` pada baris deret tahun itu, seperti register.
-//! Nomor yang diisi manual tidak mengambil nomor urut, dan dijaga unik per tahun oleh indeks di tabel.
+//! Nomor urut diambil di dalam transaksi dengan `FOR UPDATE` pada baris deret tahun anggaran
+//! aktif (`app_settings.tahun_anggaran`), seperti register. Kolom `tahun` surat baru dan token
+//! `{year}`/`{tahun}` memakai tahun anggaran aktif, sedangkan `tanggal` tetap tanggal asli:
+//! surat Desember yang dibuat sesudah admin mengganti tahun anggaran masuk deret tahun baru.
+//! Nomor yang diisi manual tetap membakar urutan deret tahun anggaran aktif dan dijaga unik
+//! per tahun oleh indeks di tabel.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -30,7 +34,7 @@ use crate::{
     media::internal,
     penomoran::{
         ambil_urutan_tx, batalkan_ref_tx, catat_tx, format_nomor as format_nomor_ledger,
-        sinkron_tx, CatatError, Catatan,
+        sinkron_tx, tahun_anggaran_aktif, CatatError, Catatan,
     },
     require_auth,
     skp_jurnal::{as_int, gagal, normalize, VALIDATION_MESSAGE},
@@ -47,11 +51,17 @@ const MAX_KETERANGAN: usize = 5000;
 /// Tipe deret nomor urut bersama. Sama dengan `SEQ_TYPE` di `document_registers` dan `berita_acara`.
 const SEQ_TYPE: &str = "berita-acara";
 
-/// Format nomor dengan token: `{sequence}` (3 digit), `{nomor_urut_surat}`, `{code}`, `{year}`/`{tahun}`,
-/// `{month}` (romawi), `{day}`.
-pub fn format_nomor(template: &str, code: &str, tanggal: NaiveDate, seq: u64) -> String {
+/// Format nomor dengan token: `{sequence}` (3 digit), `{nomor_urut_surat}`, `{code}`,
+/// `{year}`/`{tahun}` (tahun anggaran aktif), `{month}` (romawi dari tanggal), `{day}`.
+pub fn format_nomor(
+    template: &str,
+    code: &str,
+    tanggal: NaiveDate,
+    tahun_anggaran: i64,
+    seq: u64,
+) -> String {
     const ROMAWI: [&str; 12] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
-    let tahun = tanggal.year().to_string();
+    let tahun = tahun_anggaran.to_string();
     template
         .replace("{sequence}", &format!("{seq:03}"))
         .replace("{nomor_urut_surat}", &seq.to_string())
@@ -184,9 +194,15 @@ fn texto(
 }
 
 /// Nomor berikutnya dari template, tanpa mengambil nomor urut. Dipakai untuk pratinjau.
-pub fn pratinjau(template: Option<&str>, code: &str, tanggal: NaiveDate, terakhir: u64) -> String {
+pub fn pratinjau(
+    template: Option<&str>,
+    code: &str,
+    tanggal: NaiveDate,
+    tahun_anggaran: i64,
+    terakhir: u64,
+) -> String {
     let template = template.filter(|t| !t.trim().is_empty()).unwrap_or(TEMPLATE_DEFAULT);
-    format_nomor(template, code, tanggal, terakhir + 1)
+    format_nomor(template, code, tanggal, tahun_anggaran, terakhir + 1)
 }
 
 fn duplikat(e: &sqlx::Error) -> bool {
@@ -373,7 +389,11 @@ pub async fn pratinjau_nomor(
     }
     let (type_id, tanggal) = (type_id.unwrap_or_default(), tanggal.unwrap_or_default());
     let jenis = jenis_dari_id(&state.pool, type_id).await?;
-    let tahun = tanggal.year() as i64;
+    // Pratinjau mengikuti deret tahun anggaran aktif, sama seperti simpan:
+    // parameter tahun/tanggal lama tidak menembus deret tahun terkunci.
+    let mut conn_ta = state.pool.acquire().await.map_err(internal)?;
+    let tahun = tahun_anggaran_aktif(&mut conn_ta).await.map_err(internal)?;
+    drop(conn_ta);
     let terakhir: Option<i64> = sqlx::query_scalar(
         "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = ?",
     )
@@ -388,7 +408,7 @@ pub async fn pratinjau_nomor(
     let lantai = lantai_deret_tahun(&mut conn, tahun, terakhir.unwrap_or(0))
         .await
         .map_err(internal)?;
-    let nomor = pratinjau(jenis.1.as_deref(), &jenis.0, tanggal, lantai as u64);
+    let nomor = pratinjau(jenis.1.as_deref(), &jenis.0, tanggal, tahun, lantai as u64);
     Ok(Json(json!({ "data": { "nomor": nomor, "sequence_number": lantai + 1 } })))
 }
 
@@ -432,10 +452,12 @@ pub async fn store(
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
     let masukan = parse(&body, None)?;
-    let tahun = masukan.tanggal.year() as i64;
     let (code, template) = jenis_dari_id(&state.pool, masukan.type_id).await?;
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
+    // Tahun deret dan kolom tahun surat baru = tahun anggaran aktif;
+    // tanggal surat tetap asli.
+    let tahun = tahun_anggaran_aktif(&mut tx).await.map_err(internal)?;
     // Urutan berikutnya dari fungsi satu pintu: baris deret dikunci sampai commit dan urutan
     // dihitung dari lantai deret, bukan counter + 1, supaya counter yang terlanjur di belakang
     // nomor terbit tidak menerbitkan ulang urutan yang sama.
@@ -443,7 +465,7 @@ pub async fn store(
 
     let nomor = match masukan.nomor.clone().filter(|n| !n.trim().is_empty()) {
         Some(n) => n.trim().to_string(),
-        None => pratinjau_nomor_dari(template.as_deref(), &code, masukan.tanggal, seq as u64),
+        None => pratinjau_nomor_dari(template.as_deref(), &code, masukan.tanggal, tahun, seq as u64),
     };
     let dipakai: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM surat WHERE tahun = ? AND nomor = ?")
         .bind(tahun)
@@ -505,10 +527,16 @@ pub async fn store(
     Ok((StatusCode::CREATED, Json(json!({ "data": baris_json(&baris) }))).into_response())
 }
 
-fn pratinjau_nomor_dari(template: Option<&str>, code: &str, tanggal: NaiveDate, seq: u64) -> String {
+fn pratinjau_nomor_dari(
+    template: Option<&str>,
+    code: &str,
+    tanggal: NaiveDate,
+    tahun_anggaran: i64,
+    seq: u64,
+) -> String {
     // Token sama untuk semua modul lewat fungsi satu pintu, termasuk
     // {kontrak_id}/{id_pekerjaan} yang di surat tidak terisi.
-    format_nomor_ledger(template, code, tanggal, seq as i64, None, None)
+    format_nomor_ledger(template, code, tanggal, tahun_anggaran, seq as i64, None, None)
 }
 
 /// `PUT /api/surat/{id}`. Tahun surat tidak berubah: nomor urut hanya berlaku di tahunnya.
@@ -523,7 +551,12 @@ pub async fn update(
     let lama = ambil_baris(&state.pool, id).await?.ok_or_else(ApiError::not_found)?;
     let masukan = parse(&body, Some(&lama.masukan))?;
 
-    if masukan.tanggal.year() as i64 != lama.tahun {
+    // Tanggal boleh tetap di tahun asal dokumen atau tahun deretnya: surat
+    // Desember 2026 yang masuk deret TA 2027 tetap bisa dikoreksi tanggalnya
+    // di Desember 2026. Pindah ke tahun lain ditolak; nomor dan deret surat
+    // existing tidak berubah.
+    let tahun_tanggal = masukan.tanggal.year() as i64;
+    if tahun_tanggal != lama.tahun && tahun_tanggal != lama.masukan.tanggal.year() as i64 {
         let mut errors = BTreeMap::new();
         gagal(&mut errors, "tanggal", "Tanggal tidak boleh pindah ke tahun lain. Nomor urut mengikuti tahun asal.");
         return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
@@ -723,15 +756,15 @@ mod tests {
     #[test]
     fn format_nomor_mengikuti_token_frontend() {
         let t = "{sequence}/{code}-AMIS/{month}/{year}";
-        assert_eq!(format_nomor(t, "SRT", tgl("2026-05-03"), 7), "007/SRT-AMIS/V/2026");
-        assert_eq!(format_nomor("{nomor_urut_surat}-{day}-{tahun}", "X", tgl("2026-12-09"), 12), "12-09-2026");
+        assert_eq!(format_nomor(t, "SRT", tgl("2026-05-03"), 2026, 7), "007/SRT-AMIS/V/2026");
+        assert_eq!(format_nomor("{nomor_urut_surat}-{day}-{tahun}", "X", tgl("2026-12-09"), 2027, 12), "12-09-2027");
     }
 
     #[test]
     fn pratinjau_memakai_template_bawaan_bila_kosong() {
-        assert_eq!(pratinjau(None, "SRT", tgl("2026-01-10"), 41), "042/SRT-AMIS/I/2026");
-        assert_eq!(pratinjau(Some("  "), "SRT", tgl("2026-01-10"), 0), "001/SRT-AMIS/I/2026");
-        assert_eq!(pratinjau(Some("{code}-{sequence}"), "BAST", tgl("2026-02-01"), 9), "BAST-010");
+        assert_eq!(pratinjau(None, "SRT", tgl("2026-01-10"), 2026, 41), "042/SRT-AMIS/I/2026");
+        assert_eq!(pratinjau(Some("  "), "SRT", tgl("2026-01-10"), 2027, 0), "001/SRT-AMIS/I/2027");
+        assert_eq!(pratinjau(Some("{code}-{sequence}"), "BAST", tgl("2026-02-01"), 2026, 9), "BAST-010");
     }
 
     #[test]

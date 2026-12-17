@@ -510,7 +510,10 @@ pub(crate) async fn addendum_json(
 }
 
 /// Lampiran addendum (`getMedia('kontrak/addendum')`) dengan custom property `type`, `label`, `nomor`, `tanggal`.
-pub(crate) async fn attachments(state: &AppState, addendum_id: i64) -> Result<Vec<Value>, ApiError> {
+pub(crate) async fn attachments(
+    state: &AppState,
+    addendum_id: i64,
+) -> Result<Vec<Value>, ApiError> {
     let rows = sqlx::query(
         "SELECT CAST(id AS UNSIGNED) AS id, file_name, mime_type, CAST(size AS UNSIGNED) AS size, \
          CAST(custom_properties AS CHAR) AS custom_properties FROM media \
@@ -1195,10 +1198,14 @@ async fn catat_nomor_kontrak(
         let Some(nomor) = nomor.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
             continue;
         };
-        let tahun = penomoran::tahun_dari_nomor(
-            nomor,
-            tanggal.map_or_else(|| Utc::now().year() as i64, |d| d.year() as i64),
-        );
+        // Catat manual: tahun ledger ikut tahun tanggal dokumen kontrak.
+        // Reservasi otomatis tahun anggaran aktif tetap tertaut walaupun
+        // tahunnya beda (dokumen Desember sesudah ganti tahun anggaran).
+        // Tanpa tanggal dokumen, tahun dari akhiran nomor lalu tahun berjalan.
+        let tahun = match tanggal {
+            Some(d) => d.year() as i64,
+            None => penomoran::tahun_dari_nomor(nomor, Utc::now().year() as i64),
+        };
         let catatan = penomoran::Catatan {
             tahun_anggaran: tahun,
             sequence_number: None,

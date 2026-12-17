@@ -10,6 +10,9 @@
 //!   dengan Laravel. Error `RuntimeException` menjadi 422 dan transaksi dibatalkan.
 //! - Deret bersama itu hanya boleh naik: sequence manual yang lebih kecil dan hapus register tidak
 //!   pernah memundurkan `last_number`, supaya nomor urut yang sudah terpakai tidak terbit ulang.
+//! - Tahun deret register baru adalah tahun anggaran aktif, bukan tahun tanggal: kolom `year`
+//!   dan token `{year}`/`{tahun}` memakai tahun anggaran aktif, `tanggal` tetap asli. Sequence
+//!   manual pun hanya bisa mengisi deret tahun anggaran aktif; tahun lama terkunci.
 
 use std::collections::HashMap;
 
@@ -33,7 +36,7 @@ use crate::{
     pekerjaan_doc_register::{read, select_list, K, KONTRAK_COLS, PEKERJAAN_COLS, PENYEDIA_COLS, PHP_TRIM},
     penomoran::{
         ambil_urutan_tx, batalkan_ref_tx, catat_tx, format_nomor, kunci_dan_naikkan_counter_tx,
-        sinkron_tx, CatatError, Catatan,
+        sinkron_tx, tahun_anggaran_aktif, CatatError, Catatan,
     },
     require_auth,
     validation::Errors,
@@ -371,10 +374,19 @@ fn generate_number(
     code: &str,
     sequence: i64,
     date: NaiveDate,
+    tahun_anggaran: i64,
     kontrak_id: i64,
     id_pekerjaan: Option<i64>,
 ) -> String {
-    format_nomor(template, code, date, sequence, Some(kontrak_id), id_pekerjaan)
+    format_nomor(
+        template,
+        code,
+        date,
+        tahun_anggaran,
+        sequence,
+        Some(kontrak_id),
+        id_pekerjaan,
+    )
 }
 
 struct NewReg<'a> {
@@ -480,8 +492,11 @@ async fn create_in_tx(
     template: Option<&str>,
     id_pekerjaan: Option<i64>,
 ) -> Result<i64, String> {
-    use chrono::Datelike;
-    let year = new.tanggal.year() as i64;
+    // Tahun deret dan kolom year register baru = tahun anggaran aktif;
+    // tanggal register tetap asli.
+    let year = tahun_anggaran_aktif(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
     let sequence = match new.sequence {
         Some(seq) => {
             // Kunci baris deret lebih dulu, urutan lock yang sama dengan jalur
@@ -511,7 +526,7 @@ async fn create_in_tx(
 
     let nomor = match new.nomor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(n) => n.to_string(),
-        None => generate_number(template, code, sequence, new.tanggal, new.kontrak_id, id_pekerjaan),
+        None => generate_number(template, code, sequence, new.tanggal, year, new.kontrak_id, id_pekerjaan),
     };
     let taken: i64 = sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_document_registers WHERE nomor = ?")
         .bind(&nomor)

@@ -916,7 +916,14 @@ async fn catat_nomor_addendum(
     else {
         return Ok(());
     };
-    let tahun = penomoran::tahun_dari_nomor(nomor, year_of(row.tanggal_addendum) as i64);
+    // Catat manual: tahun ledger ikut tahun tanggal addendum. Reservasi
+    // otomatis tahun anggaran aktif tetap tertaut lewat pencarian reservasi
+    // di `taut_atau_catat_manual_tx` walaupun tahunnya beda. Tanpa tanggal
+    // addendum, tahun dari akhiran nomor lalu tahun berjalan.
+    let tahun = match row.tanggal_addendum {
+        Some(t) => t.year() as i64,
+        None => penomoran::tahun_dari_nomor(nomor, year_of(None) as i64),
+    };
     let pekerjaan_id: Option<i64> =
         sqlx::query_scalar("SELECT CAST(id_pekerjaan AS SIGNED) FROM tbl_kontrak WHERE id = ?")
             .bind(row.kontrak_id)
@@ -1233,7 +1240,6 @@ pub async fn generate_numbers(
         return Err(internal("validasi generate nomor tidak lengkap"));
     };
 
-    let year = date.year();
     let addendum_type: Option<(i64, String, Option<String>)> = sqlx::query(
         "SELECT CAST(id AS SIGNED), code, format_template FROM tbl_document_types WHERE LOWER(code) IN ('add', 'addendum') ORDER BY id LIMIT 1",
     )
@@ -1255,20 +1261,25 @@ pub async fn generate_numbers(
     };
 
     // Reservasi sungguhan satu pintu: tiap nomor mengambil urutan deret
-    // bersama dan langsung tercatat aktif di ledger, bukan pratinjau kosong.
-    // Nomor pertama memakai template master tipe; nomor lampiran berikutnya
-    // mempertahankan pola teks lama. Batal form membatalkan lewat ledger.
+    // bersama tahun anggaran aktif dan langsung tercatat aktif di ledger,
+    // bukan pratinjau kosong. Token tahun dan akhiran pola lampiran memakai
+    // tahun anggaran aktif; tanggal addendum tetap asli. Nomor pertama
+    // memakai template master tipe; nomor lampiran berikutnya mempertahankan
+    // pola teks lama. Batal form membatalkan lewat ledger.
     let id_pekerjaan = k.id_pekerjaan.map_or(String::new(), |v| v.to_string());
     let prefix = match k.spk.as_deref() {
         Some(spk) => spk_prefix(spk, id_pekerjaan.clone()),
         None => id_pekerjaan.clone(),
     };
-    let year_s = date.format("%Y").to_string();
     let mut tx = state.pool.begin().await.map_err(internal)?;
+    let year = penomoran::tahun_anggaran_aktif(&mut tx)
+        .await
+        .map_err(internal)?;
+    let year_s = year.to_string();
     let mut numbers: Vec<String> = Vec::new();
     let mut ledger_ids: Vec<i64> = Vec::new();
     for i in 0..count {
-        let sequence = penomoran::ambil_urutan_tx(&mut tx, year as i64)
+        let sequence = penomoran::ambil_urutan_tx(&mut tx, year)
             .await
             .map_err(internal)?;
         let nomor = if i == 0 {
@@ -1276,6 +1287,7 @@ pub async fn generate_numbers(
                 format_template.as_deref(),
                 &code,
                 date,
+                year,
                 sequence,
                 Some(k.id),
                 k.id_pekerjaan,
@@ -1284,7 +1296,7 @@ pub async fn generate_numbers(
             format!("{id_pekerjaan}.{sequence:03}/{prefix}/AMS/{year_s}")
         };
         let catatan = penomoran::Catatan {
-            tahun_anggaran: year as i64,
+            tahun_anggaran: year,
             sequence_number: Some(sequence),
             nomor: nomor.clone(),
             type_id: Some(type_id),

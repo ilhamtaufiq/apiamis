@@ -195,6 +195,59 @@ async fn cleanup(pool: &MySqlPool) {
         .unwrap();
 }
 
+/// Tahun deret mengikuti tahun anggaran aktif sejak tahap 3: setel TA ke
+/// tahun uji dan kembalikan nilai lama sesudah tes. Jalankan tes penomoran
+/// serial (`--test-threads=1`) karena TA aktif bersifat global di DB uji.
+async fn set_tahun_anggaran(pool: &MySqlPool, tahun: i64) -> Option<String> {
+    let lama: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT CAST(`value` AS CHAR) FROM app_settings WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_settings (`key`, `value`, `type`, created_at, updated_at) \
+         VALUES ('tahun_anggaran', ?, 'text', NOW(), NOW()) \
+         ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = NOW()",
+    )
+    .bind(tahun.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    // app_settings tidak unik per key di skema lama: pastikan baris pertama
+    // yang dibaca aplikasi ikut berubah.
+    sqlx::query(
+        "UPDATE app_settings SET `value` = ?, updated_at = NOW() \
+         WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+    )
+    .bind(tahun.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
+    lama.flatten()
+}
+
+async fn pulihkan_tahun_anggaran(pool: &MySqlPool, lama: Option<String>) {
+    match lama {
+        Some(v) => {
+            sqlx::query(
+                "UPDATE app_settings SET `value` = ?, updated_at = NOW() \
+                 WHERE `key` = 'tahun_anggaran' ORDER BY id LIMIT 1",
+            )
+            .bind(v)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        None => {
+            sqlx::query("DELETE FROM app_settings WHERE `key` = 'tahun_anggaran'")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "butuh DATABASE_URL"]
 async fn addendum_flow_numbers_registers_attachments_and_access() {
@@ -202,6 +255,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL belum di-set");
     let pool = MySqlPool::connect(&url).await.unwrap();
     cleanup(&pool).await;
+    let ta_lama = set_tahun_anggaran(&pool, TAHUN as i64).await;
 
     // Tipe dokumen ADD: dibuat hanya bila belum ada, dan dihapus lagi di akhir.
     let add_type_existing: Option<u64> = sqlx::query_scalar("SELECT id FROM tbl_document_types WHERE LOWER(code) IN ('add','addendum') ORDER BY id LIMIT 1")
@@ -621,6 +675,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         "Hanya admin atau Pengawas yang boleh membuat pengajuan addendum"
     );
 
+    pulihkan_tahun_anggaran(&pool, ta_lama).await;
     cleanup(&pool).await;
     if add_type_existing.is_none() {
         sqlx::query("DELETE FROM tbl_document_types WHERE id = ?")
