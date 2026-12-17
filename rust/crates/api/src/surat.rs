@@ -26,8 +26,12 @@ use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 
 use crate::{
-    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
+    berita_acara::lantai_deret_tahun,
     media::internal,
+    penomoran::{
+        ambil_urutan_tx, batalkan_ref_tx, catat_tx, format_nomor as format_nomor_ledger,
+        sinkron_tx, CatatError, Catatan,
+    },
     require_auth,
     skp_jurnal::{as_int, gagal, normalize, VALIDATION_MESSAGE},
     AppState,
@@ -432,32 +436,14 @@ pub async fn store(
     let (code, template) = jenis_dari_id(&state.pool, masukan.type_id).await?;
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    // Baris deret tahun ini dikunci sampai commit, sama seperti register: tidak ada dua nomor yang sama.
-    let counter = kunci_deret_tahun(&mut *tx, tahun).await.map_err(internal)?;
-    // Urutan berikutnya dari lantai deret, bukan counter + 1: bila counter terlanjur di belakang
-    // nomor surat/register yang sudah terbit, generate melompat melewatinya, bukan menabrak
-    // UNIQUE (tahun, sequence_number) berulang atau menerbitkan ulang urutan yang sama.
-    let lantai = lantai_deret_tahun(&mut *tx, tahun, counter)
-        .await
-        .map_err(internal)?;
-    let seq = lantai + 1;
-    // `GREATEST`: deret bersama hanya boleh naik, termasuk bila baris tahun ini baru dibuat
-    // transaksi lain di antara baca dan tulis ini.
-    sqlx::query(
-        "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, ?, ?) \
-         ON DUPLICATE KEY UPDATE last_number = GREATEST(last_number, VALUES(last_number))",
-    )
-    .bind(tahun)
-    .bind(SEQ_TYPE)
-    .bind(seq)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?;
-    let seq = seq as u64;
+    // Urutan berikutnya dari fungsi satu pintu: baris deret dikunci sampai commit dan urutan
+    // dihitung dari lantai deret, bukan counter + 1, supaya counter yang terlanjur di belakang
+    // nomor terbit tidak menerbitkan ulang urutan yang sama.
+    let seq = ambil_urutan_tx(&mut *tx, tahun).await.map_err(internal)?;
 
     let nomor = match masukan.nomor.clone().filter(|n| !n.trim().is_empty()) {
         Some(n) => n.trim().to_string(),
-        None => pratinjau_nomor_dari(template.as_deref(), &code, masukan.tanggal, seq),
+        None => pratinjau_nomor_dari(template.as_deref(), &code, masukan.tanggal, seq as u64),
     };
     let dipakai: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM surat WHERE tahun = ? AND nomor = ?")
         .bind(tahun)
@@ -490,6 +476,29 @@ pub async fn store(
         Err(e) if duplikat(&e) => return Err(nomor_dipakai(tahun, &nomor)),
         Err(e) => return Err(internal(e)),
     };
+    // Dual-write ledger satu pintu dalam transaksi yang sama. Bentrok dengan
+    // nomor aktif modul lain menjadi error validasi, bukan nomor ganda.
+    catat_tx(
+        &mut *tx,
+        &Catatan {
+            tahun_anggaran: tahun,
+            sequence_number: Some(seq),
+            nomor: nomor.clone(),
+            type_id: Some(masukan.type_id),
+            modul: "surat",
+            pekerjaan_id: masukan.pekerjaan_id,
+            kontrak_id: None,
+            ref_id: Some(id),
+            perihal: Some(masukan.perihal.clone()),
+            tanggal_dokumen: Some(masukan.tanggal),
+            created_by: Some(user.user_id),
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        CatatError::Duplikat(n) => nomor_dipakai(tahun, &n),
+        CatatError::Db(e) => internal(e),
+    })?;
     tx.commit().await.map_err(internal)?;
 
     let baris = ambil_baris(&state.pool, id).await?.ok_or_else(|| internal("surat hilang setelah simpan"))?;
@@ -497,8 +506,9 @@ pub async fn store(
 }
 
 fn pratinjau_nomor_dari(template: Option<&str>, code: &str, tanggal: NaiveDate, seq: u64) -> String {
-    let template = template.filter(|t| !t.trim().is_empty()).unwrap_or(TEMPLATE_DEFAULT);
-    format_nomor(template, code, tanggal, seq)
+    // Token sama untuk semua modul lewat fungsi satu pintu, termasuk
+    // {kontrak_id}/{id_pekerjaan} yang di surat tidak terisi.
+    format_nomor_ledger(template, code, tanggal, seq as i64, None, None)
 }
 
 /// `PUT /api/surat/{id}`. Tahun surat tidak berubah: nomor urut hanya berlaku di tahunnya.
@@ -532,6 +542,7 @@ pub async fn update(
         }
     }
 
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     let hasil = sqlx::query(
         "UPDATE surat SET type_id = ?, nomor = ?, tanggal = ?, perihal = ?, tujuan = ?, keterangan = ?, \
          pekerjaan_id = ?, updated_at = NOW() WHERE id = ?",
@@ -544,7 +555,7 @@ pub async fn update(
     .bind(&masukan.keterangan)
     .bind(masukan.pekerjaan_id)
     .bind(id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     if let Err(e) = &hasil {
         if duplikat(e) {
@@ -552,6 +563,28 @@ pub async fn update(
         }
     }
     hasil.map_err(internal)?;
+    sinkron_tx(
+        &mut *tx,
+        &Catatan {
+            tahun_anggaran: lama.tahun,
+            sequence_number: Some(lama.sequence_number),
+            nomor: nomor.clone(),
+            type_id: Some(masukan.type_id),
+            modul: "surat",
+            pekerjaan_id: masukan.pekerjaan_id,
+            kontrak_id: None,
+            ref_id: Some(id),
+            perihal: Some(masukan.perihal.clone()),
+            tanggal_dokumen: Some(masukan.tanggal),
+            created_by: None,
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        CatatError::Duplikat(n) => nomor_dipakai(lama.tahun, &n),
+        CatatError::Db(e) => internal(e),
+    })?;
+    tx.commit().await.map_err(internal)?;
 
     let baris = ambil_baris(&state.pool, id).await?.ok_or_else(ApiError::not_found)?;
     Ok(Json(json!({ "data": baris_json(&baris) })))
@@ -565,14 +598,20 @@ pub async fn destroy(
 ) -> Result<Response, ApiError> {
     require_auth(&state, &headers).await?;
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     let hasil = sqlx::query("DELETE FROM surat WHERE id = ?")
         .bind(id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(internal)?;
     if hasil.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    // Baris ledger ditandai batal, tidak dihapus: nomornya tetap tercatat.
+    batalkan_ref_tx(&mut *tx, "surat", id, "Surat dihapus")
+        .await
+        .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

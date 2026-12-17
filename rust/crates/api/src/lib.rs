@@ -144,6 +144,7 @@ pub mod ai;
 pub mod ai_model;
 pub mod ai_memory;
 pub mod surat;
+pub mod penomoran;
 pub mod informasi;
 pub mod skp_jurnal;
 pub mod skp_laporan;
@@ -452,6 +453,8 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route("/api/catatan", get(catatan::index).post(catatan::store))
         .route("/api/catatan/{id}", axum::routing::put(catatan::update).delete(catatan::destroy))
         .route("/api/surat", get(surat::index).post(surat::store))
+        .route("/api/penomoran", get(penomoran::index))
+        .route("/api/penomoran/{id}/batal", post(penomoran::batal))
         .route("/api/informasi", get(informasi::index).post(informasi::store))
         .route(
             "/api/informasi/{id}",

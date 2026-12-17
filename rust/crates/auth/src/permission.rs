@@ -155,6 +155,7 @@ pub const ADMIN_ONLY_MUTATION_ROUTES: &[(&str, &str)] = &[
     ("POST", "/auth/impersonate/:user"),
     ("PUT", "/pekerjaan/:id/nphd-data"),
     ("DELETE", "/signature-libraries/:id"),
+    ("POST", "/penomoran/:id/batal"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,6 +670,7 @@ mod tests {
             ("/api/users/2/bidangs", "PUT"),
             ("/api/kanban/cards", "POST"),
             ("/api/error-logs/empty", "POST"),
+            ("/api/penomoran/2/batal", "POST"),
         ] {
             assert_eq!(
                 decide(false, &roles(&["operator"]), path, method, &[]),
