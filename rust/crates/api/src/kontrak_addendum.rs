@@ -18,12 +18,8 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::{
-    access, audit,
-    berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
-    format::number_like_php,
-    foto, kontrak,
-    lookup::carbon_json,
-    media, pagination, require_auth, AppState,
+    access, audit, format::number_like_php, foto, kontrak, lookup::carbon_json, media, pagination,
+    penomoran, require_auth, AppState,
 };
 
 const MODEL: &str = "App\\Models\\KontrakAddendum";
@@ -879,18 +875,6 @@ fn build_attachment_nomors(body: &Value) -> Option<Value> {
     }
 }
 
-/// Nomor dari `attachment_nomor` untuk urutan sequence (`array_values` dan hanya string).
-fn attachment_number_values(body: &Value) -> Vec<String> {
-    body.get("attachment_nomor")
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.values()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 // ---------------------------------------------------------------------------
 // Register dan sequence
 // ---------------------------------------------------------------------------
@@ -915,75 +899,58 @@ async fn link_register(
     Ok(())
 }
 
-/// Nomor urut terbesar dari sebuah nomor: `.N/YYYY` di akhir, `N.` di awal, atau `N/` di awal.
-fn sequence_from_number(num: &str) -> Option<u64> {
-    if let Some(slash) = num.rfind('/') {
-        let (left, right) = (&num[..slash], &num[slash + 1..]);
-        if !right.is_empty() && right.bytes().all(|b| b.is_ascii_digit()) {
-            let digits: String = left
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            if !digits.is_empty() && left[..left.len() - digits.len()].ends_with('.') {
-                return digits.parse().ok();
-            }
-        }
-    }
-    let lead: String = num.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if lead.is_empty() {
-        return None;
-    }
-    let rest = &num[lead.len()..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let second: String = after_dot
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if !second.is_empty() {
-            return second.parse().ok();
-        }
-    }
-    if rest.starts_with('/') {
-        return lead.parse().ok();
-    }
-    None
-}
-
-/// `updateSequenceFromNumbers`: naikkan `last_number` bila ada nomor yang lebih besar.
-async fn update_sequence(
+/// Catat/tautkan nomor addendum ke ledger satu pintu. Reservasi dari
+/// generate ditautkan ke addendum ini; nomor ketik bebas dicatat manual
+/// tanpa urutan dan ditolak bila sudah aktif untuk kontrak/ref lain.
+/// Parsing teks nomor untuk melompatkan counter tidak dipakai lagi.
+async fn catat_nomor_addendum(
     tx: &mut Transaction<'_, MySql>,
-    numbers: &[String],
-    year: i32,
+    row: &kontrak::AddendumRow,
+    user_id: u64,
 ) -> Result<(), ApiError> {
-    let max_seq = numbers
-        .iter()
-        .filter_map(|n| sequence_from_number(n))
-        .max()
-        .unwrap_or(0);
-    if max_seq == 0 {
+    let Some(nomor) = row
+        .nomor_addendum
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    else {
         return Ok(());
+    };
+    let tahun = penomoran::tahun_dari_nomor(nomor, year_of(row.tanggal_addendum) as i64);
+    let pekerjaan_id: Option<i64> =
+        sqlx::query_scalar("SELECT CAST(id_pekerjaan AS SIGNED) FROM tbl_kontrak WHERE id = ?")
+            .bind(row.kontrak_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(internal)?
+            .flatten();
+    let catatan = penomoran::Catatan {
+        tahun_anggaran: tahun,
+        sequence_number: None,
+        nomor: nomor.to_string(),
+        type_id: None,
+        modul: "addendum",
+        pekerjaan_id,
+        kontrak_id: Some(row.kontrak_id),
+        ref_id: Some(row.id),
+        perihal: Some(format!("Addendum ke-{}", row.addendum_ke)),
+        tanggal_dokumen: row.tanggal_addendum,
+        created_by: Some(user_id),
+    };
+    match penomoran::taut_atau_catat_manual_tx(tx, &catatan).await {
+        Ok(_) => Ok(()),
+        Err(penomoran::CatatError::Duplikat(n)) => {
+            let mut errors = BTreeMap::new();
+            errors.insert(
+                "nomor_addendum".to_string(),
+                vec![format!(
+                    "Nomor {n} sudah tercatat aktif pada tahun yang sama."
+                )],
+            );
+            Err(ApiError::validation("The given data was invalid.", errors))
+        }
+        Err(penomoran::CatatError::Db(e)) => Err(internal(e)),
     }
-    let current = kunci_deret_tahun(&mut **tx, year as i64)
-        .await
-        .map_err(internal)?;
-    if (max_seq as i64) > current {
-        // `GREATEST`: deret bersama hanya boleh naik, termasuk bila baris tahun ini baru dibuat
-        // transaksi lain di antara baca dan tulis ini.
-        sqlx::query(
-            "INSERT INTO tbl_document_sequences (year, type, last_number) VALUES (?, 'berita-acara', ?) \
-             ON DUPLICATE KEY UPDATE last_number = GREATEST(last_number, VALUES(last_number))",
-        )
-        .bind(year)
-        .bind(max_seq as i64)
-        .execute(&mut **tx)
-        .await
-        .map_err(internal)?;
-    }
-    Ok(())
 }
 
 /// Tahun dari tanggal addendum (`substr(tanggal, 0, 4)`), atau tahun sekarang bila kosong.
@@ -1173,12 +1140,6 @@ pub async fn index(
 // ---------------------------------------------------------------------------
 
 /// Pengganti `str_replace` berurutan (PHP) dengan daftar pasangan.
-fn replace_all(template: &str, pairs: &[(&str, String)]) -> String {
-    pairs.iter().fold(template.to_string(), |acc, (from, to)| {
-        acc.replace(from, to)
-    })
-}
-
 /// Nomor SPK untuk prefix lampiran: `DISPERKIM-AMS.N` (tanpa peka huruf) atau `.N.N/N` di akhir.
 fn spk_prefix(spk: &str, fallback: String) -> String {
     let lower = spk.to_lowercase();
@@ -1273,69 +1234,86 @@ pub async fn generate_numbers(
     };
 
     let year = date.year();
-    let addendum_type: Option<(String, Option<String>)> = sqlx::query(
-        "SELECT code, format_template FROM tbl_document_types WHERE LOWER(code) IN ('add', 'addendum') ORDER BY id LIMIT 1",
+    let addendum_type: Option<(i64, String, Option<String>)> = sqlx::query(
+        "SELECT CAST(id AS SIGNED), code, format_template FROM tbl_document_types WHERE LOWER(code) IN ('add', 'addendum') ORDER BY id LIMIT 1",
     )
     .fetch_optional(&state.pool)
     .await
     .map_err(internal)?
-    .map(|r| -> Result<_, ApiError> { Ok((r.try_get(0).map_err(internal)?, r.try_get(1).map_err(internal)?)) })
+    .map(|r| -> Result<_, ApiError> {
+        Ok((
+            r.try_get(0).map_err(internal)?,
+            r.try_get(1).map_err(internal)?,
+            r.try_get(2).map_err(internal)?,
+        ))
+    })
     .transpose()?;
-    let Some((code, format_template)) = addendum_type else {
+    let Some((type_id, code, format_template)) = addendum_type else {
         return Err(unprocessable(
             "Tipe dokumen Addendum (ADD) belum dikonfigurasi di Master Tipe Dokumen.",
         ));
     };
 
-    let last: Option<i64> = sqlx::query_scalar(
-        "SELECT CAST(last_number AS SIGNED) FROM tbl_document_sequences WHERE year = ? AND type = 'berita-acara'",
-    )
-    .bind(year)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(internal)?;
-    // Mulai dari lantai deret + 1, sama seperti generate surat/register: counter yang terlanjur
-    // di belakang nomor terbit tidak menghasilkan pratinjau urutan yang sudah terpakai.
-    let mut conn = state.pool.acquire().await.map_err(internal)?;
-    let lantai = lantai_deret_tahun(&mut conn, year as i64, last.unwrap_or(0))
-        .await
-        .map_err(internal)?;
-    let start = lantai + 1;
-
-    const ROMAN: [&str; 12] = [
-        "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII",
-    ];
-    let month_roman = ROMAN
-        .get(date.month() as usize - 1)
-        .map_or_else(|| date.month().to_string(), |s| s.to_string());
-
+    // Reservasi sungguhan satu pintu: tiap nomor mengambil urutan deret
+    // bersama dan langsung tercatat aktif di ledger, bukan pratinjau kosong.
+    // Nomor pertama memakai template master tipe; nomor lampiran berikutnya
+    // mempertahankan pola teks lama. Batal form membatalkan lewat ledger.
     let id_pekerjaan = k.id_pekerjaan.map_or(String::new(), |v| v.to_string());
     let prefix = match k.spk.as_deref() {
         Some(spk) => spk_prefix(spk, id_pekerjaan.clone()),
         None => id_pekerjaan.clone(),
     };
-
-    let template = format_template
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "{sequence}/{code}-AMIS/{month}/{year}".to_string());
     let year_s = date.format("%Y").to_string();
-    let pairs: Vec<(&str, String)> = vec![
-        ("{sequence}", format!("{start:03}")),
-        ("{nomor_urut_surat}", start.to_string()),
-        ("{code}", code),
-        ("{year}", year_s.clone()),
-        ("{tahun}", year_s.clone()),
-        ("{month}", month_roman),
-        ("{day}", date.format("%d").to_string()),
-        ("{kontrak_id}", k.id.to_string()),
-        ("{id_pekerjaan}", id_pekerjaan.clone()),
-    ];
-    let mut numbers = vec![replace_all(&template, &pairs)];
-    for i in 1..count {
-        let seq = format!("{:03}", start + i);
-        numbers.push(format!("{id_pekerjaan}.{seq}/{prefix}/AMS/{year_s}"));
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut numbers: Vec<String> = Vec::new();
+    let mut ledger_ids: Vec<i64> = Vec::new();
+    for i in 0..count {
+        let sequence = penomoran::ambil_urutan_tx(&mut tx, year as i64)
+            .await
+            .map_err(internal)?;
+        let nomor = if i == 0 {
+            penomoran::format_nomor(
+                format_template.as_deref(),
+                &code,
+                date,
+                sequence,
+                Some(k.id),
+                k.id_pekerjaan,
+            )
+        } else {
+            format!("{id_pekerjaan}.{sequence:03}/{prefix}/AMS/{year_s}")
+        };
+        let catatan = penomoran::Catatan {
+            tahun_anggaran: year as i64,
+            sequence_number: Some(sequence),
+            nomor: nomor.clone(),
+            type_id: Some(type_id),
+            modul: "addendum",
+            pekerjaan_id: k.id_pekerjaan,
+            kontrak_id: Some(k.id),
+            ref_id: None,
+            perihal: Some("Addendum kontrak".to_string()),
+            tanggal_dokumen: Some(date),
+            created_by: Some(a.user_id),
+        };
+        match penomoran::catat_tx(&mut tx, &catatan).await {
+            Ok(id) => ledger_ids.push(id),
+            Err(penomoran::CatatError::Duplikat(n)) => {
+                return Err(unprocessable(&format!(
+                    "Nomor {n} sudah tercatat aktif pada tahun yang sama."
+                )));
+            }
+            Err(penomoran::CatatError::Db(e)) => return Err(internal(e)),
+        }
+        numbers.push(nomor);
     }
-    Ok(Json(json!({ "numbers": numbers })).into_response())
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(json!({
+        "numbers": numbers,
+        "ledger_id": ledger_ids.first().copied(),
+        "ledger_ids": ledger_ids,
+    }))
+    .into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -1395,9 +1373,7 @@ pub async fn store(
     link_register(&mut tx, &row).await?;
     insert_items(&mut tx, new_id, input.items.as_deref().unwrap_or(&[])).await?;
 
-    let mut numbers: Vec<String> = row.nomor_addendum.iter().cloned().collect();
-    numbers.extend(attachment_number_values(&body));
-    update_sequence(&mut tx, &numbers, year_of(Some(input.tanggal_addendum))).await?;
+    catat_nomor_addendum(&mut tx, &row, a.user_id).await?;
 
     audit(
         &mut tx,
@@ -1519,16 +1495,9 @@ pub async fn update(
         insert_items(&mut tx, id, items).await?;
     }
 
-    let mut numbers: Vec<String> = after.nomor_addendum.iter().cloned().collect();
-    numbers.extend(attachment_number_values(&body));
-    update_sequence(
-        &mut tx,
-        &numbers,
-        year_of(Some(
-            after.tanggal_addendum.unwrap_or(input.tanggal_addendum),
-        )),
-    )
-    .await?;
+    if after.nomor_addendum != current.nomor_addendum {
+        catat_nomor_addendum(&mut tx, &after, a.user_id).await?;
+    }
 
     if let Some((old, new)) = dirty(&before, &attributes(&after)) {
         audit(
@@ -1842,11 +1811,32 @@ pub async fn process(
     .map_err(internal)?;
     let after = find_addendum_tx(&mut tx, id).await?;
     link_register(&mut tx, &after).await?;
+    if after.nomor_addendum != row.nomor_addendum {
+        catat_nomor_addendum(&mut tx, &after, a.user_id).await?;
+    }
 
     for dok in &dokumen {
         let Some(nomor) = dok.nomor.as_deref().filter(|n| !n.is_empty() && *n != "0") else {
             continue;
         };
+        let lama: Vec<i64> = sqlx::query_scalar(
+            "SELECT CAST(id AS SIGNED) FROM tbl_document_registers WHERE addendum_id = ? AND attachment_type = ?",
+        )
+        .bind(id)
+        .bind(&dok.ty)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(internal)?;
+        for register_id in lama {
+            penomoran::batalkan_ref_tx(
+                &mut tx,
+                "register",
+                register_id,
+                "Lampiran addendum diganti saat proses",
+            )
+            .await
+            .map_err(internal)?;
+        }
         sqlx::query(
             "DELETE FROM tbl_document_registers WHERE addendum_id = ? AND attachment_type = ?",
         )
@@ -1863,7 +1853,7 @@ pub async fn process(
             .ok_or_else(|| internal("Column 'tanggal' cannot be null"))?;
         let type_id =
             addendum_type_id.ok_or_else(|| internal("Column 'type_id' cannot be null"))?;
-        sqlx::query(
+        let hasil = sqlx::query(
             "INSERT INTO tbl_document_registers (kontrak_id, addendum_id, type_id, attachment_type, nomor, tanggal, sequence_number, year, description, created_at, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, NOW(), NOW())",
         )
@@ -1878,6 +1868,30 @@ pub async fn process(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
+        // Lampiran register tercatat ke ledger tanpa urutan deret, sama
+        // seperti dual-write register tahap 1 untuk sequence 0.
+        let catatan = penomoran::Catatan {
+            tahun_anggaran: tanggal.year() as i64,
+            sequence_number: None,
+            nomor: nomor.to_string(),
+            type_id: Some(type_id),
+            modul: "register",
+            pekerjaan_id: None,
+            kontrak_id: Some(after.kontrak_id),
+            ref_id: Some(hasil.last_insert_id() as i64),
+            perihal: label_of(&dok.ty).map(str::to_string),
+            tanggal_dokumen: Some(tanggal),
+            created_by: Some(a.user_id),
+        };
+        match penomoran::catat_tx(&mut tx, &catatan).await {
+            Ok(_) => {}
+            Err(penomoran::CatatError::Duplikat(n)) => {
+                return Err(unprocessable(&format!(
+                    "Nomor lampiran {n} sudah tercatat aktif pada tahun yang sama."
+                )));
+            }
+            Err(penomoran::CatatError::Db(e)) => return Err(internal(e)),
+        }
     }
 
     if let Some((old, new)) = dirty(&before, &attributes(&after)) {
@@ -1949,6 +1963,9 @@ pub async fn approve(
     .map_err(internal)?;
     let after = find_addendum_tx(&mut tx, id).await?;
     link_register(&mut tx, &after).await?;
+    if after.nomor_addendum != row.nomor_addendum {
+        catat_nomor_addendum(&mut tx, &after, a.user_id).await?;
+    }
     if let Some((old, new)) = dirty(&before, &attributes(&after)) {
         audit(
             &mut tx,

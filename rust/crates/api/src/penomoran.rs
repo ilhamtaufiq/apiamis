@@ -14,8 +14,13 @@
 //! Rute:
 //! - `GET /api/penomoran?tahun_anggaran=&modul=&status=&search=&page=&per_page=`:
 //!   daftar ledger plus ringkasan counter per tahun.
-//! - `POST /api/penomoran/{id}/batal` khusus admin: tandai batal dengan alasan.
-//!   Baris ledger tidak dihapus dan nomornya tidak dipakai ulang oleh deret.
+//! - `POST /api/penomoran/{id}/batal`: tandai batal dengan alasan, oleh admin
+//!   atau pembuat barisnya sendiri. Baris ledger tidak dihapus dan nomornya
+//!   tidak dipakai ulang oleh deret.
+//! - `POST /api/penomoran/ambil` (tahap 2): reservasi nomor otomatis dari
+//!   deret bersama, format template master tipe, tahun ikut tanggal dokumen.
+//! - `POST /api/penomoran/manual` (tahap 2): catat nomor ketik bebas tanpa
+//!   mengambil urutan, ditolak bila teksnya sudah aktif di tahun yang sama.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -25,7 +30,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, Utc};
 use serde_json::{json, Value};
 use shared::ApiError;
 use sqlx::{MySqlConnection, Row};
@@ -33,7 +38,6 @@ use sqlx::{MySqlConnection, Row};
 use crate::{
     berita_acara::{kunci_deret_tahun, lantai_deret_tahun},
     media::internal,
-    notifications::require_admin,
     require_auth,
     skp_jurnal::{gagal, normalize, VALIDATION_MESSAGE},
     AppState,
@@ -43,7 +47,9 @@ const TEMPLATE_DEFAULT: &str = "{sequence}/{code}-AMIS/{month}/{year}";
 const PER_PAGE_DEFAULT: u32 = 20;
 const PER_PAGE_MAX: u32 = 100;
 const MAX_ALASAN_BATAL: usize = 500;
-pub(crate) const MODUL: [&str; 5] = ["surat", "register", "kontrak", "addendum", "manual"];
+pub(crate) const MODUL: [&str; 9] = [
+    "surat", "register", "kontrak", "addendum", "bap", "nphd", "bmd", "suket", "manual",
+];
 pub(crate) const STATUS: [&str; 4] = ["aktif", "batal", "legacy", "perlu_cek"];
 
 /// Satu catatan nomor untuk ledger. Dipakai dual-write surat/register sekarang
@@ -258,6 +264,68 @@ pub(crate) async fn batalkan_ref_tx(
     Ok(())
 }
 
+/// Template nomor otomatis wajib memuat token urutan. Dipakai validasi master
+/// tipe untuk simpan baru/ubah saja; template existing tidak divalidasi ulang.
+pub(crate) fn template_punya_urutan(template: Option<&str>) -> bool {
+    template.is_some_and(|t| t.contains("{sequence}") || t.contains("{nomor_urut_surat}"))
+}
+
+/// Tahun dari akhiran teks nomor (`.../2026`), atau `fallback` bila tidak ada.
+pub(crate) fn tahun_dari_nomor(nomor: &str, fallback: i64) -> i64 {
+    nomor
+        .rsplit('/')
+        .next()
+        .and_then(|seg| seg.trim().parse::<i64>().ok())
+        .filter(|t| (2000..=2100).contains(t))
+        .unwrap_or(fallback)
+}
+
+/// Tautkan nomor ke baris ledger aktif yang sudah ada (mis. reservasi dari
+/// tombol Buat nomor), atau catat manual baru bila belum tercatat. Bentrok
+/// dengan baris aktif milik kontrak/ref lain menjadi `CatatError::Duplikat`.
+/// Dipakai simpan kontrak/addendum/NPHD untuk nilai baru atau berubah saja;
+/// nilai existing yang tidak berubah tidak lewat sini.
+pub(crate) async fn taut_atau_catat_manual_tx(
+    conn: &mut MySqlConnection,
+    catatan: &Catatan,
+) -> Result<i64, CatatError> {
+    let ada = sqlx::query(
+        "SELECT CAST(id AS SIGNED) AS id, CAST(kontrak_id AS SIGNED) AS kontrak_id,          CAST(ref_id AS SIGNED) AS ref_id, modul FROM tbl_penomoran_ledger          WHERE tahun_anggaran = ? AND nomor = ? AND status = 'aktif' LIMIT 1",
+    )
+    .bind(catatan.tahun_anggaran)
+    .bind(&catatan.nomor)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(CatatError::from)?;
+    let Some(row) = ada else {
+        return catat_tx(conn, catatan).await;
+    };
+    let id: i64 = row.try_get("id").map_err(|e| CatatError::Db(e))?;
+    let kontrak_lama: Option<i64> = row.try_get("kontrak_id").map_err(CatatError::Db)?;
+    let ref_lama: Option<i64> = row.try_get("ref_id").map_err(CatatError::Db)?;
+    let modul_lama: String = row.try_get("modul").map_err(CatatError::Db)?;
+    let bentrok_kontrak =
+        matches!((kontrak_lama, catatan.kontrak_id), (Some(a), Some(b)) if a != b);
+    let bentrok_ref = modul_lama == catatan.modul
+        && matches!((ref_lama, catatan.ref_id), (Some(a), Some(b)) if a != b);
+    if bentrok_kontrak || bentrok_ref {
+        return Err(CatatError::Duplikat(catatan.nomor.clone()));
+    }
+    sqlx::query(
+        "UPDATE tbl_penomoran_ledger SET kontrak_id = COALESCE(kontrak_id, ?),          pekerjaan_id = COALESCE(pekerjaan_id, ?), ref_id = COALESCE(ref_id, ?),          perihal = COALESCE(perihal, ?), tanggal_dokumen = COALESCE(tanggal_dokumen, ?),          updated_at = NOW() WHERE id = ?",
+    )
+    .bind(catatan.kontrak_id)
+    .bind(catatan.pekerjaan_id)
+    .bind(catatan.ref_id)
+    .bind(&catatan.perihal)
+    .bind(catatan.tanggal_dokumen)
+    .bind(id)
+    .execute(&mut *conn)
+    .await
+    .map_err(CatatError::from)?;
+    Ok(id)
+}
+
 const SELECT_LEDGER: &str = "SELECT CAST(l.id AS SIGNED) AS id, CAST(l.tahun_anggaran AS SIGNED) AS tahun_anggaran, \
     CAST(l.sequence_number AS SIGNED) AS sequence_number, l.nomor, CAST(l.type_id AS SIGNED) AS type_id, \
     t.code AS type_code, t.name AS type_name, l.modul, CAST(l.pekerjaan_id AS SIGNED) AS pekerjaan_id, \
@@ -462,8 +530,9 @@ pub async fn index(
     })))
 }
 
-/// `POST /api/penomoran/{id}/batal` khusus admin, body `{alasan}` wajib.
-/// Hanya menandai baris ledger; baris modul asal tidak diubah atau dihapus.
+/// `POST /api/penomoran/{id}/batal`, body `{alasan}` opsional untuk pembuat
+/// sendiri dan wajib untuk admin membatalkan milik orang lain. Hanya menandai
+/// baris ledger; baris modul asal tidak diubah atau dihapus.
 pub async fn batal(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -471,7 +540,6 @@ pub async fn batal(
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
-    require_admin(&state.pool, user.user_id).await?;
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
 
     let mut errors = BTreeMap::new();
@@ -481,25 +549,35 @@ pub async fn batal(
             gagal(&mut errors, "alasan", "Alasan batal maksimal 500 karakter.");
             None
         }
-        _ => {
-            gagal(&mut errors, "alasan", "Alasan batal wajib diisi.");
-            None
-        }
+        _ => Some("Dibatalkan sebelum dipakai".to_string()),
     };
     if !errors.is_empty() {
         return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
     }
     let alasan = alasan.unwrap_or_default();
 
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM tbl_penomoran_ledger WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(internal)?;
-    let Some(status) = status else {
+    let baris = sqlx::query(
+        "SELECT status, CAST(created_by AS SIGNED) AS created_by FROM tbl_penomoran_ledger WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?;
+    let Some(baris) = baris else {
         return Err(ApiError::not_found());
     };
+    let status: String = baris.try_get("status").map_err(internal)?;
+    let created_by: Option<i64> = baris.try_get("created_by").map_err(internal)?;
+    let roles = auth::login::roles_of(&state.pool, user.user_id)
+        .await
+        .map_err(internal)?;
+    let admin = roles.iter().any(|(_, n)| n == "admin");
+    if !admin && created_by != Some(user.user_id as i64) {
+        return Err(ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            "Nomor ini hanya dapat dibatalkan oleh pembuatnya atau admin.",
+        ));
+    }
     if status == "batal" {
         let mut errors = BTreeMap::new();
         gagal(&mut errors, "status", "Nomor ini sudah berstatus batal.");
@@ -523,12 +601,263 @@ pub async fn batal(
     Ok(Json(json!({ "data": ledger_json(&row)? })).into_response())
 }
 
+fn teks(body: &Value, field: &str) -> Option<String> {
+    match normalize(body.get(field).cloned().unwrap_or(Value::Null)) {
+        Value::String(s) => Some(s),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn id_positif(body: &Value, field: &str) -> Option<i64> {
+    body.get(field)
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .filter(|v| *v > 0)
+}
+
+fn tanggal_body(body: &Value, errors: &mut BTreeMap<String, Vec<String>>) -> NaiveDate {
+    match teks(body, "tanggal").or_else(|| teks(body, "tanggal_dokumen")) {
+        None => Utc::now().date_naive(),
+        Some(s) => NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").unwrap_or_else(|_| {
+            gagal(errors, "tanggal", "Tanggal harus berformat YYYY-MM-DD.");
+            Utc::now().date_naive()
+        }),
+    }
+}
+
+fn modul_body(body: &Value, errors: &mut BTreeMap<String, Vec<String>>) -> &'static str {
+    match teks(body, "modul").as_deref() {
+        None => "manual",
+        Some(m) => match MODUL.iter().find(|x| **x == m) {
+            Some(m) => m,
+            None => {
+                gagal(errors, "modul", "Modul tidak dikenal.");
+                "manual"
+            }
+        },
+    }
+}
+
+struct TipeDokumen {
+    id: i64,
+    code: String,
+    format_template: Option<String>,
+}
+
+async fn cari_tipe(
+    conn: &mut MySqlConnection,
+    body: &Value,
+    wajib: bool,
+    errors: &mut BTreeMap<String, Vec<String>>,
+) -> Result<Option<TipeDokumen>, ApiError> {
+    let type_id = id_positif(body, "type_id");
+    let code = teks(body, "code").or_else(|| teks(body, "type_code"));
+    if type_id.is_none() && code.is_none() {
+        if wajib {
+            gagal(
+                errors,
+                "code",
+                "Jenis dokumen (type_id atau code) wajib diisi.",
+            );
+        }
+        return Ok(None);
+    }
+    let row = match type_id {
+        Some(id) => {
+            sqlx::query(
+                "SELECT CAST(id AS SIGNED) AS id, code, format_template FROM tbl_document_types WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(internal)?
+        }
+        None => {
+            sqlx::query(
+                "SELECT CAST(id AS SIGNED) AS id, code, format_template FROM tbl_document_types WHERE code = ?",
+            )
+            .bind(code.unwrap_or_default())
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(internal)?
+        }
+    };
+    match row {
+        Some(r) => Ok(Some(TipeDokumen {
+            id: r.try_get("id").map_err(internal)?,
+            code: r.try_get("code").map_err(internal)?,
+            format_template: r.try_get("format_template").map_err(internal)?,
+        })),
+        None => {
+            gagal(
+                errors,
+                "code",
+                "Jenis dokumen tidak ditemukan di Master Tipe Dokumen.",
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn duplikat_ke_api(nomor: &str) -> ApiError {
+    let mut errors = BTreeMap::new();
+    gagal(
+        &mut errors,
+        "nomor",
+        &format!("Nomor {nomor} sudah tercatat aktif pada tahun yang sama."),
+    );
+    ApiError::validation(VALIDATION_MESSAGE, errors)
+}
+
+/// `POST /api/penomoran/ambil`: reservasi nomor otomatis satu pintu. Urutan
+/// diambil dari deret bersama tahun tanggal dokumen (lantai + 1, hanya naik),
+/// nomor diformat dari template master tipe, dan langsung tercatat aktif di
+/// ledger. Form yang batal membatalkan reservasi lewat endpoint batal.
+pub async fn ambil(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    let mut errors = BTreeMap::new();
+    let tanggal = tanggal_body(&body, &mut errors);
+    let modul = modul_body(&body, &mut errors);
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let tipe = cari_tipe(&mut tx, &body, true, &mut errors).await?;
+    if !errors.is_empty() {
+        return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
+    }
+    let Some(tipe) = tipe else {
+        return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
+    };
+    let tahun = tanggal.year() as i64;
+    let sequence = ambil_urutan_tx(&mut tx, tahun).await.map_err(internal)?;
+    let pekerjaan_id = id_positif(&body, "pekerjaan_id");
+    let kontrak_id = id_positif(&body, "kontrak_id");
+    let nomor = format_nomor(
+        tipe.format_template.as_deref(),
+        &tipe.code,
+        tanggal,
+        sequence,
+        kontrak_id,
+        pekerjaan_id,
+    );
+    let catatan = Catatan {
+        tahun_anggaran: tahun,
+        sequence_number: Some(sequence),
+        nomor: nomor.clone(),
+        type_id: Some(tipe.id),
+        modul,
+        pekerjaan_id,
+        kontrak_id,
+        ref_id: id_positif(&body, "ref_id"),
+        perihal: teks(&body, "perihal"),
+        tanggal_dokumen: Some(tanggal),
+        created_by: Some(user.user_id),
+    };
+    let ledger_id = match catat_tx(&mut tx, &catatan).await {
+        Ok(id) => id,
+        Err(CatatError::Duplikat(n)) => return Err(duplikat_ke_api(&n)),
+        Err(CatatError::Db(e)) => return Err(internal(e)),
+    };
+    tx.commit().await.map_err(internal)?;
+    let data = json!({
+        "ledger_id": ledger_id,
+        "id": ledger_id,
+        "nomor": nomor,
+        "sequence_number": sequence,
+        "tahun_anggaran": tahun,
+        "type_id": tipe.id,
+        "code": tipe.code,
+        "modul": modul,
+        "status": "aktif",
+    });
+    Ok(Json(json!({ "data": data.clone(), "ledger_id": ledger_id, "nomor": data["nomor"], "sequence_number": sequence, "tahun_anggaran": tahun })).into_response())
+}
+
+/// `POST /api/penomoran/manual`: catat nomor ketik bebas tanpa mengambil
+/// urutan deret. Ditolak 422 bila teks nomor sudah aktif di tahun yang sama.
+pub async fn manual(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    let mut errors = BTreeMap::new();
+    let tanggal = tanggal_body(&body, &mut errors);
+    let modul = modul_body(&body, &mut errors);
+    let nomor = match teks(&body, "nomor") {
+        Some(n) if n.chars().count() <= 255 => Some(n),
+        Some(_) => {
+            gagal(&mut errors, "nomor", "Nomor maksimal 255 karakter.");
+            None
+        }
+        None => {
+            gagal(&mut errors, "nomor", "Nomor wajib diisi.");
+            None
+        }
+    };
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let tipe = cari_tipe(&mut tx, &body, false, &mut errors).await?;
+    if !errors.is_empty() {
+        return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
+    }
+    let nomor = nomor.unwrap_or_default();
+    let tahun = tahun_dari_nomor(&nomor, tanggal.year() as i64);
+    let catatan = Catatan {
+        tahun_anggaran: tahun,
+        sequence_number: None,
+        nomor: nomor.clone(),
+        type_id: tipe.as_ref().map(|t| t.id),
+        modul,
+        pekerjaan_id: id_positif(&body, "pekerjaan_id"),
+        kontrak_id: id_positif(&body, "kontrak_id"),
+        ref_id: id_positif(&body, "ref_id"),
+        perihal: teks(&body, "perihal"),
+        tanggal_dokumen: Some(tanggal),
+        created_by: Some(user.user_id),
+    };
+    let ledger_id = match catat_tx(&mut tx, &catatan).await {
+        Ok(id) => id,
+        Err(CatatError::Duplikat(n)) => return Err(duplikat_ke_api(&n)),
+        Err(CatatError::Db(e)) => return Err(internal(e)),
+    };
+    tx.commit().await.map_err(internal)?;
+    let data = json!({
+        "ledger_id": ledger_id,
+        "id": ledger_id,
+        "nomor": nomor,
+        "sequence_number": Value::Null,
+        "tahun_anggaran": tahun,
+        "modul": modul,
+        "status": "aktif",
+    });
+    Ok(Json(json!({ "data": data.clone(), "ledger_id": ledger_id, "nomor": data["nomor"], "tahun_anggaran": tahun })).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tgl(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn template_dan_tahun_dari_nomor() {
+        assert!(template_punya_urutan(Some("600/{sequence}/{year}")));
+        assert!(template_punya_urutan(Some("{nomor_urut_surat}/AMS")));
+        assert!(!template_punya_urutan(Some(
+            "{sequence}/Bid.AMS/2026"
+                .replace("{sequence}", "x")
+                .as_str()
+        )));
+        assert!(!template_punya_urutan(None));
+        assert_eq!(tahun_dari_nomor("900/12/KEU-SP/DPKP/2026", 2025), 2026);
+        assert_eq!(tahun_dari_nomor("141/045-SKD", 2026), 2026);
     }
 
     #[test]

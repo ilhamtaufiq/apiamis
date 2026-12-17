@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 
-use crate::{media::internal, notifications::require_admin, require_auth, AppState};
+use chrono::{Datelike, Utc};
+
+use crate::{media::internal, notifications::require_admin, penomoran, require_auth, AppState};
 
 const MAKS_PENERIMA: usize = 50;
 const MAKS_TEKS: usize = 255;
@@ -155,7 +157,18 @@ pub async fn update(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "Pekerjaan tidak ditemukan."));
     }
 
+    // Nomor NPHD baru/berubah tercatat ke ledger satu pintu; nomor existing
+    // yang sama tidak divalidasi ulang.
+    let nomor_lama: Option<String> = sqlx::query_scalar(
+        "SELECT nomor_nphd FROM nphd_pekerjaan WHERE pekerjaan_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?
+    .flatten();
     let penerima_json = serde_json::to_string(&valid.penerima_manfaat).map_err(internal)?;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
     sqlx::query(
         "INSERT INTO nphd_pekerjaan (pekerjaan_id, jenis_pengelola, penerima_manfaat, nomor_nphd, created_at, updated_at) \
          VALUES (?, ?, ?, ?, NOW(), NOW()) \
@@ -167,9 +180,39 @@ pub async fn update(
     .bind(&valid.jenis_pengelola)
     .bind(&penerima_json)
     .bind(&valid.nomor_nphd)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(internal)?;
+    if let Some(nomor) = valid
+        .nomor_nphd
+        .as_deref()
+        .filter(|n| Some(*n) != nomor_lama.as_deref())
+    {
+        let catatan = penomoran::Catatan {
+            tahun_anggaran: penomoran::tahun_dari_nomor(nomor, Utc::now().year() as i64),
+            sequence_number: None,
+            nomor: nomor.to_string(),
+            type_id: None,
+            modul: "nphd",
+            pekerjaan_id: Some(id as i64),
+            kontrak_id: None,
+            ref_id: Some(id as i64),
+            perihal: Some("NPHD".to_string()),
+            tanggal_dokumen: None,
+            created_by: Some(user.user_id),
+        };
+        match penomoran::taut_atau_catat_manual_tx(&mut tx, &catatan).await {
+            Ok(_) => {}
+            Err(penomoran::CatatError::Duplikat(n)) => {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Nomor NPHD {n} sudah tercatat aktif pada tahun yang sama."),
+                ));
+            }
+            Err(penomoran::CatatError::Db(e)) => return Err(internal(e)),
+        }
+    }
+    tx.commit().await.map_err(internal)?;
 
     Ok(Json(json!({ "data": baca_baris(&state.pool, id).await? })))
 }
