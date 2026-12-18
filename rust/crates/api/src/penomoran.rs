@@ -12,8 +12,12 @@
 //! dan `batal` yang duplikat tetap bisa tercatat tanpa memblokir nomor baru.
 //!
 //! Rute:
-//! - `GET /api/penomoran?tahun_anggaran=&modul=&status=&search=&page=&per_page=`:
-//!   daftar ledger plus ringkasan counter per tahun.
+//! - `GET /api/penomoran?tahun_anggaran=&modul=&status=&kontrak_id=&pekerjaan_id=&search=&page=&per_page=`:
+//!   daftar ledger plus ringkasan counter per tahun. Filter `kontrak_id`/
+//!   `pekerjaan_id` (id positif) untuk mengambil nomor existing satu kontrak
+//!   atau pekerjaan, mis. nomor BMD terakhir di modal kontrak; query
+//!   berfilter id itu diurutkan `id DESC` supaya baris manual terbaru
+//!   (sequence NULL) yang pertama, urutan menu Penomoran tidak berubah.
 //! - `POST /api/penomoran/{id}/batal`: tandai batal dengan alasan, oleh admin
 //!   atau pembuat barisnya sendiri. Baris ledger tidak dihapus dan nomornya
 //!   tidak dipakai ulang oleh deret.
@@ -411,6 +415,39 @@ enum Arg {
     Text(String),
 }
 
+/// Filter id positif dari query (`kontrak_id`/`pekerjaan_id`). Kosong berarti
+/// tanpa filter; nilai yang bukan id positif adalah error validasi, bukan
+/// diabaikan diam-diam.
+fn filter_id_positif(
+    query: &HashMap<String, String>,
+    kunci: &str,
+    errors: &mut BTreeMap<String, Vec<String>>,
+) -> Option<i64> {
+    match query.get(kunci).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse::<i64>().ok().filter(|id| *id > 0) {
+            Some(id) => Some(id),
+            None => {
+                gagal(errors, kunci, "Id harus bilangan bulat positif.");
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+/// Urutan daftar ledger. Query berfilter kontrak/pekerjaan dipakai mengambil
+/// nomor existing terbaru satu kontrak/pekerjaan: baris manual sequence-nya
+/// NULL, jadi urutan tahun/sequence bisa mendahulukan baris lama; `id DESC`
+/// menjamin baris tercatat paling akhir yang pertama. Tanpa filter id,
+/// urutan menu Penomoran tetap seperti semula.
+fn urutan_ledger(ada_filter_id: bool) -> &'static str {
+    if ada_filter_id {
+        "l.id DESC"
+    } else {
+        "l.tahun_anggaran DESC, l.sequence_number DESC, l.id DESC"
+    }
+}
+
 /// `GET /api/penomoran`: daftar ledger dengan filter dan ringkasan per tahun.
 pub async fn index(
     State(state): State<AppState>,
@@ -463,6 +500,8 @@ pub async fn index(
         }
         None => None,
     };
+    let kontrak_id = filter_id_positif(&query, "kontrak_id", &mut errors);
+    let pekerjaan_id = filter_id_positif(&query, "pekerjaan_id", &mut errors);
     if !errors.is_empty() {
         return Err(ApiError::validation(VALIDATION_MESSAGE, errors));
     }
@@ -492,6 +531,14 @@ pub async fn index(
         clauses.push("l.status = ?".into());
         args.push(Arg::Text(s.clone()));
     }
+    if let Some(id) = kontrak_id {
+        clauses.push("l.kontrak_id = ?".into());
+        args.push(Arg::Int(id));
+    }
+    if let Some(id) = pekerjaan_id {
+        clauses.push("l.pekerjaan_id = ?".into());
+        args.push(Arg::Int(id));
+    }
     if let Some(cari) = query
         .get("search")
         .map(|s| s.trim())
@@ -518,9 +565,8 @@ pub async fn index(
     }
     let total = hitung.fetch_one(&state.pool).await.map_err(internal)?;
 
-    let sql = format!(
-        "{SELECT_LEDGER}{where_sql} ORDER BY l.tahun_anggaran DESC, l.sequence_number DESC, l.id DESC LIMIT ? OFFSET ?"
-    );
+    let urutan = urutan_ledger(kontrak_id.is_some() || pekerjaan_id.is_some());
+    let sql = format!("{SELECT_LEDGER}{where_sql} ORDER BY {urutan} LIMIT ? OFFSET ?");
     let mut ambil = sqlx::query(&sql);
     for a in &args {
         ambil = match a {
@@ -969,6 +1015,52 @@ mod tests {
         assert_eq!(parse_tahun_anggaran(Some("1999")), None);
         assert_eq!(parse_tahun_anggaran(Some("2101")), None);
         assert_eq!(parse_tahun_anggaran(None), None);
+    }
+
+    #[test]
+    fn filter_id_positif_hanya_id_benar() {
+        let query = |v: Option<&str>| -> HashMap<String, String> {
+            v.map(|s| HashMap::from([("kontrak_id".to_string(), s.to_string())]))
+                .unwrap_or_default()
+        };
+        let mut errors = BTreeMap::new();
+        assert_eq!(
+            filter_id_positif(&query(Some("492")), "kontrak_id", &mut errors),
+            Some(492)
+        );
+        assert_eq!(
+            filter_id_positif(&query(Some(" 7 ")), "kontrak_id", &mut errors),
+            Some(7)
+        );
+        assert_eq!(
+            filter_id_positif(&query(Some("")), "kontrak_id", &mut errors),
+            None
+        );
+        assert_eq!(
+            filter_id_positif(&query(None), "kontrak_id", &mut errors),
+            None
+        );
+        assert!(errors.is_empty());
+
+        for tidak_valid in ["0", "-3", "abc", "1.5"] {
+            let mut errors = BTreeMap::new();
+            assert_eq!(
+                filter_id_positif(&query(Some(tidak_valid)), "kontrak_id", &mut errors),
+                None
+            );
+            assert!(errors.contains_key("kontrak_id"), "{tidak_valid}");
+        }
+    }
+
+    #[test]
+    fn urutan_ledger_filter_id_terbaru_dulu() {
+        // Nomor existing satu kontrak: baris manual terbaru (id terbesar) dulu.
+        assert_eq!(urutan_ledger(true), "l.id DESC");
+        // Menu Penomoran tanpa filter id: urutan lama tidak berubah.
+        assert_eq!(
+            urutan_ledger(false),
+            "l.tahun_anggaran DESC, l.sequence_number DESC, l.id DESC"
+        );
     }
 
     #[test]
