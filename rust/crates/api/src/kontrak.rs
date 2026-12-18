@@ -374,6 +374,7 @@ pub struct AddendumRow {
     pub tgl_selesai_sebelum: Option<NaiveDate>,
     pub tgl_selesai_sesudah: Option<NaiveDate>,
     pub status: String,
+    pub alasan_penolakan: Option<String>,
     pub kelengkapan_override: bool,
     pub created_by: Option<i64>,
     pub approved_by: Option<i64>,
@@ -385,7 +386,7 @@ pub struct AddendumRow {
 pub(crate) const SELECT_ADDENDUM: &str = "SELECT CAST(id AS SIGNED) AS id, CAST(kontrak_id AS SIGNED) AS kontrak_id, \
      CAST(addendum_ke AS SIGNED) AS addendum_ke, nomor_addendum, CAST(attachment_nomors AS CHAR) AS attachment_nomors, \
      tanggal_addendum, jenis_addendum, alasan, deskripsi_perubahan, CAST(nilai_kontrak_sebelum AS DOUBLE) AS nilai_kontrak_sebelum, \
-     CAST(nilai_kontrak_sesudah AS DOUBLE) AS nilai_kontrak_sesudah, tgl_selesai_sebelum, tgl_selesai_sesudah, status, \
+     CAST(nilai_kontrak_sesudah AS DOUBLE) AS nilai_kontrak_sesudah, tgl_selesai_sebelum, tgl_selesai_sesudah, status, alasan_penolakan, \
      kelengkapan_override, CAST(created_by AS SIGNED) AS created_by, CAST(approved_by AS SIGNED) AS approved_by, \
      approved_at, created_at, updated_at FROM tbl_kontrak_addendums";
 
@@ -405,6 +406,7 @@ pub(crate) fn map_addendum(r: &sqlx::mysql::MySqlRow) -> Result<AddendumRow, sql
         tgl_selesai_sebelum: r.try_get("tgl_selesai_sebelum")?,
         tgl_selesai_sesudah: r.try_get("tgl_selesai_sesudah")?,
         status: r.try_get("status")?,
+        alasan_penolakan: r.try_get("alasan_penolakan")?,
         kelengkapan_override: r.try_get("kelengkapan_override")?,
         created_by: r.try_get("created_by")?,
         approved_by: r.try_get("approved_by")?,
@@ -459,6 +461,7 @@ pub(crate) async fn addendum_json(
         json!(fmt_date(row.tgl_selesai_sesudah)),
     );
     out.insert("status".into(), json!(row.status));
+    out.insert("alasan_penolakan".into(), json!(row.alasan_penolakan));
     out.insert(
         "kelengkapan_override".into(),
         json!(row.kelengkapan_override),
@@ -470,7 +473,16 @@ pub(crate) async fn addendum_json(
         "can_submit".into(),
         json!(row.status == "draft" || row.status == "ditolak"),
     );
-    out.insert("can_edit".into(), json!(row.status != "disetujui"));
+    out.insert(
+        "can_edit".into(),
+        json!(row.status == "draft" || row.status == "ditolak"),
+    );
+    out.insert("can_process".into(), json!(row.status == "diajukan"));
+    out.insert("can_approve".into(), json!(row.status == "diproses"));
+    out.insert(
+        "can_reject".into(),
+        json!(row.status == "diajukan" || row.status == "diproses"),
+    );
     if with_items {
         let items = sqlx::query(
             "SELECT CAST(id AS SIGNED) AS id, nama_item, spesifikasi_sebelum, spesifikasi_sesudah, \

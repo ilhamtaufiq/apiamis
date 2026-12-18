@@ -360,9 +360,10 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
             "nomor_addendum": nomor1,
             "tanggal_addendum": "2099-03-01",
             "jenis_addendum": "biaya",
+            "alasan": "Penambahan volume pekerjaan uji",
             "nilai_kontrak_sebelum": "1000000",
             "nilai_kontrak_sesudah": 1200000,
-            "items": [{ "nama_item": "Item uji", "volume_sebelum": 1, "volume_sesudah": 2, "harga_sebelum": 1000, "harga_sesudah": 1200, "subtotal_sebelum": 1000, "subtotal_sesudah": 2400 }],
+            "items": [{ "nama_item": "Item uji", "volume_sebelum": 1, "volume_sesudah": 2, "harga_sebelum": 1000000, "harga_sesudah": 600000, "subtotal_sebelum": 1000000, "subtotal_sesudah": 1200000 }],
             "attachment_nomor": { "cco": "CCO-UJI-1" },
             "attachment_tanggal": { "cco": "2099-03-02" }
         })),
@@ -395,7 +396,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         Method::POST,
         &format!("/api/kontrak/{kontrak}/addendums"),
         Some(&admin_token),
-        Payload::Json(json!({ "addendum_ke": 1, "tanggal_addendum": "2099-03-05", "jenis_addendum": "waktu" })),
+        Payload::Json(json!({ "addendum_ke": 1, "tanggal_addendum": "2099-03-05", "jenis_addendum": "waktu", "alasan": "Duplikat uji" })),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -430,7 +431,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         Method::PUT,
         &format!("/api/kontrak-addendums/{add1}"),
         Some(&admin_token),
-        Payload::Json(json!({ "addendum_ke": 1, "nomor_addendum": nomor1, "tanggal_addendum": "2099-03-05", "jenis_addendum": "waktu" })),
+        Payload::Json(json!({ "addendum_ke": 1, "nomor_addendum": nomor1, "tanggal_addendum": "2099-03-05", "jenis_addendum": "waktu", "alasan": "Penambahan volume pekerjaan uji" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -442,7 +443,25 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         .unwrap();
     assert_eq!(events, vec!["created", "updated"]);
 
-    // Alur: submit, lalu submit lagi ditolak, lalu process, lalu approved tidak bisa diubah.
+    // Alur kanonik: submit wajib lengkap atau override admin.
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak-addendums/{add1}/submit"),
+        Some(&admin_token),
+        Payload::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "submit tanpa lampiran lengkap ditolak: {body}");
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak-addendums/{add1}/override-kelengkapan"),
+        Some(&admin_token),
+        Payload::Json(json!({ "kelengkapan_override": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = send(
         &pool,
         Method::POST,
@@ -479,6 +498,17 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["status"], "diproses", "process tidak langsung menyetujui: {body}");
+    assert_eq!(body["data"]["can_approve"], true, "{body}");
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak-addendums/{add1}/approve"),
+        Some(&admin_token),
+        Payload::Json(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["status"], "disetujui", "{body}");
     assert_eq!(body["data"]["approved_by"], admin, "{body}");
     let reg: (u64, String, String) = sqlx::query_as("SELECT addendum_id, attachment_type, nomor FROM tbl_document_registers WHERE addendum_id = ?")
@@ -503,7 +533,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         Method::PUT,
         &format!("/api/kontrak-addendums/{add1}"),
         Some(&admin_token),
-        Payload::Json(json!({ "addendum_ke": 1, "tanggal_addendum": "2099-03-05", "jenis_addendum": "waktu" })),
+        Payload::Json(json!({ "addendum_ke": 1, "tanggal_addendum": "2099-03-05", "jenis_addendum": "waktu", "alasan": "Ubah sesudah setujui" })),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -530,7 +560,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 
-    // Upload lampiran pada addendum yang sudah disetujui tetap diizinkan (arsip).
+    // Upload lampiran pada addendum yang sudah disetujui ditolak (terkunci).
     let pdf = multipart(
         &[
             ("type", "cco"),
@@ -547,12 +577,11 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         Payload::Multipart(pdf),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let attachments = body["data"]["attachments"].as_array().unwrap();
-    assert_eq!(attachments.len(), 1, "{body}");
-    assert_eq!(attachments[0]["document_type"], "cco", "{body}");
-    assert_eq!(attachments[0]["nomor"], "CCO-UJI-3", "{body}");
-    assert_eq!(attachments[0]["label"], "CCO", "{body}");
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["message"],
+        "Addendum yang sudah disetujui tidak bisa diubah"
+    );
 
     // Jenis tidak dikenal ditolak; lampiran tanpa berkas juga.
     let bad = multipart(&[("type", "tidak_ada")], ("x.pdf", b"%PDF"));
@@ -565,19 +594,28 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["message"], "Jenis lampiran tidak valid");
 
-    // Addendum kedua: submit, tolak, submit lagi, lalu hapus.
+    // Addendum kedua: submit, tolak beralasan, edit kembali draft, submit
+    // lagi, hapus terkunci saat diajukan, tolak lagi, lalu hapus.
     let (status, body) = send(
         &pool,
         Method::POST,
         &format!("/api/kontrak/{kontrak}/addendums"),
         Some(&admin_token),
-        Payload::Json(json!({ "addendum_ke": 2, "tanggal_addendum": "2099-04-01", "jenis_addendum": "lainnya" })),
+        Payload::Json(json!({ "addendum_ke": 2, "nomor_addendum": "ADD-UJI-2/2099", "tanggal_addendum": "2099-04-01", "jenis_addendum": "lainnya", "alasan": "Addendum kedua uji" })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let add2 = body["data"]["id"].as_u64().unwrap();
+    let (status, _) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak-addendums/{add2}/override-kelengkapan"),
+        Some(&admin_token),
+        Payload::Json(json!({ "kelengkapan_override": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let (status, _) = send(
         &pool,
         Method::POST,
@@ -587,16 +625,39 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    // Reject tanpa alasan ditolak.
     let (status, body) = send(
         &pool,
         Method::POST,
         &format!("/api/kontrak-addendums/{add2}/reject"),
         Some(&admin_token),
-        Payload::None,
+        Payload::Json(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak-addendums/{add2}/reject"),
+        Some(&admin_token),
+        Payload::Json(json!({ "alasan_penolakan": "Dokumen pendukung kurang" })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["status"], "ditolak", "{body}");
+    assert_eq!(body["data"]["alasan_penolakan"], "Dokumen pendukung kurang", "{body}");
+    // Edit addendum ditolak mengembalikannya ke draft dan membersihkan alasan.
+    let (status, body) = send(
+        &pool,
+        Method::PUT,
+        &format!("/api/kontrak-addendums/{add2}"),
+        Some(&admin_token),
+        Payload::Json(json!({ "addendum_ke": 2, "nomor_addendum": "ADD-UJI-2/2099", "tanggal_addendum": "2099-04-02", "jenis_addendum": "lainnya", "alasan": "Addendum kedua uji diperbaiki" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["status"], "draft", "{body}");
+    assert_eq!(body["data"]["alasan_penolakan"], serde_json::Value::Null, "{body}");
     let (status, body) = send(
         &pool,
         Method::POST,
@@ -605,11 +666,26 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         Payload::None,
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "ditolak boleh diajukan ulang: {body}"
-    );
+    assert_eq!(status, StatusCode::OK, "draft hasil edit ditolak boleh diajukan: {body}");
+    // Hapus saat diajukan terkunci.
+    let (status, _) = send(
+        &pool,
+        Method::DELETE,
+        &format!("/api/kontrak-addendums/{add2}"),
+        Some(&admin_token),
+        Payload::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak-addendums/{add2}/reject"),
+        Some(&admin_token),
+        Payload::Json(json!({ "alasan_penolakan": "Dibatalkan untuk uji hapus" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let (status, body) = send(
         &pool,
         Method::DELETE,
@@ -666,7 +742,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         Method::POST,
         &format!("/api/kontrak/{kontrak}/addendums"),
         Some(&norole_token),
-        Payload::Json(json!({ "addendum_ke": 9, "tanggal_addendum": "2099-04-01", "jenis_addendum": "lainnya" })),
+        Payload::Json(json!({ "addendum_ke": 9, "tanggal_addendum": "2099-04-01", "jenis_addendum": "lainnya", "alasan": "Tanpa role" })),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");

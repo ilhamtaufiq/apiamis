@@ -386,6 +386,7 @@ mod tests {
             tgl_selesai_sebelum: None,
             tgl_selesai_sesudah: None,
             status: "disetujui".into(),
+            alasan_penolakan: None,
             kelengkapan_override: false,
             created_by: None,
             approved_by: None,
