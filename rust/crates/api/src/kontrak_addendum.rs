@@ -131,18 +131,35 @@ pub(crate) fn authorize_admin(a: &Actor) -> Result<(), ApiError> {
     }
 }
 
-/// `Pekerjaan::byUserRole()->whereKey($id)->exists()`.
-async fn can_access_pekerjaan(
+/// Akses ke kontrak lewat pekerjaan mana pun miliknya: `id_pekerjaan`
+/// langsung ATAU pivot `kontrak_pekerjaan` (kontrak konsolidasi). Pengawas
+/// yang terassign ke salah satu paket pivot berhak, bukan hanya paket utama.
+async fn can_access_kontrak(
     state: &AppState,
     a: &Actor,
-    pekerjaan_id: Option<i64>,
+    kontrak: &kontrak::KontrakRow,
 ) -> Result<bool, ApiError> {
-    match pekerjaan_id {
-        None => Ok(false),
-        Some(p) => access::user_can_access(&state.pool, a.user_id, &a.roles, p as u64)
-            .await
-            .map_err(internal),
+    let mut ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT CAST(pekerjaan_id AS SIGNED) FROM kontrak_pekerjaan WHERE kontrak_id = ?",
+    )
+    .bind(kontrak.id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
+    if let Some(p) = kontrak.id_pekerjaan {
+        if !ids.contains(&p) {
+            ids.push(p);
+        }
     }
+    for p in ids {
+        if access::user_can_access(&state.pool, a.user_id, &a.roles, p as u64)
+            .await
+            .map_err(internal)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) async fn authorize_view_kontrak(
@@ -153,7 +170,7 @@ pub(crate) async fn authorize_view_kontrak(
     if a.is_admin() {
         return Ok(());
     }
-    if can_access_pekerjaan(state, a, kontrak.id_pekerjaan).await? {
+    if can_access_kontrak(state, a, kontrak).await? {
         Ok(())
     } else {
         Err(forbidden("Anda tidak memiliki akses ke kontrak ini"))
@@ -174,7 +191,7 @@ async fn authorize_create(
             "Hanya admin atau Pengawas yang boleh membuat pengajuan addendum",
         ));
     }
-    if can_access_pekerjaan(state, a, kontrak.id_pekerjaan).await? {
+    if can_access_kontrak(state, a, kontrak).await? {
         Ok(())
     } else {
         Err(forbidden(
@@ -197,7 +214,7 @@ async fn authorize_submit(
             "Hanya admin atau Pengawas yang boleh mengajukan addendum",
         ));
     }
-    if can_access_pekerjaan(state, a, kontrak.id_pekerjaan).await? {
+    if can_access_kontrak(state, a, kontrak).await? {
         Ok(())
     } else {
         Err(forbidden(
@@ -1617,7 +1634,53 @@ fn page_of(query: &HashMap<String, String>) -> u64 {
         .unwrap_or(1)
 }
 
-/// `GET /api/kontrak-addendums/{id}`: detail dengan kontrak, item, dan pembuat/penyetuju.
+/// Riwayat audit addendum untuk timeline: aksi, aktor, waktu, perubahan
+/// status, dan alasan penolakan bila ada, urut kronologis.
+async fn riwayat_audit(
+    pool: &MySqlPool,
+    addendum_id: i64,
+) -> Result<Vec<Value>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT CAST(a.id AS SIGNED), a.event, CAST(a.user_id AS SIGNED), u.name, \
+         CAST(a.old_values AS CHAR), CAST(a.new_values AS CHAR), a.created_at \
+         FROM tbl_audit_logs a LEFT JOIN users u ON u.id = a.user_id \
+         WHERE a.auditable_type = ? AND a.auditable_id = ? ORDER BY a.id",
+    )
+    .bind(MODEL)
+    .bind(addendum_id as u64)
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let parse = |idx: usize| -> Result<Value, ApiError> {
+            Ok(r.try_get::<Option<String>, _>(idx)
+                .map_err(internal)?
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or(Value::Null))
+        };
+        let old = parse(4)?;
+        let new = parse(5)?;
+        out.push(json!({
+            "id": r.try_get::<i64, _>(0).map_err(internal)?,
+            "event": r.try_get::<String, _>(1).map_err(internal)?,
+            "actor": {
+                "id": r.try_get::<Option<i64>, _>(2).map_err(internal)?,
+                "name": r.try_get::<Option<String>, _>(3).map_err(internal)?,
+            },
+            "status_dari": old.get("status").cloned().unwrap_or(Value::Null),
+            "status_ke": new.get("status").cloned().unwrap_or(Value::Null),
+            "alasan_penolakan": new.get("alasan_penolakan").cloned().unwrap_or(Value::Null),
+            "old_values": old,
+            "new_values": new,
+            "created_at": carbon_json(r.try_get(6).map_err(internal)?),
+        }));
+    }
+    Ok(out)
+}
+
+/// `GET /api/kontrak-addendums/{id}`: detail dengan kontrak, item,
+/// pembuat/penyetuju, dan `riwayat` audit untuk timeline persetujuan.
 pub async fn show(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1628,7 +1691,130 @@ pub async fn show(
     let row = find_addendum(&state.pool, id).await?;
     let k = find_kontrak(&state.pool, row.kontrak_id).await?;
     authorize_view_kontrak(&state, &a, &k).await?;
-    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, people: true, kontrak: true }, Some(&a)).await? })).into_response())
+    let mut data = resource(
+        &state,
+        &row,
+        Include {
+            items: true,
+            people: true,
+            kontrak: true,
+        },
+        Some(&a),
+    )
+    .await?;
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert(
+            "riwayat".into(),
+            Value::Array(riwayat_audit(&state.pool, id).await?),
+        );
+    }
+    Ok(Json(json!({ "data": data })).into_response())
+}
+
+/// `GET /api/kontrak-addendums/export?status=&tahun=&search=&format=csv|json`:
+/// rekap addendum untuk admin, tanpa pagination (maks 10000 baris), filter
+/// sama dengan daftar. Format bawaan CSV.
+pub async fn export_rekap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let a = actor(&state, &headers).await?;
+    authorize_admin(&a)?;
+
+    let mut sql = format!("{} WHERE 1 = 1", kontrak::SELECT_ADDENDUM);
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(status) = truthy_query(query.get("status")).filter(|s| *s != "all") {
+        sql.push_str(" AND status = ?");
+        binds.push(status.to_string());
+    }
+    if let Some(tahun) = truthy_query(query.get("tahun"))
+        .and_then(|t| t.parse::<i64>().ok())
+        .filter(|t| (2000..=2100).contains(t))
+    {
+        sql.push_str(" AND YEAR(tanggal_addendum) = ?");
+        binds.push(tahun.to_string());
+    }
+    if let Some(search) = truthy_query(query.get("search")) {
+        let like = format!("%{search}%");
+        sql.push_str(
+            " AND (nomor_addendum LIKE ? OR alasan LIKE ? \
+             OR kontrak_id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id WHERE p.nama_paket LIKE ?) \
+             OR kontrak_id IN (SELECT k.id FROM tbl_kontrak k WHERE k.id_penyedia IN (SELECT id FROM tbl_penyedia WHERE nama LIKE ?)))",
+        );
+        binds.extend(std::iter::repeat_n(like, 4));
+    }
+    sql.push_str(" ORDER BY tanggal_addendum DESC, id DESC LIMIT 10000");
+    let mut q = sqlx::query(&sql);
+    for b in &binds {
+        q = q.bind(b);
+    }
+    let rows = q.fetch_all(&state.pool).await.map_err(internal)?;
+
+    let mut items: Vec<Value> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let row = kontrak::map_addendum(r).map_err(internal)?;
+        let summary = kontrak_summary(&state.pool, row.kontrak_id).await?;
+        items.push(json!({
+            "id": row.id,
+            "kontrak_id": row.kontrak_id,
+            "pekerjaan": summary["pekerjaan"]["nama_paket"].clone(),
+            "pekerjaans": summary["pekerjaans"].clone(),
+            "penyedia": summary["penyedia"]["nama"].clone(),
+            "addendum_ke": row.addendum_ke,
+            "nomor_addendum": row.nomor_addendum,
+            "tanggal_addendum": fmt_date(row.tanggal_addendum),
+            "jenis_addendum": row.jenis_addendum,
+            "alasan": row.alasan,
+            "nilai_kontrak_sebelum": row.nilai_kontrak_sebelum.map_or(Value::Null, number_like_php),
+            "nilai_kontrak_sesudah": row.nilai_kontrak_sesudah.map_or(Value::Null, number_like_php),
+            "tgl_selesai_sebelum": fmt_date(row.tgl_selesai_sebelum),
+            "tgl_selesai_sesudah": fmt_date(row.tgl_selesai_sesudah),
+            "status": row.status,
+            "alasan_penolakan": row.alasan_penolakan,
+            "kelengkapan_override": row.kelengkapan_override,
+        }));
+    }
+
+    if query.get("format").map(|f| f.as_str()) == Some("json") {
+        return Ok(Json(json!({ "data": items, "total": items.len() })).into_response());
+    }
+    fn csv_cell(v: &Value) -> String {
+        let text = match v {
+            Value::Null => String::new(),
+            Value::String(t) => t.clone(),
+            other => other.to_string(),
+        };
+        if text.contains([',', '"', '\n']) {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        } else {
+            text
+        }
+    }
+    let kolom = [
+        "id", "kontrak_id", "pekerjaan", "penyedia", "addendum_ke",
+        "nomor_addendum", "tanggal_addendum", "jenis_addendum", "alasan",
+        "nilai_kontrak_sebelum", "nilai_kontrak_sesudah", "tgl_selesai_sebelum",
+        "tgl_selesai_sesudah", "status", "alasan_penolakan", "kelengkapan_override",
+    ];
+    let mut csv = kolom.join(",");
+    csv.push('\n');
+    for item in &items {
+        let cells: Vec<String> = kolom.iter().map(|k| csv_cell(&item[*k])).collect();
+        csv.push_str(&cells.join(","));
+        csv.push('\n');
+    }
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                "attachment; filename=\"rekap-addendum-kontrak.csv\"",
+            ),
+        ],
+        csv,
+    )
+        .into_response())
 }
 
 /// `GET /api/kontrak/{id}/addendums`: semua addendum kontrak, urut `addendum_ke`.
