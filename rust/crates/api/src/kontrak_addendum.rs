@@ -1,8 +1,14 @@
 //! Addendum kontrak: `kontrak-addendums` dan rute addendum di bawah `kontrak/{id}`.
 //!
-//! Mengikuti `KontrakAddendumController` di Laravel. Yang belum dipindah: `register-gaps`
-//! (`GET /kontrak-addendums/register-gaps`, `POST .../notify-pengawas`, dan
-//! `GET /kontrak/{id}/addendum-register-gaps`) karena bergantung pada service gap register.
+//! Workflow kanonik yang ditegakkan server (admin maupun pengawas sama):
+//! `draft` --submit--> `diajukan` --process (admin)--> `diproses`
+//! --approve (admin)--> `disetujui`; dari `diajukan`/`diproses` admin bisa
+//! `reject` dengan `alasan_penolakan` wajib menjadi `ditolak`. Submit wajib
+//! bernomor dan lampiran wajib lengkap (berkas terupload untuk 9 tipe), kecuali
+//! `kelengkapan_override` aktif yang hanya bisa diatur admin dan tercatat audit.
+//! Edit/hapus/upload hanya pada `draft`/`ditolak`; mengedit addendum `ditolak`
+//! mengembalikannya ke `draft` dan membersihkan `alasan_penolakan`.
+//! Register-gap ada di `kontrak_register_gap`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -200,14 +206,171 @@ async fn authorize_submit(
     }
 }
 
+/// Edit/hapus/upload/nomor lampiran hanya pada `draft` dan `ditolak`.
+/// Addendum yang sedang diajukan/diproses terkunci supaya yang dinilai admin
+/// tidak berubah di tengah jalan; yang disetujui terkunci permanen.
 fn ensure_editable(row: &kontrak::AddendumRow) -> Result<(), ApiError> {
-    if row.status == "disetujui" {
-        Err(unprocessable(
+    match row.status.as_str() {
+        "draft" | "ditolak" => Ok(()),
+        "disetujui" => Err(unprocessable(
             "Addendum yang sudah disetujui tidak bisa diubah",
-        ))
-    } else {
-        Ok(())
+        )),
+        "diajukan" => Err(unprocessable(
+            "Addendum yang sudah diajukan tidak bisa diubah; minta admin menolaknya terlebih dahulu bila perlu perbaikan",
+        )),
+        "diproses" => Err(unprocessable(
+            "Addendum yang sedang diproses tidak bisa diubah; minta admin menolaknya terlebih dahulu bila perlu perbaikan",
+        )),
+        _ => Err(unprocessable("Status addendum tidak dikenal")),
     }
+}
+
+/// Nomor addendum sudah dipakai addendum lain, atau register dokumen lain.
+/// Pengecualian register-gap: register milik kontrak yang sama yang belum
+/// tertaut addendum (gap yang sedang dilengkapi) atau yang sudah tertaut ke
+/// addendum ini tidak dihitung, supaya melengkapi gap dengan nomor registernya
+/// sendiri tidak ditolak nomornya sendiri.
+async fn nomor_taken(
+    pool: &MySqlPool,
+    nomor: &str,
+    kontrak_id: i64,
+    current_id: i64,
+) -> Result<bool, ApiError> {
+    let taken: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tbl_kontrak_addendums WHERE nomor_addendum = ? AND id <> ?",
+    )
+    .bind(nomor)
+    .bind(current_id)
+    .fetch_one(pool)
+    .await
+    .map_err(internal)?;
+    if taken > 0 {
+        return Ok(true);
+    }
+    let reg_taken: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tbl_document_registers WHERE nomor = ? \
+         AND NOT (kontrak_id = ? AND (addendum_id IS NULL OR addendum_id = ?))",
+    )
+    .bind(nomor)
+    .bind(kontrak_id)
+    .bind(current_id)
+    .fetch_one(pool)
+    .await
+    .map_err(internal)?;
+    Ok(reg_taken > 0)
+}
+
+/// Label lampiran wajib yang berkasnya belum terupload untuk addendum ini.
+/// Nomor lampiran saja tidak dihitung lengkap: yang wajib adalah berkasnya.
+async fn lampiran_kurang(
+    pool: &MySqlPool,
+    addendum_id: i64,
+) -> Result<Vec<&'static str>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT CAST(custom_properties AS CHAR) FROM media WHERE model_type = ? AND model_id = ? AND collection_name = ?",
+    )
+    .bind(MODEL)
+    .bind(addendum_id as u64)
+    .bind(COLLECTION)
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+    let mut ada: Vec<String> = Vec::new();
+    for r in &rows {
+        let props: Value = r
+            .try_get::<Option<String>, _>(0)
+            .map_err(internal)?
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        if let Some(ty) = props.get("type").and_then(Value::as_str) {
+            ada.push(ty.to_string());
+        }
+    }
+    Ok(ATTACHMENT_TYPES
+        .iter()
+        .filter(|(k, _)| !ada.iter().any(|t| t == k))
+        .map(|(_, l)| *l)
+        .collect())
+}
+
+/// Gerbang kelengkapan submit/process/approve: bernomor dan lampiran lengkap,
+/// kecuali override admin aktif. Pesan menyebut lampiran yang kurang.
+async fn ensure_lengkap(
+    pool: &MySqlPool,
+    row: &kontrak::AddendumRow,
+    nomor: Option<&str>,
+) -> Result<(), ApiError> {
+    let nomor = nomor.or(row.nomor_addendum.as_deref());
+    if nomor.map(str::trim).filter(|n| !n.is_empty()).is_none() {
+        return Err(unprocessable(
+            "Nomor addendum wajib diisi sebelum addendum diajukan",
+        ));
+    }
+    if row.kelengkapan_override {
+        return Ok(());
+    }
+    let kurang = lampiran_kurang(pool, row.id).await?;
+    if kurang.is_empty() {
+        Ok(())
+    } else {
+        Err(unprocessable(format!(
+            "Lampiran wajib belum lengkap: {}. Lengkapi berkasnya atau aktifkan override kelengkapan oleh admin.",
+            kurang.join(", ")
+        )))
+    }
+}
+
+/// Rantai nilai: `nilai_kontrak_sebelum` harus sama dengan nilai berjalan
+/// sebelum addendum ini. Untuk ke-1 pembandingnya nilai kontrak utama; untuk
+/// ke berikutnya hanya ditegakkan bila sudah ada addendum disetujui sebelumnya
+/// (pembanding: nilai sesudah non-null terakhir yang disetujui, jatuh ke nilai
+/// kontrak utama). Data lama yang belum disetujui berurutan tidak diblokir.
+/// Mengembalikan pesan error bila rantai putus.
+async fn cek_rantai_nilai(
+    pool: &MySqlPool,
+    kontrak: &kontrak::KontrakRow,
+    addendum_ke: i64,
+    nilai_sebelum: Option<f64>,
+    current_id: i64,
+) -> Result<Option<String>, ApiError> {
+    let Some(sebelum) = nilai_sebelum else {
+        return Ok(None);
+    };
+    let diharapkan: Option<f64> = if addendum_ke <= 1 {
+        kontrak.nilai_kontrak
+    } else {
+        let disetujui: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tbl_kontrak_addendums \
+             WHERE kontrak_id = ? AND status = 'disetujui' AND addendum_ke < ? AND id <> ?",
+        )
+        .bind(kontrak.id)
+        .bind(addendum_ke)
+        .bind(current_id)
+        .fetch_one(pool)
+        .await
+        .map_err(internal)?;
+        if disetujui == 0 {
+            return Ok(None);
+        }
+        let terakhir: Option<Option<f64>> = sqlx::query_scalar(
+            "SELECT CAST(nilai_kontrak_sesudah AS DOUBLE) FROM tbl_kontrak_addendums \
+             WHERE kontrak_id = ? AND status = 'disetujui' AND addendum_ke < ? AND id <> ? \
+             AND nilai_kontrak_sesudah IS NOT NULL ORDER BY addendum_ke DESC, id DESC LIMIT 1",
+        )
+        .bind(kontrak.id)
+        .bind(addendum_ke)
+        .bind(current_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal)?;
+        terakhir.flatten().or(kontrak.nilai_kontrak)
+    };
+    Ok(match diharapkan {
+        Some(d) if (sebelum - d).abs() > 0.5 => Some(format!(
+            "Nilai kontrak sebelum ({sebelum:.0}) tidak sama dengan nilai berjalan sebelum addendum ini ({d:.0}). Samakan dengan nilai kontrak/addendum disetujui terakhir."
+        )),
+        _ => None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -341,11 +504,32 @@ async fn resource(
     state: &AppState,
     row: &kontrak::AddendumRow,
     inc: Include,
+    actor: Option<&Actor>,
 ) -> Result<Value, ApiError> {
     let mut out = kontrak::addendum_json(state, row, inc.items).await?;
     let obj = out
         .as_object_mut()
         .ok_or_else(|| internal("resource addendum bukan objek"))?;
+    // can_* dihitung server dari status + role aktor. Tanpa aktor (mis. dari
+    // detail kontrak) nilai berbasis status dari addendum_json yang dipakai.
+    if let Some(a) = actor {
+        let editable = row.status == "draft" || row.status == "ditolak";
+        let pelaku = a.is_admin() || a.is_pengawas();
+        obj.insert("can_submit".into(), json!(editable && pelaku));
+        obj.insert("can_edit".into(), json!(editable && pelaku));
+        obj.insert(
+            "can_process".into(),
+            json!(a.is_admin() && row.status == "diajukan"),
+        );
+        obj.insert(
+            "can_approve".into(),
+            json!(a.is_admin() && row.status == "diproses"),
+        );
+        obj.insert(
+            "can_reject".into(),
+            json!(a.is_admin() && (row.status == "diajukan" || row.status == "diproses")),
+        );
+    }
     obj.insert(
         "attachments".into(),
         Value::Array(kontrak::attachments(state, row.id).await?),
@@ -405,6 +589,7 @@ pub(crate) fn attributes(row: &kontrak::AddendumRow) -> Map<String, Value> {
         fmt_date(row.tgl_selesai_sesudah),
     );
     m.insert("status".into(), json!(row.status));
+    m.insert("alasan_penolakan".into(), json!(row.alasan_penolakan));
     m.insert(
         "kelengkapan_override".into(),
         json!(row.kelengkapan_override),
@@ -550,9 +735,10 @@ struct AddendumInput {
 async fn validate_addendum(
     pool: &MySqlPool,
     body: &Value,
-    kontrak_id: i64,
+    kontrak: &kontrak::KontrakRow,
     current: Option<&kontrak::AddendumRow>,
 ) -> Result<AddendumInput, ApiError> {
+    let kontrak_id = kontrak.id;
     let obj = body.as_object().cloned().unwrap_or_default();
     let mut errs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut input = AddendumInput::default();
@@ -562,7 +748,7 @@ async fn validate_addendum(
         None => foto::add(
             &mut errs,
             "addendum_ke",
-            format!("The {} field is required.", attr_name("addendum_ke")),
+            "Addendum ke wajib diisi.".into(),
         ),
         Some(v) => match v
             .as_i64()
@@ -582,7 +768,7 @@ async fn validate_addendum(
                     foto::add(
                         &mut errs,
                         "addendum_ke",
-                        format!("The {} has already been taken.", attr_name("addendum_ke")),
+                        "Addendum ke tersebut sudah ada untuk kontrak ini.".into(),
                     );
                 }
                 input.addendum_ke = n;
@@ -590,7 +776,7 @@ async fn validate_addendum(
             _ => foto::add(
                 &mut errs,
                 "addendum_ke",
-                format!("The {} field must be at least 1.", attr_name("addendum_ke")),
+                "Addendum ke wajib bilangan bulat minimal 1.".into(),
             ),
         },
     }
@@ -607,37 +793,14 @@ async fn validate_addendum(
                 foto::add(
                     &mut errs,
                     "nomor_addendum",
-                    "The nomor addendum field must not be greater than 100 characters.".into(),
+                    "Nomor addendum maksimal 100 karakter.".into(),
                 );
             } else {
-                let taken: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM tbl_kontrak_addendums WHERE nomor_addendum = ? AND id <> ?",
-                )
-                .bind(&nomor)
-                .bind(current.map_or(0, |c| c.id))
-                .fetch_one(pool)
-                .await
-                .map_err(internal)?;
-                // Nomor lama milik baris ini tidak dihitung (ignore pada register).
-                let ignore_reg = current.and_then(|c| c.nomor_addendum.clone());
-                let reg_taken: i64 = match ignore_reg {
-                    Some(old) => sqlx::query_scalar("SELECT COUNT(*) FROM tbl_document_registers WHERE nomor = ? AND nomor <> ?")
-                        .bind(&nomor)
-                        .bind(old)
-                        .fetch_one(pool)
-                        .await
-                        .map_err(internal)?,
-                    None => sqlx::query_scalar("SELECT COUNT(*) FROM tbl_document_registers WHERE nomor = ?")
-                        .bind(&nomor)
-                        .fetch_one(pool)
-                        .await
-                        .map_err(internal)?,
-                };
-                if taken > 0 || reg_taken > 0 {
+                if nomor_taken(pool, &nomor, kontrak_id, current.map_or(0, |c| c.id)).await? {
                     foto::add(
                         &mut errs,
                         "nomor_addendum",
-                        "The nomor addendum has already been taken.".into(),
+                        "Nomor addendum sudah dipakai addendum atau register dokumen lain.".into(),
                     );
                 }
                 input.nomor_addendum = Some(Some(nomor));
@@ -650,17 +813,14 @@ async fn validate_addendum(
         None => foto::add(
             &mut errs,
             "tanggal_addendum",
-            format!("The {} field is required.", attr_name("tanggal_addendum")),
+            "Tanggal addendum wajib diisi.".into(),
         ),
         Some(s) => match parse_date_str(&s) {
             Some(d) => input.tanggal_addendum = d,
             None => foto::add(
                 &mut errs,
                 "tanggal_addendum",
-                format!(
-                    "The {} field must be a valid date.",
-                    attr_name("tanggal_addendum")
-                ),
+"Tanggal addendum harus tanggal yang valid.".into(),
             ),
         },
     }
@@ -670,13 +830,13 @@ async fn validate_addendum(
         None => foto::add(
             &mut errs,
             "jenis_addendum",
-            format!("The {} field is required.", attr_name("jenis_addendum")),
+            "Jenis addendum wajib diisi.".into(),
         ),
         Some(j) if JENIS.contains(&j.as_str()) => input.jenis_addendum = j,
         Some(_) => foto::add(
             &mut errs,
             "jenis_addendum",
-            "The selected jenis addendum is invalid.".into(),
+            "Jenis addendum tidak valid.".into(),
         ),
     }
 
@@ -697,7 +857,7 @@ async fn validate_addendum(
                     foto::add(
                         &mut errs,
                         &format!("items.{i}"),
-                        format!("The items.{i} field must be an array."),
+                        format!("Item ke-{} harus berupa objek.", i + 1),
                     );
                     continue;
                 };
@@ -708,14 +868,170 @@ async fn validate_addendum(
         Some(_) => foto::add(
             &mut errs,
             "items",
-            "The items field must be an array.".into(),
+            "Items harus berupa daftar.".into(),
         ),
+    }
+
+    // ---- Validasi silang atas nilai efektif (input menimpa baris lama). ----
+    let eff = |baru: &Option<Option<String>>, lama: Option<&String>| -> Option<String> {
+        match baru {
+            Some(v) => v.clone(),
+            None => lama.cloned(),
+        }
+    };
+    let eff_alasan = eff(&input.alasan, current.and_then(|c| c.alasan.as_ref()));
+    if eff_alasan.as_deref().map(str::trim).filter(|t| !t.is_empty()).is_none() {
+        foto::add(
+            &mut errs,
+            "alasan",
+            "Alasan addendum wajib diisi.".into(),
+        );
+    }
+    let eff_nilai_sebelum = match input.nilai_kontrak_sebelum {
+        Some(v) => v,
+        None => current.and_then(|c| c.nilai_kontrak_sebelum),
+    };
+    let eff_nilai_sesudah = match input.nilai_kontrak_sesudah {
+        Some(v) => v,
+        None => current.and_then(|c| c.nilai_kontrak_sesudah),
+    };
+    let eff_tgl_sebelum = match input.tgl_selesai_sebelum {
+        Some(v) => v,
+        None => current.and_then(|c| c.tgl_selesai_sebelum),
+    };
+    let eff_tgl_sesudah = match input.tgl_selesai_sesudah {
+        Some(v) => v,
+        None => current.and_then(|c| c.tgl_selesai_sesudah),
+    };
+    if input.jenis_addendum == "biaya" || input.jenis_addendum == "teknis_biaya" {
+        match (eff_nilai_sebelum, eff_nilai_sesudah) {
+            (Some(a), Some(b)) if (a - b).abs() > 0.5 => {}
+            (Some(_), Some(_)) => foto::add(
+                &mut errs,
+                "nilai_kontrak_sesudah",
+                "Jenis addendum biaya wajib mengubah nilai kontrak (nilai sesudah harus berbeda dari nilai sebelum).".into(),
+            ),
+            _ => foto::add(
+                &mut errs,
+                "nilai_kontrak_sesudah",
+                "Jenis addendum biaya wajib mengisi nilai kontrak sebelum dan sesudah.".into(),
+            ),
+        }
+    }
+    if let (Some(a), Some(b)) = (eff_tgl_sebelum, eff_tgl_sesudah) {
+        if b < a {
+            foto::add(
+                &mut errs,
+                "tgl_selesai_sesudah",
+                "Tanggal selesai sesudah tidak boleh lebih awal dari tanggal selesai sebelum.".into(),
+            );
+        }
+    }
+    if let Some(b) = eff_tgl_sesudah {
+        if input.tanggal_addendum > b {
+            foto::add(
+                &mut errs,
+                "tgl_selesai_sesudah",
+                "Tanggal selesai sesudah tidak boleh lebih awal dari tanggal addendum.".into(),
+            );
+        }
+    }
+    // Urutan tanggal antar-addendum: ke-n tidak boleh mendahului ke-(n-1)
+    // dan tidak boleh melewati ke-(n+1) yang sudah ada.
+    if input.addendum_ke >= 1 {
+        let tetangga: Vec<(i64, Option<NaiveDate>)> = sqlx::query(
+            "SELECT CAST(addendum_ke AS SIGNED), tanggal_addendum FROM tbl_kontrak_addendums \
+             WHERE kontrak_id = ? AND id <> ? AND addendum_ke IN (?, ?)",
+        )
+        .bind(kontrak_id)
+        .bind(current.map_or(0, |c| c.id))
+        .bind(input.addendum_ke - 1)
+        .bind(input.addendum_ke + 1)
+        .fetch_all(pool)
+        .await
+        .map_err(internal)?
+        .iter()
+        .map(|r| -> Result<(i64, Option<NaiveDate>), ApiError> {
+            Ok((
+                r.try_get(0).map_err(internal)?,
+                r.try_get(1).map_err(internal)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+        for (ke, tgl) in tetangga {
+            let Some(tgl) = tgl else { continue };
+            if ke == input.addendum_ke - 1 && input.tanggal_addendum < tgl {
+                foto::add(
+                    &mut errs,
+                    "tanggal_addendum",
+                    format!(
+                        "Tanggal addendum ke-{} tidak boleh lebih awal dari tanggal addendum ke-{} ({}).",
+                        input.addendum_ke,
+                        ke,
+                        tgl.format("%Y-%m-%d")
+                    ),
+                );
+            }
+            if ke == input.addendum_ke + 1 && input.tanggal_addendum > tgl {
+                foto::add(
+                    &mut errs,
+                    "tanggal_addendum",
+                    format!(
+                        "Tanggal addendum ke-{} tidak boleh melewati tanggal addendum ke-{} ({}).",
+                        input.addendum_ke,
+                        ke,
+                        tgl.format("%Y-%m-%d")
+                    ),
+                );
+            }
+        }
+        if let Some(pesan) = cek_rantai_nilai(
+            pool,
+            kontrak,
+            input.addendum_ke,
+            eff_nilai_sebelum,
+            current.map_or(0, |c| c.id),
+        )
+        .await?
+        {
+            foto::add(&mut errs, "nilai_kontrak_sebelum", pesan);
+        }
+    }
+    // Rekonsiliasi item: total subtotal sesudah harus sama dengan nilai
+    // sesudah (toleransi pembulatan Rp1) bila item dikirim dan subtotalnya
+    // bisa dihitung (subtotal eksplisit, atau volume x harga).
+    if let (Some(items), Some(nilai_sesudah)) = (&input.items, eff_nilai_sesudah) {
+        if !items.is_empty() {
+            let mut total = 0.0_f64;
+            let mut terhitung = true;
+            for item in items {
+                match item.subtotal_sesudah {
+                    Some(v) => total += v,
+                    None => match (item.volume_sesudah, item.harga_sesudah) {
+                        (Some(v), Some(h)) => total += v * h,
+                        _ => terhitung = false,
+                    },
+                }
+            }
+            if terhitung && (total - nilai_sesudah).abs() > 1.0 {
+                foto::add(
+                    &mut errs,
+                    "items",
+                    format!(
+                        "Total subtotal item sesudah ({total:.0}) tidak sama dengan nilai kontrak sesudah ({nilai_sesudah:.0})."
+                    ),
+                );
+            }
+        }
     }
 
     if errs.is_empty() {
         Ok(input)
     } else {
-        Err(ApiError::validation("The given data was invalid.", errs))
+        Err(ApiError::validation(
+            "Data yang dikirim tidak valid.",
+            errs,
+        ))
     }
 }
 
@@ -732,7 +1048,7 @@ fn optional_text(
             foto::add(
                 errs,
                 key,
-                format!("The {} field must be a string.", attr_name(key)),
+                format!("{} harus berupa teks.", attr_name(key)),
             );
             None
         }
@@ -754,7 +1070,7 @@ fn optional_money(
             foto::add(
                 errs,
                 key,
-                format!("The {} field must be at least 0.", attr_name(key)),
+                format!("{} tidak boleh negatif.", attr_name(key)),
             );
             None
         }
@@ -762,7 +1078,7 @@ fn optional_money(
             foto::add(
                 errs,
                 key,
-                format!("The {} field must be a number.", attr_name(key)),
+                format!("{} harus berupa angka.", attr_name(key)),
             );
             None
         }
@@ -783,7 +1099,7 @@ fn optional_date(
                 foto::add(
                     errs,
                     key,
-                    format!("The {} field must be a valid date.", attr_name(key)),
+                    format!("{} harus tanggal yang valid.", attr_name(key)),
                 );
                 None
             }
@@ -803,7 +1119,7 @@ fn parse_item(
             foto::add(
                 errs,
                 &key("nama_item"),
-                "The nama item field must not be greater than 255 characters.".into(),
+                "Nama item maksimal 255 karakter.".into(),
             );
         } else {
             out.nama_item = Some(v);
@@ -819,7 +1135,7 @@ fn parse_item(
                 foto::add(
                     errs,
                     &key(field),
-                    format!("The {} field must be at least 0.", attr_name(field)),
+                    format!("{} tidak boleh negatif.", attr_name(field)),
                 );
                 None
             }
@@ -827,14 +1143,14 @@ fn parse_item(
                 foto::add(
                     errs,
                     &key(field),
-                    format!("The {} field must be a number.", attr_name(field)),
+                    format!("{} harus berupa angka.", attr_name(field)),
                 );
                 None
             }
         }
     };
-    out.volume_sebelum = num("volume_sebelum", false, errs);
-    out.volume_sesudah = num("volume_sesudah", false, errs);
+    out.volume_sebelum = num("volume_sebelum", true, errs);
+    out.volume_sesudah = num("volume_sesudah", true, errs);
     out.harga_sebelum = num("harga_sebelum", true, errs);
     out.harga_sesudah = num("harga_sesudah", true, errs);
     out.subtotal_sebelum = num("subtotal_sebelum", true, errs);
@@ -954,7 +1270,7 @@ async fn catat_nomor_addendum(
                     "Nomor {n} sudah tercatat aktif pada tahun yang sama."
                 )],
             );
-            Err(ApiError::validation("The given data was invalid.", errors))
+            Err(ApiError::validation("Data yang dikirim tidak valid.", errors))
         }
         Err(penomoran::CatatError::Db(e)) => Err(internal(e)),
     }
@@ -1001,7 +1317,13 @@ fn truthy_query(v: Option<&String>) -> Option<&str> {
     v.map(|s| s.as_str()).filter(|s| !s.is_empty())
 }
 
-/// `GET /api/kontrak-addendums`: admin, paginasi 20, filter status dan pencarian.
+/// `GET /api/kontrak-addendums`: admin. Filter `status` (termasuk
+/// pseudo-status `perlu_dilengkapi` untuk register-gap), `tahun` (tahun
+/// tanggal addendum), `search` (nomor, alasan, nama paket termasuk pivot
+/// konsolidasi `kontrak_pekerjaan`, penyedia), `sort`
+/// (`tanggal_desc`|`tanggal_asc`|`nilai_desc`|`nilai_asc`), `page`/`per_page`
+/// (maks 100). Respons paginator biasa plus `counts` per status (menghormati
+/// search+tahun, tanpa filter status) untuk tab dan export client-side.
 pub async fn all(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1010,15 +1332,28 @@ pub async fn all(
     let a = actor(&state, &headers).await?;
     authorize_admin(&a)?;
 
-    let mut sql = format!("{} WHERE 1 = 1", kontrak::SELECT_ADDENDUM);
+    let status = truthy_query(query.get("status")).filter(|s| *s != "all");
+    let search = truthy_query(query.get("search"));
+    let tahun = truthy_query(query.get("tahun"))
+        .and_then(|t| t.parse::<i64>().ok())
+        .filter(|t| (2000..=2100).contains(t));
+    let page = page_of(&query);
+    let per_page = query
+        .get("per_page")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v >= 1)
+        .map_or(PER_PAGE, |v| v.min(100));
+    let base = format!(
+        "{}/api/kontrak-addendums",
+        state.app_url.trim_end_matches('/')
+    );
+
+    // Klausa bersama search+tahun (tanpa status) untuk daftar dan counts.
+    let mut shared = String::from(" WHERE 1 = 1");
     let mut binds: Vec<String> = Vec::new();
-    if let Some(status) = truthy_query(query.get("status")).filter(|s| *s != "all") {
-        sql.push_str(" AND status = ?");
-        binds.push(status.to_string());
-    }
-    if let Some(search) = truthy_query(query.get("search")) {
+    if let Some(search) = search {
         let like = format!("%{search}%");
-        sql.push_str(
+        shared.push_str(
             " AND (nomor_addendum LIKE ? OR alasan LIKE ? \
              OR kontrak_id IN (SELECT k.id FROM tbl_kontrak k WHERE k.id_pekerjaan IN (SELECT id FROM tbl_pekerjaan WHERE nama_paket LIKE ?)) \
              OR kontrak_id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id WHERE p.nama_paket LIKE ?) \
@@ -1026,26 +1361,158 @@ pub async fn all(
         );
         binds.extend(std::iter::repeat_n(like, 5));
     }
+    if let Some(tahun) = tahun {
+        shared.push_str(" AND YEAR(tanggal_addendum) = ?");
+        binds.push(tahun.to_string());
+    }
+
+    // Counts per status nyata + perlu_dilengkapi (register-gap).
+    let mut counts = json!({
+        "draft": 0, "diajukan": 0, "diproses": 0, "disetujui": 0, "ditolak": 0,
+        "perlu_dilengkapi": 0,
+    });
+    {
+        let sql = format!(
+            "SELECT status, COUNT(*) FROM tbl_kontrak_addendums{shared} GROUP BY status"
+        );
+        let mut q = sqlx::query(&sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        for r in q.fetch_all(&state.pool).await.map_err(internal)? {
+            let st: String = r.try_get(0).map_err(internal)?;
+            let n: i64 = r.try_get(1).map_err(internal)?;
+            if let Some(slot) = counts.get_mut(&st) {
+                *slot = json!(n);
+            }
+        }
+    }
+    let gaps = crate::kontrak_register_gap::gap_items(&state.pool).await?;
+    let gap_filtered: Vec<Value> = gaps
+        .into_iter()
+        .map(|(_, v)| v)
+        .filter(|v| {
+            if let Some(tahun) = tahun {
+                let tgl = v["tanggal_register"].as_str().unwrap_or("");
+                if !tgl.starts_with(&tahun.to_string()) {
+                    return false;
+                }
+            }
+            if let Some(search) = search {
+                let needle = search.to_lowercase();
+                let hay = format!(
+                    "{} {} {} {}",
+                    v["nomor_register"].as_str().unwrap_or(""),
+                    v["pekerjaan"]["nama_paket"].as_str().unwrap_or(""),
+                    v["penyedia"]["nama"].as_str().unwrap_or(""),
+                    v["pekerjaans"]
+                        .as_array()
+                        .map(|list| list
+                            .iter()
+                            .filter_map(|p| p["nama_paket"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "))
+                        .unwrap_or_default(),
+                )
+                .to_lowercase();
+                if !hay.contains(&needle) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    counts["perlu_dilengkapi"] = json!(gap_filtered.len());
+
+    if status == Some("perlu_dilengkapi") {
+        // Baris gap berbentuk addendum supaya tabel FE satu bentuk.
+        let mut rows: Vec<Value> = gap_filtered
+            .iter()
+            .map(|v| {
+                json!({
+                    "id": Value::Null,
+                    "register_id": v["register_id"],
+                    "kontrak_id": v["kontrak_id"],
+                    "addendum_ke": v["addendum_count"].as_i64().unwrap_or(0) + 1,
+                    "nomor_addendum": v["nomor_register"],
+                    "tanggal_addendum": v["tanggal_register"],
+                    "jenis_addendum": Value::Null,
+                    "alasan": v["description"],
+                    "alasan_penolakan": Value::Null,
+                    "nilai_kontrak_sebelum": Value::Null,
+                    "nilai_kontrak_sesudah": v["nilai"],
+                    "status": "perlu_dilengkapi",
+                    "kelengkapan_override": false,
+                    "can_submit": false,
+                    "can_edit": false,
+                    "can_process": false,
+                    "can_approve": false,
+                    "can_reject": false,
+                    "kontrak": {
+                        "id": v["kontrak_id"],
+                        "pekerjaan": v["pekerjaan"],
+                        "pekerjaans": v["pekerjaans"],
+                        "penyedia": v["penyedia"],
+                    },
+                    "pengawas": v["pengawas"],
+                    "attachments": [],
+                    "items": [],
+                })
+            })
+            .collect();
+        let sort = query.get("sort").map(|s| s.as_str()).unwrap_or("");
+        if sort == "tanggal_asc" {
+            rows.reverse();
+        }
+        let total = rows.len() as u64;
+        let start = ((page - 1) * per_page) as usize;
+        let data: Vec<Value> = rows
+            .into_iter()
+            .skip(start)
+            .take(per_page as usize)
+            .collect();
+        let mut body = pagination::paginate_with_query(
+            data,
+            total,
+            pagination::PageParams { page, per_page },
+            &base,
+            "",
+        );
+        body["counts"] = counts;
+        return Ok(Json(body).into_response());
+    }
+
+    let mut sql = format!("{}{shared}", kontrak::SELECT_ADDENDUM);
+    let mut all_binds = binds.clone();
+    if let Some(status) = status {
+        sql.push_str(" AND status = ?");
+        all_binds.push(status.to_string());
+    }
     let count_sql = sql.replacen(
         kontrak::SELECT_ADDENDUM,
         "SELECT COUNT(*) FROM tbl_kontrak_addendums",
         1,
     );
     let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
-    for b in &binds {
+    for b in &all_binds {
         cq = cq.bind(b);
     }
     let total = cq.fetch_one(&state.pool).await.map_err(internal)?;
 
-    let page = page_of(&query);
-    sql.push_str(" ORDER BY tanggal_addendum DESC, created_at DESC, id DESC LIMIT ? OFFSET ?");
+    let order = match query.get("sort").map(|s| s.as_str()) {
+        Some("tanggal_asc") => "tanggal_addendum ASC, created_at ASC, id ASC",
+        Some("nilai_desc") => "nilai_kontrak_sesudah DESC, id DESC",
+        Some("nilai_asc") => "nilai_kontrak_sesudah ASC, id ASC",
+        _ => "tanggal_addendum DESC, created_at DESC, id DESC",
+    };
+    sql.push_str(&format!(" ORDER BY {order} LIMIT ? OFFSET ?"));
     let mut q = sqlx::query(&sql);
-    for b in &binds {
+    for b in &all_binds {
         q = q.bind(b);
     }
     let rows = q
-        .bind(PER_PAGE as i64)
-        .bind(((page - 1) * PER_PAGE) as i64)
+        .bind(per_page as i64)
+        .bind(((page - 1) * per_page) as i64)
         .fetch_all(&state.pool)
         .await
         .map_err(internal)?;
@@ -1061,25 +1528,20 @@ pub async fn all(
                     people: true,
                     kontrak: true,
                 },
+                Some(&a),
             )
             .await?,
         );
     }
-    let base = format!(
-        "{}/api/kontrak-addendums",
-        state.app_url.trim_end_matches('/')
-    );
-    Ok(Json(pagination::paginate_with_query(
+    let mut body = pagination::paginate_with_query(
         data,
         total as u64,
-        pagination::PageParams {
-            page,
-            per_page: PER_PAGE,
-        },
+        pagination::PageParams { page, per_page },
         &base,
         "",
-    ))
-    .into_response())
+    );
+    body["counts"] = counts;
+    Ok(Json(body).into_response())
 }
 
 fn page_of(query: &HashMap<String, String>) -> u64 {
@@ -1101,7 +1563,7 @@ pub async fn show(
     let row = find_addendum(&state.pool, id).await?;
     let k = find_kontrak(&state.pool, row.kontrak_id).await?;
     authorize_view_kontrak(&state, &a, &k).await?;
-    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, people: true, kontrak: true }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, people: true, kontrak: true }, Some(&a)).await? })).into_response())
 }
 
 /// `GET /api/kontrak/{id}/addendums`: semua addendum kontrak, urut `addendum_ke`.
@@ -1135,6 +1597,7 @@ pub async fn index(
                     people: true,
                     kontrak: false,
                 },
+                Some(&a),
             )
             .await?,
         );
@@ -1202,7 +1665,7 @@ pub async fn generate_numbers(
             foto::add(
                 &mut errs,
                 "tanggal",
-                "The tanggal field is required.".into(),
+                "Tanggal wajib diisi.".into(),
             );
             None
         }
@@ -1210,7 +1673,7 @@ pub async fn generate_numbers(
             foto::add(
                 &mut errs,
                 "tanggal",
-                "The tanggal field must be a valid date.".into(),
+                "Tanggal harus tanggal yang valid.".into(),
             );
             None
         }),
@@ -1220,7 +1683,7 @@ pub async fn generate_numbers(
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
     }) {
         None => {
-            foto::add(&mut errs, "count", "The count field is required.".into());
+            foto::add(&mut errs, "count", "Jumlah nomor wajib diisi.".into());
             None
         }
         Some(n) if (1..=20).contains(&n) => Some(n),
@@ -1228,13 +1691,13 @@ pub async fn generate_numbers(
             foto::add(
                 &mut errs,
                 "count",
-                "The count field must be between 1 and 20.".into(),
+                "Jumlah nomor harus antara 1 dan 20.".into(),
             );
             None
         }
     };
     if !errs.is_empty() {
-        return Err(ApiError::validation("The given data was invalid.", errs));
+        return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
     }
     let (Some(date), Some(count)) = (tanggal_date, count) else {
         return Err(internal("validasi generate nomor tidak lengkap"));
@@ -1343,7 +1806,7 @@ pub async fn store(
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
     let k = find_kontrak(&state.pool, id).await?;
     authorize_create(&state, &a, &k).await?;
-    let input = validate_addendum(&state.pool, &body, id, None).await?;
+    let input = validate_addendum(&state.pool, &body, &k, None).await?;
 
     let url = format!(
         "{}/api/kontrak-addendums",
@@ -1372,7 +1835,21 @@ pub async fn store(
     .bind(a.user_id)
     .execute(&mut *tx)
     .await
-    .map_err(internal)?;
+    .map_err(|e| {
+        // Tabrakan unik (kontrak_id, addendum_ke) dari store ganda bersamaan
+        // adalah error validasi 422, bukan 500.
+        if matches!(&e, sqlx::Error::Database(d) if d.code().as_deref() == Some("1062")) {
+            let mut errs = BTreeMap::new();
+            foto::add(
+                &mut errs,
+                "addendum_ke",
+                "Addendum ke tersebut sudah ada untuk kontrak ini.".into(),
+            );
+            ApiError::validation("Data yang dikirim tidak valid.", errs)
+        } else {
+            internal(e)
+        }
+    })?;
     let new_id = res.last_insert_id() as i64;
     let row = kontrak::map_addendum(
         &sqlx::query(&format!("{} WHERE id = ?", kontrak::SELECT_ADDENDUM))
@@ -1408,6 +1885,7 @@ pub async fn store(
             items: true,
             ..Default::default()
         },
+        Some(&a),
     )
     .await?;
     Ok((StatusCode::CREATED, Json(json!({ "data": out }))).into_response())
@@ -1426,23 +1904,39 @@ pub async fn update(
     let k = find_kontrak(&state.pool, current.kontrak_id).await?;
     authorize_create(&state, &a, &k).await?;
     ensure_editable(&current)?;
-    let input = validate_addendum(&state.pool, &body, current.kontrak_id, Some(&current)).await?;
+    let input = validate_addendum(&state.pool, &body, &k, Some(&current)).await?;
 
     let url = format!(
         "{}/api/kontrak-addendums/{id}",
         state.app_url.trim_end_matches('/')
     );
     let before = attributes(&current);
+    // `attachment_nomors` hanya ditulis bila `attachment_nomor` dikirim;
+    // PATCH tanpa field itu mempertahankan nomor lampiran yang ada.
+    let attachment_dikirim = body.get("attachment_nomor").is_some();
     let attachment = build_attachment_nomors(&body).map(|v| v.to_string());
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    // Kolom yang dikirim saja; `attachment_nomors` selalu ditulis (null bila tidak ada).
+    // Kunci baris dan cek ulang status di dalam transaksi (guard atomik
+    // terhadap transisi bersamaan, mis. submit saat edit berjalan).
+    let terkunci = find_addendum_tx_for_update(&mut tx, id).await?;
+    ensure_editable(&terkunci)?;
     let mut sets: Vec<&str> = vec![
         "addendum_ke = ?",
         "tanggal_addendum = ?",
         "jenis_addendum = ?",
-        "attachment_nomors = ?",
     ];
+    if attachment_dikirim {
+        sets.push("attachment_nomors = ?");
+    }
+    // Mengedit addendum ditolak mengembalikannya ke draft dan membersihkan
+    // alasan penolakan, supaya alur Ajukan ulang bersih.
+    if terkunci.status == "ditolak" {
+        sets.push("status = 'draft'");
+        sets.push("alasan_penolakan = NULL");
+        sets.push("approved_by = NULL");
+        sets.push("approved_at = NULL");
+    }
     if input.nomor_addendum.is_some() {
         sets.push("nomor_addendum = ?");
     }
@@ -1471,8 +1965,10 @@ pub async fn update(
     let mut q = sqlx::query(&sql)
         .bind(input.addendum_ke)
         .bind(input.tanggal_addendum)
-        .bind(&input.jenis_addendum)
-        .bind(attachment);
+        .bind(&input.jenis_addendum);
+    if attachment_dikirim {
+        q = q.bind(attachment);
+    }
     if let Some(v) = &input.nomor_addendum {
         q = q.bind(v.clone());
     }
@@ -1494,7 +1990,19 @@ pub async fn update(
     if let Some(v) = input.tgl_selesai_sesudah {
         q = q.bind(v);
     }
-    q.bind(id).execute(&mut *tx).await.map_err(internal)?;
+    q.bind(id).execute(&mut *tx).await.map_err(|e| {
+        if matches!(&e, sqlx::Error::Database(d) if d.code().as_deref() == Some("1062")) {
+            let mut errs = BTreeMap::new();
+            foto::add(
+                &mut errs,
+                "addendum_ke",
+                "Addendum ke tersebut sudah ada untuk kontrak ini.".into(),
+            );
+            ApiError::validation("Data yang dikirim tidak valid.", errs)
+        } else {
+            internal(e)
+        }
+    })?;
 
     let after = find_addendum_tx(&mut tx, id).await?;
     link_register(&mut tx, &after).await?;
@@ -1527,7 +2035,7 @@ pub async fn update(
     tx.commit().await.map_err(internal)?;
 
     let row = find_addendum(&state.pool, id).await?;
-    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
 
 async fn find_addendum_tx(
@@ -1544,7 +2052,24 @@ async fn find_addendum_tx(
     kontrak::map_addendum(&row).map_err(internal)
 }
 
+/// Seperti `find_addendum_tx`, tetapi mengunci baris (`FOR UPDATE`) supaya
+/// cek status + tulis dalam satu transaksi atomik terhadap transisi lain.
+async fn find_addendum_tx_for_update(
+    tx: &mut Transaction<'_, MySql>,
+    id: i64,
+) -> Result<kontrak::AddendumRow, ApiError> {
+    let sql = format!("{} WHERE id = ? FOR UPDATE", kontrak::SELECT_ADDENDUM);
+    let row = sqlx::query(&sql)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(internal)?
+        .ok_or_else(ApiError::not_found)?;
+    kontrak::map_addendum(&row).map_err(internal)
+}
+
 /// `DELETE /api/kontrak-addendums/{id}`: hapus addendum beserta item dan lampirannya.
+/// Hanya draft/ditolak; yang diajukan/diproses/disetujui terkunci.
 pub async fn destroy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1562,6 +2087,8 @@ pub async fn destroy(
         state.app_url.trim_end_matches('/')
     );
     let mut tx = state.pool.begin().await.map_err(internal)?;
+    let terkunci = find_addendum_tx_for_update(&mut tx, id).await?;
+    ensure_editable(&terkunci)?;
     sqlx::query("DELETE FROM tbl_kontrak_addendum_items WHERE addendum_id = ?")
         .bind(id)
         .execute(&mut *tx)
@@ -1589,13 +2116,19 @@ pub async fn destroy(
     Ok(Json(json!({ "message": "Addendum kontrak berhasil dihapus" })).into_response())
 }
 
-/// Ubah status dan catat audit `updated`. Dipakai aksi alur persetujuan.
+/// Ubah status secara atomik: `UPDATE ... WHERE status IN (...)` dan cek
+/// rows_affected, supaya transisi bersamaan (approve vs reject) tidak saling
+/// menimpa — yang kalah menerima 422. Audit `updated` dicatat dalam transaksi
+/// yang sama. `extra_sets`/`binds` untuk kolom tambahan (mis. alasan_penolakan).
+#[allow(clippy::too_many_arguments)]
 async fn set_status(
     state: &AppState,
     headers: &HeaderMap,
     actor_id: u64,
     row: &kontrak::AddendumRow,
-    sql: &str,
+    status_baru: &str,
+    dari: &[&str],
+    extra_sets: &str,
     binds: Vec<Option<String>>,
     approve_stamp: bool,
 ) -> Result<kontrak::AddendumRow, ApiError> {
@@ -1605,15 +2138,34 @@ async fn set_status(
         row.id
     );
     let before = attributes(row);
+    let placeholders = vec!["?"; dari.len()].join(", ");
+    let stamp = if approve_stamp {
+        ", approved_by = ?, approved_at = NOW()"
+    } else {
+        ", approved_by = NULL, approved_at = NULL"
+    };
+    let sql = format!(
+        "UPDATE tbl_kontrak_addendums SET status = ?, updated_at = NOW(){stamp}{extra_sets} \
+         WHERE id = ? AND status IN ({placeholders})"
+    );
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    let mut q = sqlx::query(sql);
-    for b in binds {
-        q = q.bind(b);
-    }
+    let mut q = sqlx::query(&sql).bind(status_baru);
     if approve_stamp {
         q = q.bind(actor_id);
     }
-    q.bind(row.id).execute(&mut *tx).await.map_err(internal)?;
+    for b in binds {
+        q = q.bind(b);
+    }
+    q = q.bind(row.id);
+    for d in dari {
+        q = q.bind(*d);
+    }
+    let hasil = q.execute(&mut *tx).await.map_err(internal)?;
+    if hasil.rows_affected() == 0 {
+        return Err(unprocessable(
+            "Status addendum sudah berubah oleh aksi lain; muat ulang halaman lalu coba lagi",
+        ));
+    }
     let after = find_addendum_tx(&mut tx, row.id).await?;
     if let Some((old, new)) = dirty(&before, &attributes(&after)) {
         audit(
@@ -1633,6 +2185,8 @@ async fn set_status(
 }
 
 /// `POST /api/kontrak-addendums/{id}/submit`: draft atau ditolak menjadi diajukan.
+/// Wajib bernomor, lampiran wajib lengkap (atau override admin), dan rantai
+/// nilai sebelum sama dengan nilai berjalan.
 pub async fn submit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1648,17 +2202,31 @@ pub async fn submit(
             "Addendum hanya bisa diajukan dari status draft atau ditolak",
         ));
     }
+    ensure_lengkap(&state.pool, &row, None).await?;
+    if let Some(pesan) = cek_rantai_nilai(
+        &state.pool,
+        &k,
+        row.addendum_ke,
+        row.nilai_kontrak_sebelum,
+        row.id,
+    )
+    .await?
+    {
+        return Err(unprocessable(pesan));
+    }
     let after = set_status(
         &state,
         &headers,
         a.user_id,
         &row,
-        "UPDATE tbl_kontrak_addendums SET status = 'diajukan', approved_by = NULL, approved_at = NULL, updated_at = NOW() WHERE id = ?",
+        "diajukan",
+        &["draft", "ditolak"],
+        ", alasan_penolakan = NULL",
         vec![],
         false,
     )
     .await?;
-    Ok(Json(json!({ "data": resource(&state, &after, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &after, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
 
 /// Nomor dan tanggal dokumen untuk register (`dokumen`).
@@ -1702,7 +2270,9 @@ async fn dokumen_from_attachments(
     Ok(out)
 }
 
-/// `POST /api/kontrak-addendums/{id}/process`: admin menetapkan nomor dan mencatat dokumen ke register.
+/// `POST /api/kontrak-addendums/{id}/process`: admin mulai memproses addendum
+/// diajukan menjadi `diproses`, menetapkan nomor (boleh dikosongkan bila sudah
+/// ada) dan membentuk register lampiran. Persetujuan tetap langkah terpisah.
 pub async fn process(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1720,25 +2290,28 @@ pub async fn process(
     }
 
     let mut errs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Nomor boleh tidak dikirim bila addendum sudah bernomor sejak diajukan.
     let nomor_addendum = match body.get("nomor_addendum").and_then(text_value) {
         Some(n) if n.chars().count() <= 100 => Some(n),
         Some(_) => {
             foto::add(
                 &mut errs,
                 "nomor_addendum",
-                "The nomor addendum field must not be greater than 100 characters.".into(),
+                "Nomor addendum maksimal 100 karakter.".into(),
             );
             None
         }
-        None => {
+        None => row.nomor_addendum.clone(),
+    };
+    if let Some(n) = nomor_addendum.as_deref().filter(|n| !n.trim().is_empty()) {
+        if nomor_taken(&state.pool, n, row.kontrak_id, row.id).await? {
             foto::add(
                 &mut errs,
                 "nomor_addendum",
-                "The nomor addendum field is required.".into(),
+                "Nomor addendum sudah dipakai addendum atau register dokumen lain.".into(),
             );
-            None
         }
-    };
+    }
 
     // `dokumen` nullable array: bila tidak dikirim, pakai lampiran yang diupload.
     let mut dokumen: Vec<Dokumen> = Vec::new();
@@ -1751,7 +2324,7 @@ pub async fn process(
                     foto::add(
                         &mut errs,
                         &format!("dokumen.{i}.type"),
-                        format!("The dokumen.{i}.type field is required."),
+                        format!("Tipe dokumen ke-{} wajib diisi.", i + 1),
                     );
                 }
                 let nomor = d.get("nomor").and_then(text_value);
@@ -1759,9 +2332,7 @@ pub async fn process(
                     foto::add(
                         &mut errs,
                         &format!("dokumen.{i}.nomor"),
-                        format!(
-                            "The dokumen.{i}.nomor field must not be greater than 255 characters."
-                        ),
+                        format!("Nomor dokumen ke-{} maksimal 255 karakter.", i + 1),
                     );
                 }
                 let tanggal = d.get("tanggal").and_then(text_value);
@@ -1770,7 +2341,7 @@ pub async fn process(
                         foto::add(
                             &mut errs,
                             &format!("dokumen.{i}.tanggal"),
-                            format!("The dokumen.{i}.tanggal field must be a valid date."),
+                            format!("Tanggal dokumen ke-{} harus tanggal yang valid.", i + 1),
                         );
                     }
                 }
@@ -1784,14 +2355,15 @@ pub async fn process(
             foto::add(
                 &mut errs,
                 "dokumen",
-                "The dokumen field must be an array.".into(),
+                "Dokumen harus berupa daftar.".into(),
             );
             None
         }
     };
     if !errs.is_empty() {
-        return Err(ApiError::validation("The given data was invalid.", errs));
+        return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
     }
+    ensure_lengkap(&state.pool, &row, nomor_addendum.as_deref()).await?;
     if from_body.is_none() {
         dokumen = dokumen_from_attachments(&state.pool, id).await?;
     }
@@ -1812,15 +2384,19 @@ pub async fn process(
     );
     let before = attributes(&row);
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    sqlx::query(
-        "UPDATE tbl_kontrak_addendums SET nomor_addendum = ?, status = 'disetujui', approved_by = ?, approved_at = NOW(), updated_at = NOW() WHERE id = ?",
+    let hasil = sqlx::query(
+        "UPDATE tbl_kontrak_addendums SET nomor_addendum = ?, status = 'diproses', approved_by = NULL, approved_at = NULL, updated_at = NOW() WHERE id = ? AND status = 'diajukan'",
     )
     .bind(&nomor_addendum)
-    .bind(a.user_id)
     .bind(id)
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
+    if hasil.rows_affected() == 0 {
+        return Err(unprocessable(
+            "Status addendum sudah berubah oleh aksi lain; muat ulang halaman lalu coba lagi",
+        ));
+    }
     let after = find_addendum_tx(&mut tx, id).await?;
     link_register(&mut tx, &after).await?;
     if after.nomor_addendum != row.nomor_addendum {
@@ -1922,10 +2498,11 @@ pub async fn process(
     tx.commit().await.map_err(internal)?;
 
     let row = find_addendum(&state.pool, id).await?;
-    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
 
-/// `POST /api/kontrak-addendums/{id}/approve`: admin menyetujui dari draft, diajukan, atau diproses.
+/// `POST /api/kontrak-addendums/{id}/approve`: admin menyetujui dari `diproses`
+/// saja (alur Ajukan -> Proses -> Setujui, tanpa jalan pintas dari draft/diajukan).
 pub async fn approve(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1936,9 +2513,9 @@ pub async fn approve(
     authorize_admin(&a)?;
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
     let row = find_addendum(&state.pool, id).await?;
-    if !["diajukan", "draft", "diproses"].contains(&row.status.as_str()) {
+    if row.status != "diproses" {
         return Err(unprocessable(
-            "Hanya addendum yang sudah diajukan atau draft yang bisa disetujui",
+            "Hanya addendum yang sedang diproses yang bisa disetujui; ajukan lalu proses terlebih dahulu",
         ));
     }
     let mut errs: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1947,16 +2524,26 @@ pub async fn approve(
         foto::add(
             &mut errs,
             "nomor_addendum",
-            "The nomor addendum field must not be greater than 100 characters.".into(),
+            "Nomor addendum maksimal 100 karakter.".into(),
         );
     }
-    if !errs.is_empty() {
-        return Err(ApiError::validation("The given data was invalid.", errs));
-    }
-    // `$validated['nomor_addendum'] ?: $existing`: kosong atau "0" memakai nomor yang ada.
+    // Kosong atau "0" memakai nomor yang ada.
     let nomor = input
         .filter(|n| n != "0")
         .or_else(|| row.nomor_addendum.clone());
+    if let Some(n) = nomor.as_deref().filter(|n| !n.trim().is_empty()) {
+        if nomor_taken(&state.pool, n, row.kontrak_id, row.id).await? {
+            foto::add(
+                &mut errs,
+                "nomor_addendum",
+                "Nomor addendum sudah dipakai addendum atau register dokumen lain.".into(),
+            );
+        }
+    }
+    if !errs.is_empty() {
+        return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
+    }
+    ensure_lengkap(&state.pool, &row, nomor.as_deref()).await?;
 
     let url = format!(
         "{}/api/kontrak-addendums/{id}",
@@ -1964,8 +2551,8 @@ pub async fn approve(
     );
     let before = attributes(&row);
     let mut tx = state.pool.begin().await.map_err(internal)?;
-    sqlx::query(
-        "UPDATE tbl_kontrak_addendums SET nomor_addendum = ?, status = 'disetujui', approved_by = ?, approved_at = NOW(), updated_at = NOW() WHERE id = ?",
+    let hasil = sqlx::query(
+        "UPDATE tbl_kontrak_addendums SET nomor_addendum = ?, status = 'disetujui', alasan_penolakan = NULL, approved_by = ?, approved_at = NOW(), updated_at = NOW() WHERE id = ? AND status = 'diproses'",
     )
     .bind(nomor)
     .bind(a.user_id)
@@ -1973,6 +2560,11 @@ pub async fn approve(
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
+    if hasil.rows_affected() == 0 {
+        return Err(unprocessable(
+            "Status addendum sudah berubah oleh aksi lain; muat ulang halaman lalu coba lagi",
+        ));
+    }
     let after = find_addendum_tx(&mut tx, id).await?;
     link_register(&mut tx, &after).await?;
     if after.nomor_addendum != row.nomor_addendum {
@@ -1994,7 +2586,7 @@ pub async fn approve(
     tx.commit().await.map_err(internal)?;
 
     let row = find_addendum(&state.pool, id).await?;
-    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
 
 /// `POST /api/kontrak-addendums/{id}/override-kelengkapan`: atur `kelengkapan_override`.
@@ -2013,15 +2605,17 @@ pub async fn override_kelengkapan(
             "Addendum yang sudah disetujui tidak bisa diubah kelengkapannya",
         ));
     }
+    // Hanya admin (authorize_admin di atas) yang bisa mengatur override, dan
+    // perubahan tercatat audit lewat dirty() di bawah.
     let value = match body.get("kelengkapan_override") {
         None | Some(Value::Null) => {
             let mut errs = BTreeMap::new();
             foto::add(
                 &mut errs,
                 "kelengkapan_override",
-                "The kelengkapan override field is required.".into(),
+                "Nilai override kelengkapan wajib diisi.".into(),
             );
-            return Err(ApiError::validation("The given data was invalid.", errs));
+            return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
         }
         Some(v) => match v {
             Value::Bool(b) => *b,
@@ -2035,9 +2629,9 @@ pub async fn override_kelengkapan(
                 foto::add(
                     &mut errs,
                     "kelengkapan_override",
-                    "The kelengkapan override field must be true or false.".into(),
+                    "Nilai override kelengkapan harus true atau false.".into(),
                 );
-                return Err(ApiError::validation("The given data was invalid.", errs));
+                return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
             }
         },
     };
@@ -2069,14 +2663,17 @@ pub async fn override_kelengkapan(
         .await?;
     }
     tx.commit().await.map_err(internal)?;
-    Ok(Json(json!({ "data": resource(&state, &after, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &after, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
 
-/// `POST /api/kontrak-addendums/{id}/reject`: admin menolak dari diajukan atau diproses.
+/// `POST /api/kontrak-addendums/{id}/reject`: admin menolak dari diajukan
+/// atau diproses. Body JSON `{"alasan_penolakan": "..."}` wajib non-kosong
+/// dan tersimpan di kolom `alasan_penolakan` (kunci `alasan` juga diterima).
 pub async fn reject(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    body: Option<Json<Value>>,
 ) -> Result<Response, ApiError> {
     let a = actor(&state, &headers).await?;
     authorize_admin(&a)?;
@@ -2084,20 +2681,45 @@ pub async fn reject(
     let row = find_addendum(&state.pool, id).await?;
     if row.status != "diajukan" && row.status != "diproses" {
         return Err(unprocessable(
-            "Hanya addendum yang sudah diajukan yang bisa ditolak",
+            "Hanya addendum yang sudah diajukan atau sedang diproses yang bisa ditolak",
         ));
+    }
+    let body = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let alasan = body
+        .get("alasan_penolakan")
+        .and_then(text_value)
+        .or_else(|| body.get("alasan").and_then(text_value));
+    let Some(alasan) = alasan.filter(|t| !t.trim().is_empty()) else {
+        let mut errs = BTreeMap::new();
+        foto::add(
+            &mut errs,
+            "alasan_penolakan",
+            "Alasan penolakan wajib diisi.".into(),
+        );
+        return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
+    };
+    if alasan.chars().count() > 1000 {
+        let mut errs = BTreeMap::new();
+        foto::add(
+            &mut errs,
+            "alasan_penolakan",
+            "Alasan penolakan maksimal 1000 karakter.".into(),
+        );
+        return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
     }
     let after = set_status(
         &state,
         &headers,
         a.user_id,
         &row,
-        "UPDATE tbl_kontrak_addendums SET status = 'ditolak', approved_by = ?, approved_at = NOW(), updated_at = NOW() WHERE id = ?",
-        vec![],
+        "ditolak",
+        &["diajukan", "diproses"],
+        ", alasan_penolakan = ?",
+        vec![Some(alasan)],
         true,
     )
     .await?;
-    Ok(Json(json!({ "data": resource(&state, &after, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &after, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
 
 /// Ganti `custom_properties` sebuah media dengan `props` (gabungan kunci).
@@ -2178,9 +2800,9 @@ pub async fn update_attachment_numbers(
             foto::add(
                 &mut errs,
                 "numbers",
-                "The numbers field is required.".into(),
+                "Nomor lampiran wajib diisi.".into(),
             );
-            return Err(ApiError::validation("The given data was invalid.", errs));
+            return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
         }
     };
 
@@ -2197,6 +2819,8 @@ pub async fn update_attachment_numbers(
         .unwrap_or_default();
 
     let mut tx = state.pool.begin().await.map_err(internal)?;
+    let terkunci = find_addendum_tx_for_update(&mut tx, id).await?;
+    ensure_editable(&terkunci)?;
     for (ty, entry) in &numbers {
         if label_of(ty).is_none() {
             continue;
@@ -2270,7 +2894,7 @@ pub async fn update_attachment_numbers(
     tx.commit().await.map_err(internal)?;
 
     let row = find_addendum(&state.pool, id).await?;
-    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
 
 /// `POST /api/kontrak-addendums/{id}/upload`: unggah lampiran untuk satu tipe (mengganti yang lama).
@@ -2285,6 +2909,8 @@ pub async fn upload(
     let row = find_addendum(&state.pool, id).await?;
     let k = find_kontrak(&state.pool, row.kontrak_id).await?;
     authorize_submit(&state, &a, &k).await?;
+    // Lampiran addendum diajukan/diproses/disetujui tidak bisa diganti.
+    ensure_editable(&row)?;
 
     let form = foto::read_form(multipart).await?;
     let mut errs: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -2295,11 +2921,11 @@ pub async fn upload(
         .flatten()
         .filter(|s| !s.is_empty());
     if ty.is_none() {
-        foto::add(&mut errs, "type", "The type field is required.".into());
+        foto::add(&mut errs, "type", "Tipe lampiran wajib diisi.".into());
     }
     let file = form.file.as_ref();
     match file {
-        None => foto::add(&mut errs, "file", "The file field is required.".into()),
+        None => foto::add(&mut errs, "file", "Berkas lampiran wajib diisi.".into()),
         Some(f) => {
             let ext = f
                 .original_name
@@ -2312,7 +2938,7 @@ pub async fn upload(
                     &mut errs,
                     "file",
                     format!(
-                        "The file field must be a file of type: {}.",
+                        "Berkas harus bertipe: {}.",
                         UPLOAD_EXT.join(", ")
                     ),
                 );
@@ -2321,7 +2947,7 @@ pub async fn upload(
                 foto::add(
                     &mut errs,
                     "file",
-                    format!("The file field must not be greater than {UPLOAD_MAX_KB} kilobytes."),
+                    format!("Ukuran berkas maksimal {UPLOAD_MAX_KB} KB."),
                 );
             }
         }
@@ -2336,7 +2962,7 @@ pub async fn upload(
         foto::add(
             &mut errs,
             "nomor",
-            "The nomor field must not be greater than 255 characters.".into(),
+            "Nomor lampiran maksimal 255 karakter.".into(),
         );
     }
     let tanggal_in = form
@@ -2350,12 +2976,12 @@ pub async fn upload(
             foto::add(
                 &mut errs,
                 "tanggal",
-                "The tanggal field must be a valid date.".into(),
+                "Tanggal harus tanggal yang valid.".into(),
             );
         }
     }
     if !errs.is_empty() {
-        return Err(ApiError::validation("The given data was invalid.", errs));
+        return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
     }
     let (Some(ty), Some(file)) = (ty, file) else {
         return Err(internal("validasi upload tidak lengkap"));
@@ -2385,7 +3011,6 @@ pub async fn upload(
             .map_err(internal)?;
         old_dirs.push(media::media_dir(media_id as u64));
     }
-    // Upload media tidak mengubah atribut model, jadi tidak ada audit (sama dengan Laravel).
     let stored = media::attach(&mut tx, MODEL, id as u64, COLLECTION, file, mime, false).await?;
     let props = Map::from_iter([
         ("type".to_string(), json!(ty)),
@@ -2397,6 +3022,25 @@ pub async fn upload(
         media::remove_dirs(std::slice::from_ref(&stored.dir)).await;
         return Err(e);
     }
+    // Audit penggantian lampiran: tipe, nomor lama/baru, dan nama berkas.
+    {
+        let mut old = Map::new();
+        old.insert("lampiran_type".into(), json!(ty));
+        old.insert("lampiran_nomor".into(), prev.get("nomor").cloned().unwrap_or(Value::Null));
+        let mut new = Map::new();
+        new.insert("lampiran_type".into(), json!(ty));
+        new.insert("lampiran_nomor".into(), json!(nomor));
+        new.insert("lampiran_tanggal".into(), json!(tanggal));
+        new.insert("lampiran_file".into(), json!(file.original_name));
+        let url = format!(
+            "{}/api/kontrak-addendums/{id}/upload",
+            state.app_url.trim_end_matches('/')
+        );
+        if let Err(e) = audit(&mut tx, &headers, a.user_id, "updated", id, Some(old), Some(new), &url).await {
+            media::remove_dirs(std::slice::from_ref(&stored.dir)).await;
+            return Err(e);
+        }
+    }
     if let Err(e) = tx.commit().await {
         media::remove_dirs(std::slice::from_ref(&stored.dir)).await;
         return Err(internal(e));
@@ -2404,5 +3048,5 @@ pub async fn upload(
     media::remove_dirs(&old_dirs).await;
 
     let row = find_addendum(&state.pool, id).await?;
-    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }).await? })).into_response())
+    Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
 }
