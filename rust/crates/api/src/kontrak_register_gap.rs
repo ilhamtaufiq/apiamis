@@ -1,8 +1,14 @@
 //! Celah register addendum: register dokumen bertipe ADD/Addendum yang belum punya addendum.
 //!
-//! Mengikuti `KontrakAddendumRegisterGapService::findGaps` dan `findGapsForKontrak`.
-//! `notify-pengawas` tidak dipindah: ia mengirim email lewat SMTP dari `app_settings`, dan
-//! Rust belum punya mailer. Rute itu tetap di Laravel.
+//! Deteksi per-register: register ADD kedua dan seterusnya pada kontrak yang
+//! sudah punya addendum tetap terdeteksi selama register itu sendiri belum
+//! tertaut addendum dan nomornya belum dipakai addendum kontrak tersebut.
+//! Register lampiran bentukan sistem (`attachment_type` terisi) bukan gap.
+//!
+//! `POST /api/kontrak-addendums/register-gaps/{register_id}/notify-pengawas`
+//! mengirim notifikasi in-app (tabel `notifications`, modul `notify`) ke user
+//! pengawas yang terassign (`user_pekerjaan`) ke pekerjaan kontrak terkait,
+//! termasuk lewat pivot `kontrak_pekerjaan`.
 
 use axum::{
     extract::{Path, State},
@@ -56,6 +62,7 @@ pub(crate) async fn gap_items(pool: &MySqlPool) -> Result<Vec<(i64, Value)>, Api
          CAST(r.kontrak_id AS SIGNED), t.code, t.name \
          FROM tbl_document_registers r LEFT JOIN tbl_document_types t ON t.id = r.type_id \
          WHERE r.type_id IN ({placeholders}) AND r.addendum_id IS NULL \
+         AND (r.attachment_type IS NULL OR r.attachment_type = '') \
          ORDER BY r.tanggal DESC, r.id DESC"
     );
     let mut q = sqlx::query(&sql);
@@ -84,14 +91,25 @@ pub(crate) async fn gap_items(pool: &MySqlPool) -> Result<Vec<(i64, Value)>, Api
         if normalize_nomor(&nomor).is_empty() {
             continue;
         }
-        // Addendum sudah dibuat (apa pun statusnya): bukan celah.
+        // Per-register: kontrak boleh sudah punya addendum lain (register
+        // ADD kedua tetap gap). Yang bukan gap hanya register yang nomornya
+        // sudah dipakai addendum kontrak ini (sudah dilengkapi, tautan lama
+        // mungkin belum tercatat).
         let addendum_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM tbl_kontrak_addendums WHERE kontrak_id = ?")
                 .bind(kontrak_id)
                 .fetch_one(pool)
                 .await
                 .map_err(internal)?;
-        if addendum_count > 0 {
+        let nomor_terpakai: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tbl_kontrak_addendums WHERE kontrak_id = ? AND nomor_addendum = ?",
+        )
+        .bind(kontrak_id)
+        .bind(&nomor)
+        .fetch_one(pool)
+        .await
+        .map_err(internal)?;
+        if nomor_terpakai > 0 {
             continue;
         }
 
@@ -252,4 +270,78 @@ pub async fn register_gaps_for_kontrak(
         .map(|(_, v)| v)
         .collect();
     Ok(Json(payload(items)).into_response())
+}
+
+
+/// `POST /api/kontrak-addendums/register-gaps/{register_id}/notify-pengawas`:
+/// admin menginstruksikan pengawas terassign melengkapi addendum dari gap ini
+/// lewat notifikasi in-app. Penerima: user ber-role pengawas/konsultan
+/// pengawas/TFL yang terassign (`user_pekerjaan`) ke pekerjaan kontrak,
+/// termasuk paket pivot konsolidasi. Tanpa penerima, 422 dengan pesan jelas.
+pub async fn notify_pengawas(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(register_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let a = actor(&state, &headers).await?;
+    authorize_admin(&a)?;
+    let register_id: i64 = register_id
+        .parse()
+        .map_err(|_| ApiError::not_found())?;
+
+    let gap = gap_items(&state.pool)
+        .await?
+        .into_iter()
+        .find(|(id, _)| *id == register_id)
+        .map(|(_, v)| v)
+        .ok_or_else(ApiError::not_found)?;
+    let kontrak_id = gap["kontrak_id"].as_i64().unwrap_or(0);
+    let nomor = gap["nomor_register"].as_str().unwrap_or("-").to_string();
+
+    let penerima: Vec<u64> = sqlx::query_scalar(
+        "SELECT DISTINCT u.id FROM users u \
+         JOIN user_pekerjaan up ON up.user_id = u.id \
+         JOIN model_has_roles mr ON mr.model_id = u.id \
+           AND mr.model_type = 'App\\\\Models\\\\User' \
+         JOIN roles r ON r.id = mr.role_id \
+           AND LOWER(r.name) IN ('pengawas', 'konsultan_pengawas', 'tfl') \
+         WHERE up.pekerjaan_id IN ( \
+           SELECT id_pekerjaan FROM tbl_kontrak WHERE id = ? AND id_pekerjaan IS NOT NULL \
+           UNION SELECT pekerjaan_id FROM kontrak_pekerjaan WHERE kontrak_id = ?) \
+         ORDER BY u.id",
+    )
+    .bind(kontrak_id)
+    .bind(kontrak_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
+    if penerima.is_empty() {
+        return Err(ApiError::new(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "Tidak ada pengawas yang terassign ke pekerjaan kontrak ini; assign pengawas terlebih dahulu",
+        ));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    crate::notify::to_users(
+        &mut tx,
+        &penerima,
+        "Lengkapi Addendum Kontrak",
+        &format!(
+            "Nomor addendum {nomor} sudah terbit di register dokumen, tetapi detail addendumnya belum dibuat. Mohon lengkapi pengajuan addendum untuk kontrak terkait."
+        ),
+        Some("/kontrak-addendums?status=perlu_dilengkapi"),
+        "warning",
+    )
+    .await
+    .map_err(internal)?;
+    tx.commit().await.map_err(internal)?;
+
+    Ok(Json(json!({
+        "message": "Instruksi melengkapi addendum terkirim ke pengawas terassign",
+        "register_id": register_id,
+        "kontrak_id": kontrak_id,
+        "notified_user_ids": penerima,
+    }))
+    .into_response())
 }

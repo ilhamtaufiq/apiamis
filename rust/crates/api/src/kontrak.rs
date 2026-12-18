@@ -21,9 +21,9 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::{
-    changes, format::iso8601_utc, format::number_like_php, foto, kegiatan, lookup::carbon_json,
-    media, pagination, pekerjaan, pekerjaan_detail, pekerjaan_rel, penomoran, penyedia,
-    require_auth, AppState,
+    access, bidang, changes, format::iso8601_utc, format::number_like_php, foto, kegiatan,
+    lookup::carbon_json, media, pagination, pekerjaan, pekerjaan_detail, pekerjaan_rel, penomoran,
+    penyedia, require_auth, AppState,
 };
 
 const MODEL_ADDENDUM: &str = "App\\Models\\KontrakAddendum";
@@ -1366,7 +1366,64 @@ pub async fn store(
     )
 }
 
-/// `GET /api/kontrak/{id}`: detail lengkap dengan addendum.
+/// Hak baca detail kontrak: role akses penuh (admin/manager/super-admin/
+/// operator) bebas; user lain hanya bila salah satu pekerjaan kontrak
+/// (utama atau pivot konsolidasi) bisa ia akses menurut aturan pekerjaan,
+/// atau berada di bidang penugasannya (arumanis+). URL langsung tidak lagi
+/// melewati gerbang bidang.
+async fn ensure_kontrak_readable(
+    state: &AppState,
+    user_id: u64,
+    row: &KontrakRow,
+) -> Result<(), ApiError> {
+    let roles = auth::login::roles_of(&state.pool, user_id)
+        .await
+        .map_err(internal)?;
+    let names: Vec<String> = roles.iter().map(|(_, n)| n.clone()).collect();
+    if pekerjaan::has_full_access(&names) {
+        return Ok(());
+    }
+    let mut ids = pekerjaan_ids(&state.pool, row.id).await?;
+    if let Some(p) = row.id_pekerjaan {
+        if !ids.contains(&p) {
+            ids.push(p);
+        }
+    }
+    for p in &ids {
+        if access::user_can_access(&state.pool, user_id, &roles, *p as u64)
+            .await
+            .map_err(internal)?
+        {
+            return Ok(());
+        }
+    }
+    let access_bidang = bidang::access_for(&state.pool, user_id).await?;
+    if !access_bidang.bidangs.is_empty() {
+        let placeholders = vec!["?"; access_bidang.bidangs.len()].join(",");
+        let sql = format!(
+            "SELECT COUNT(*) FROM tbl_pekerjaan px \
+             LEFT JOIN tbl_kegiatan kgx ON kgx.id = px.kegiatan_id \
+             WHERE (px.id = ? OR px.id IN (SELECT pekerjaan_id FROM kontrak_pekerjaan WHERE kontrak_id = ?)) \
+               AND COALESCE(px.bidang_id, kgx.bidang_id) IN ({placeholders})"
+        );
+        let mut q = sqlx::query_scalar::<_, i64>(&sql)
+            .bind(row.id_pekerjaan.unwrap_or(0))
+            .bind(row.id);
+        for b in access_bidang.ids() {
+            q = q.bind(b);
+        }
+        if q.fetch_one(&state.pool).await.map_err(internal)? > 0 {
+            return Ok(());
+        }
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "Anda tidak memiliki akses ke kontrak ini",
+    ))
+}
+
+/// `GET /api/kontrak/{id}`: detail lengkap dengan addendum, ter-scope bidang
+/// dan penugasan pekerjaan untuk non-admin (lihat `ensure_kontrak_readable`).
 pub async fn show(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1378,6 +1435,7 @@ pub async fn show(
         .await
         .map_err(internal)?
         .ok_or_else(ApiError::not_found)?;
+    ensure_kontrak_readable(&state, user.user_id, &row).await?;
     Ok(
         Json(json!({ "data": resource(&state, user.user_id, &row, true, true).await? }))
             .into_response(),

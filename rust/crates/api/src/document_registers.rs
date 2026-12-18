@@ -29,6 +29,7 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
 use crate::{
+    access, bidang,
     format::number_like_php,
     lookup::{carbon_json, document_type_json, DocumentTypeRow},
     pagination::{self, PageParams},
@@ -38,10 +39,93 @@ use crate::{
         ambil_urutan_tx, batalkan_ref_tx, catat_tx, format_nomor, kunci_dan_naikkan_counter_tx,
         sinkron_tx, tahun_anggaran_aktif, CatatError, Catatan,
     },
+    pekerjaan,
     require_auth,
     validation::Errors,
     AppState,
 };
+
+/// Scope register per user: role akses penuh bebas; user lain hanya register
+/// yang kontraknya punya pekerjaan (utama/pivot) yang bisa ia akses atau di
+/// bidang penugasannya. Mengembalikan klausa SQL + bind untuk alias `r`, atau
+/// `None` untuk akses penuh. Tanpa bidang dan tanpa penugasan, klausa
+/// menghasilkan daftar kosong (bukan membocorkan register bidang lain).
+async fn scope_clause(
+    state: &AppState,
+    user_id: u64,
+) -> Result<Option<(String, Vec<String>)>, ApiError> {
+    let roles = auth::login::roles_of(&state.pool, user_id)
+        .await
+        .map_err(internal)?;
+    let names: Vec<String> = roles.iter().map(|(_, n)| n.clone()).collect();
+    if pekerjaan::has_full_access(&names) {
+        return Ok(None);
+    }
+    let access_bidang = bidang::access_for(&state.pool, user_id).await?;
+    // Urutan bind mengikuti urutan placeholder di SQL: akses, lalu bidang.
+    let mut binds: Vec<String> = vec![user_id.to_string()];
+    let mut bidang_binds: Vec<String> = Vec::new();
+    let mut bidang_part = String::new();
+    if !access_bidang.bidangs.is_empty() {
+        let placeholders = vec!["?"; access_bidang.bidangs.len()].join(",");
+        bidang_part = format!(
+            " OR COALESCE(px.bidang_id, kgx.bidang_id) IN ({placeholders})"
+        );
+        bidang_binds.extend(access_bidang.ids().iter().map(|b| b.to_string()));
+    }
+    // Pekerjaan yang bisa diakses: penugasan langsung, atau kegiatan role
+    // user (aturan yang sama dengan access::restriction untuk role non-
+    // pengawas); pengawas murni hanya penugasan langsung.
+    let role_ids: Vec<u64> = roles.iter().map(|(id, _)| *id).collect();
+    let pengawas = names
+        .iter()
+        .any(|n| access::PENGAWAS_ROLES.contains(&n.as_str()));
+    let mut akses_part = "px.id IN (SELECT pekerjaan_id FROM user_pekerjaan WHERE user_id = ?)"
+        .to_string();
+    if !pengawas && !role_ids.is_empty() {
+        let placeholders = vec!["?"; role_ids.len()].join(",");
+        akses_part = format!(
+            "({akses_part} OR px.kegiatan_id IN (SELECT kegiatan_id FROM kegiatan_role WHERE role_id IN ({placeholders})))"
+        );
+        binds.extend(role_ids.iter().map(|r| r.to_string()));
+    }
+    binds.extend(bidang_binds);
+    let clause = format!(
+        "EXISTS (SELECT 1 FROM tbl_kontrak kx \
+         JOIN tbl_pekerjaan px ON px.id = kx.id_pekerjaan \
+            OR px.id IN (SELECT pekerjaan_id FROM kontrak_pekerjaan WHERE kontrak_id = kx.id) \
+         LEFT JOIN tbl_kegiatan kgx ON kgx.id = px.kegiatan_id \
+         WHERE kx.id = r.kontrak_id AND ({akses_part}{bidang_part}))"
+    );
+    Ok(Some((clause, binds)))
+}
+
+/// Tolak mutasi register di luar scope user (403), memakai klausa yang sama.
+async fn ensure_register_scope(
+    state: &AppState,
+    user_id: u64,
+    kontrak_id: i64,
+) -> Result<(), ApiError> {
+    let Some((clause, binds)) = scope_clause(state, user_id).await? else {
+        return Ok(());
+    };
+    // Nilai dari kontraknya langsung (registernya mungkin belum ada).
+    let sql2 = format!(
+        "SELECT COUNT(*) FROM (SELECT ? AS kontrak_id) r WHERE {clause}"
+    );
+    let mut q2 = sqlx::query_scalar::<_, i64>(&sql2).bind(kontrak_id);
+    for b in &binds {
+        q2 = q2.bind(b);
+    }
+    if q2.fetch_one(&state.pool).await.map_err(internal)? > 0 {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "Anda tidak memiliki akses ke register dokumen kontrak ini",
+        ))
+    }
+}
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -250,7 +334,7 @@ pub async fn index(
     RawQuery(raw): RawQuery,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
     // Middleware global Laravel: TrimStrings lalu ConvertEmptyStringsToNull. `$request->has()` hanya
     // mengecek kunci ada, jadi kunci dengan nilai kosong (null) tetap memfilter: `where(kolom, null)`
     // menjadi `IS NULL`, dan `search` kosong menjadi `LIKE '%%'`.
@@ -292,6 +376,10 @@ pub async fn index(
                 .into(),
         );
         binds.extend([like.clone(), like.clone(), like.clone(), like]);
+    }
+    if let Some((clause, scope_binds)) = scope_clause(&state, user.user_id).await? {
+        clauses.push(clause);
+        binds.extend(scope_binds);
     }
     let where_sql = if clauses.is_empty() {
         String::new()
@@ -441,6 +529,7 @@ pub async fn store(
     let (Some(kontrak_id), Some(type_id), Some(tanggal)) = (kontrak_id, type_id, tanggal) else {
         return Err(internal("validasi tidak lengkap"));
     };
+    ensure_register_scope(&state, user.user_id, kontrak_id).await?;
     let new = NewReg {
         created_by: user.user_id,
         kontrak_id,
@@ -698,9 +787,10 @@ pub async fn update(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
     let current = find(&state.pool, id).await?;
+    ensure_register_scope(&state, user.user_id, current.kontrak_id).await?;
     let input = parse_body(&body);
     let mut e = Errors::default();
 
@@ -845,9 +935,10 @@ pub async fn destroy(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    require_auth(&state, &headers).await?;
+    let user = require_auth(&state, &headers).await?;
     let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
     let row = find(&state.pool, id).await?;
+    ensure_register_scope(&state, user.user_id, row.kontrak_id).await?;
     let mut tx = state.pool.begin().await.map_err(internal)?;
     sqlx::query("DELETE FROM tbl_document_registers WHERE id = ?")
         .bind(row.id)

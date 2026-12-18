@@ -1031,10 +1031,18 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/kontrak-addendums/register-gaps", get(kontrak_register_gap::register_gaps))
         .route(
+            "/api/kontrak-addendums/register-gaps/{register_id}/notify-pengawas",
+            post(kontrak_register_gap::notify_pengawas),
+        )
+        .route(
             "/api/kontrak/{id}/addendum-register-gaps",
             get(kontrak_register_gap::register_gaps_for_kontrak),
         )
         .route("/api/kontrak-addendums", get(kontrak_addendum::all))
+        .route(
+            "/api/kontrak-addendums/export",
+            get(kontrak_addendum::export_rekap),
+        )
         .route(
             "/api/kontrak-addendums/{id}",
             get(kontrak_addendum::show)
