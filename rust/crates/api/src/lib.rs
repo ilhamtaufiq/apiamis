@@ -1386,6 +1386,7 @@ fn cors_layer() -> CorsLayer {
         .allow_credentials(true)
         .expose_headers([
             header::HeaderName::from_static("x-request-id"),
+            header::HeaderName::from_static("x-export-truncated"),
             header::CONTENT_DISPOSITION,
         ])
         .allow_methods(AllowMethods::list([
