@@ -337,14 +337,17 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         numbers[0].as_str().unwrap().ends_with("/III/2099"),
         "{body}"
     );
+    // Segmen bidang mengikuti bidang pekerjaan kontrak (fallback DISPERKIM),
+    // bukan lagi hardcode AMS.
+    let segmen = body["kode_bidang"].as_str().unwrap_or("DISPERKIM");
     assert_eq!(
         numbers[1],
-        json!(format!("{pekerjaan}.002/098/AMS/{TAHUN}")),
+        json!(format!("{pekerjaan}.002/098/{segmen}/{TAHUN}")),
         "{body}"
     );
     assert_eq!(
         numbers[2],
-        json!(format!("{pekerjaan}.003/098/AMS/{TAHUN}")),
+        json!(format!("{pekerjaan}.003/098/{segmen}/{TAHUN}")),
         "{body}"
     );
     let nomor1 = numbers[0].as_str().unwrap().to_string();

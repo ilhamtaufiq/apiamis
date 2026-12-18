@@ -565,6 +565,35 @@ pub(crate) async fn attachments(
 // Resource kontrak
 // ---------------------------------------------------------------------------
 
+/// Nilai dan tanggal berjalan per-field dari addendum disetujui.
+pub(crate) async fn nilai_berjalan(
+    pool: &MySqlPool,
+    row: &KontrakRow,
+) -> Result<(Option<f64>, Option<NaiveDate>), ApiError> {
+    let nilai: Option<Option<f64>> = sqlx::query_scalar(
+        "SELECT CAST(nilai_kontrak_sesudah AS DOUBLE) FROM tbl_kontrak_addendums \
+         WHERE kontrak_id = ? AND status = 'disetujui' AND nilai_kontrak_sesudah IS NOT NULL \
+         ORDER BY addendum_ke DESC, id DESC LIMIT 1",
+    )
+    .bind(row.id)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    let selesai: Option<Option<NaiveDate>> = sqlx::query_scalar(
+        "SELECT tgl_selesai_sesudah FROM tbl_kontrak_addendums \
+         WHERE kontrak_id = ? AND status = 'disetujui' AND tgl_selesai_sesudah IS NOT NULL \
+         ORDER BY addendum_ke DESC, id DESC LIMIT 1",
+    )
+    .bind(row.id)
+    .fetch_optional(pool)
+    .await
+    .map_err(internal)?;
+    Ok((
+        nilai.flatten().or(row.nilai_kontrak),
+        selesai.flatten().or(row.tgl_selesai),
+    ))
+}
+
 /// Bentuk resource kontrak.
 ///
 /// `detail = false`: `KontrakResource` (daftar). `detail = true`: `KontrakDetailResource`.
@@ -628,22 +657,17 @@ async fn resource(
     out.insert("id_penyedia".into(), json!(row.id_penyedia));
 
     let latest = latest_approved_row(pool, row.id).await?;
-    if detail {
-        // `nilaiKontrakBerjalan` dan `tglSelesaiBerjalan`: addendum disetujui terbaru, lalu nilai utama.
-        let berjalan = latest
-            .as_ref()
-            .and_then(|a| a.nilai_kontrak_sesudah)
-            .or(row.nilai_kontrak);
-        out.insert(
-            "nilai_kontrak_berjalan".into(),
-            berjalan.map_or(Value::Null, number_like_php),
-        );
-        let selesai = latest
-            .as_ref()
-            .and_then(|a| a.tgl_selesai_sesudah)
-            .or(row.tgl_selesai);
-        out.insert("tgl_selesai_berjalan".into(), json!(fmt_date(selesai)));
-    }
+    // Nilai dan tanggal berjalan diturunkan per-field (read-side, data
+    // existing tidak diubah): masing-masing dari addendum disetujui terakhir
+    // yang field-nya non-null, jatuh ke nilai kontrak utama. Addendum jenis
+    // waktu (nilai sesudah null) tidak lagi memundurkan nilai berjalan, dan
+    // sebaliknya. Tampil di detail maupun daftar kontrak.
+    let (berjalan, selesai) = nilai_berjalan(pool, row).await?;
+    out.insert(
+        "nilai_kontrak_berjalan".into(),
+        berjalan.map_or(Value::Null, number_like_php),
+    );
+    out.insert("tgl_selesai_berjalan".into(), json!(fmt_date(selesai)));
 
     // Relasi yang dimuat pada daftar, store, dan update: kegiatan, pekerjaans, penyedia.
     out.insert(
@@ -1227,6 +1251,7 @@ async fn catat_nomor_kontrak(
             pekerjaan_id: row.id_pekerjaan,
             kontrak_id: Some(row.id),
             ref_id: Some(row.id),
+            ref_type: None,
             perihal: Some(jenis.to_string()),
             tanggal_dokumen: tanggal,
             created_by: Some(user_id),

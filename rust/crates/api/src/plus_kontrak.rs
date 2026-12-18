@@ -151,7 +151,13 @@ pub async fn index(
          COALESCE(NULLIF(py.nama, ''), '-') AS penyedia, \
          CAST(COUNT(DISTINCT {paket_expr}) AS SIGNED) AS paket, \
          COALESCE(MIN(b.kode), '-') AS bidang, \
-         CAST((SELECT COUNT(*) FROM tbl_kontrak_addendums a WHERE a.kontrak_id = k.id) AS SIGNED) AS addendum \
+         CAST((SELECT COUNT(*) FROM tbl_kontrak_addendums a WHERE a.kontrak_id = k.id) AS SIGNED) AS addendum, \
+         CAST(COALESCE((SELECT a2.nilai_kontrak_sesudah FROM tbl_kontrak_addendums a2 \
+            WHERE a2.kontrak_id = k.id AND a2.status = 'disetujui' AND a2.nilai_kontrak_sesudah IS NOT NULL \
+            ORDER BY a2.addendum_ke DESC, a2.id DESC LIMIT 1), k.nilai_kontrak) AS DOUBLE) AS nilai_berjalan, \
+         COALESCE((SELECT a3.tgl_selesai_sesudah FROM tbl_kontrak_addendums a3 \
+            WHERE a3.kontrak_id = k.id AND a3.status = 'disetujui' AND a3.tgl_selesai_sesudah IS NOT NULL \
+            ORDER BY a3.addendum_ke DESC, a3.id DESC LIMIT 1), k.tgl_selesai) AS tgl_selesai_berjalan \
          FROM tbl_kontrak k \
          LEFT JOIN tbl_penyedia py ON py.id = k.id_penyedia \
          LEFT JOIN kontrak_pekerjaan kp ON kp.kontrak_id = k.id \
@@ -184,6 +190,8 @@ pub async fn index(
                 "paket": r.try_get::<i64, _>("paket").unwrap_or(0),
                 "bidang": r.try_get::<String, _>("bidang").unwrap_or_default(),
                 "addendum": r.try_get::<i64, _>("addendum").unwrap_or(0),
+                "nilai_berjalan": r.try_get::<Option<f64>, _>("nilai_berjalan").ok().flatten(),
+                "tgl_selesai_berjalan": r.try_get::<Option<NaiveDate>, _>("tgl_selesai_berjalan").ok().flatten().map(|d| d.to_string()),
             })
         })
         .collect();
