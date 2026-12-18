@@ -487,12 +487,15 @@ async fn kontrak_summary(pool: &MySqlPool, kontrak_id: i64) -> Result<Value, Api
             }
         }
     };
+    let (nilai_berjalan, tgl_berjalan) = kontrak::nilai_berjalan(pool, &k).await?;
     Ok(json!({
         "id": k.id,
         "spk": k.spk,
         "kode_paket": k.kode_paket,
         "nilai_kontrak": k.nilai_kontrak.map_or(Value::Null, number_like_php),
+        "nilai_kontrak_berjalan": nilai_berjalan.map_or(Value::Null, number_like_php),
         "tgl_selesai": fmt_date(k.tgl_selesai),
+        "tgl_selesai_berjalan": fmt_date(tgl_berjalan),
         "pekerjaan": pekerjaan_summary(pool, k.id_pekerjaan).await?,
         "pekerjaans": list,
         "penyedia": penyedia,
@@ -1256,6 +1259,7 @@ async fn catat_nomor_addendum(
         pekerjaan_id,
         kontrak_id: Some(row.kontrak_id),
         ref_id: Some(row.id),
+        ref_type: Some("addendum".to_string()),
         perihal: Some(format!("Addendum ke-{}", row.addendum_ke)),
         tanggal_dokumen: row.tanggal_addendum,
         created_by: Some(user_id),
@@ -1274,6 +1278,67 @@ async fn catat_nomor_addendum(
         }
         Err(penomoran::CatatError::Db(e)) => Err(internal(e)),
     }
+}
+
+/// Batalkan ledger nomor addendum lama saat nomor diganti/dikosongkan.
+/// Berlaku ke depan: hanya baris aktif yang tertaut ke addendum ini.
+async fn batalkan_nomor_lama(
+    tx: &mut Transaction<'_, MySql>,
+    addendum_id: i64,
+    nomor_lama: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(nomor) = nomor_lama.map(str::trim).filter(|n| !n.is_empty()) {
+        penomoran::batalkan_nomor_ref_tx(
+            tx,
+            "addendum",
+            addendum_id,
+            nomor,
+            "Nomor addendum diganti atau dikosongkan",
+        )
+        .await
+        .map_err(internal)?;
+    }
+    Ok(())
+}
+
+/// Tautkan reservasi nomor lampiran hasil generate ke addendum yang baru
+/// tersimpan: baris ledger aktif modul addendum untuk kontrak ini dengan
+/// `ref_type = addendum_lampiran:<tipe>` dan teks nomor yang sama diisi
+/// `ref_id` addendum. Nomor lampiran ketik bebas tanpa reservasi tidak
+/// dicatat manual di sini (register lampirannya tercatat saat process).
+async fn taut_reservasi_lampiran(
+    tx: &mut Transaction<'_, MySql>,
+    row: &kontrak::AddendumRow,
+) -> Result<(), ApiError> {
+    let nomors: Value = row
+        .attachment_nomors
+        .as_deref()
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null);
+    let Some(obj) = nomors.as_object() else {
+        return Ok(());
+    };
+    for (ty, entry) in obj {
+        if label_of(ty).is_none() {
+            continue;
+        }
+        let Some(nomor) = entry.get("nomor").and_then(text_value) else {
+            continue;
+        };
+        sqlx::query(
+            "UPDATE tbl_penomoran_ledger SET ref_id = ?, updated_at = NOW() \
+             WHERE modul = 'addendum' AND kontrak_id = ? AND nomor = ? \
+             AND ref_type = ? AND ref_id IS NULL AND status = 'aktif'",
+        )
+        .bind(row.id)
+        .bind(row.kontrak_id)
+        .bind(&nomor)
+        .bind(format!("addendum_lampiran:{ty}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(internal)?;
+    }
+    Ok(())
 }
 
 /// Tahun dari tanggal addendum (`substr(tanggal, 0, 4)`), atau tahun sekarang bila kosong.
@@ -1728,7 +1793,32 @@ pub async fn generate_numbers(
     // bukan pratinjau kosong. Token tahun dan akhiran pola lampiran memakai
     // tahun anggaran aktif; tanggal addendum tetap asli. Nomor pertama
     // memakai template master tipe; nomor lampiran berikutnya mempertahankan
-    // pola teks lama. Batal form membatalkan lewat ledger.
+    // pola teks lama dengan segmen kode bidang kontrak (bukan hardcode AMS).
+    // Reservasi tertaut tipe: nomor pertama `addendum`, berikutnya
+    // `addendum_lampiran:<tipe>` mengikuti urutan ATTACHMENT_TYPES, dan
+    // `ref_id` diisi saat draft tersimpan. Batal form membatalkan lewat
+    // endpoint addendum-numbers/batalkan.
+    let kode_bidang: Option<String> = sqlx::query_scalar(
+        "SELECT b.kode FROM tbl_pekerjaan p \
+         LEFT JOIN tbl_kegiatan kg ON kg.id = p.kegiatan_id \
+         JOIN bidang b ON b.id = COALESCE(p.bidang_id, kg.bidang_id) \
+         WHERE p.id = ? OR p.id IN (SELECT pekerjaan_id FROM kontrak_pekerjaan WHERE kontrak_id = ?) \
+         ORDER BY (p.id = ?) DESC, p.id LIMIT 1",
+    )
+    .bind(k.id_pekerjaan.unwrap_or(0))
+    .bind(k.id)
+    .bind(k.id_pekerjaan.unwrap_or(0))
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal)?;
+    // Fallback jelas bila bidang kontrak tidak diketahui: segmen dinas,
+    // bukan mengarang bidang tertentu.
+    let segmen_bidang = kode_bidang
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_uppercase())
+        .unwrap_or_else(|| "DISPERKIM".to_string());
     let id_pekerjaan = k.id_pekerjaan.map_or(String::new(), |v| v.to_string());
     let prefix = match k.spk.as_deref() {
         Some(spk) => spk_prefix(spk, id_pekerjaan.clone()),
@@ -1756,7 +1846,14 @@ pub async fn generate_numbers(
                 k.id_pekerjaan,
             )
         } else {
-            format!("{id_pekerjaan}.{sequence:03}/{prefix}/AMS/{year_s}")
+            format!("{id_pekerjaan}.{sequence:03}/{prefix}/{segmen_bidang}/{year_s}")
+        };
+        let ref_type = if i == 0 {
+            "addendum".to_string()
+        } else if let Some((ty, _)) = ATTACHMENT_TYPES.get((i - 1) as usize) {
+            format!("addendum_lampiran:{ty}")
+        } else {
+            "addendum_lampiran".to_string()
         };
         let catatan = penomoran::Catatan {
             tahun_anggaran: year,
@@ -1767,6 +1864,7 @@ pub async fn generate_numbers(
             pekerjaan_id: k.id_pekerjaan,
             kontrak_id: Some(k.id),
             ref_id: None,
+            ref_type: Some(ref_type),
             perihal: Some("Addendum kontrak".to_string()),
             tanggal_dokumen: Some(date),
             created_by: Some(a.user_id),
@@ -1787,6 +1885,82 @@ pub async fn generate_numbers(
         "numbers": numbers,
         "ledger_id": ledger_ids.first().copied(),
         "ledger_ids": ledger_ids,
+        "kode_bidang": segmen_bidang,
+    }))
+    .into_response())
+}
+
+/// `POST /api/kontrak/{id}/addendum-numbers/batalkan`: batalkan reservasi
+/// nomor generate yang belum tertaut addendum tersimpan (dipakai FE saat
+/// Batal form). Body `{"ledger_ids": [...]}` dan/atau `{"numbers": [...]}`.
+/// Hanya reservasi milik pemanggil (admin bebas) untuk kontrak ini, modul
+/// addendum, `ref_id` kosong, dan masih aktif yang dibatalkan; sisanya
+/// dilaporkan sebagai tidak dibatalkan, bukan error.
+pub async fn cancel_number_reservations(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Response, ApiError> {
+    let a = actor(&state, &headers).await?;
+    let id: i64 = id.parse().map_err(|_| ApiError::not_found())?;
+    let k = find_kontrak(&state.pool, id).await?;
+    authorize_create(&state, &a, &k).await?;
+
+    let ledger_ids: Vec<i64> = body
+        .get("ledger_ids")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    let numbers: Vec<String> = body
+        .get("numbers")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(|v| text_value(v)).collect())
+        .unwrap_or_default();
+    if ledger_ids.is_empty() && numbers.is_empty() {
+        let mut errs = BTreeMap::new();
+        foto::add(
+            &mut errs,
+            "ledger_ids",
+            "Sebutkan ledger_ids atau numbers reservasi yang dibatalkan.".into(),
+        );
+        return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
+    }
+
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut dibatalkan: Vec<i64> = Vec::new();
+    // Kandidat: reservasi belum tertaut untuk kontrak ini.
+    let rows = sqlx::query(
+        "SELECT CAST(id AS SIGNED), nomor, CAST(created_by AS SIGNED) FROM tbl_penomoran_ledger \
+         WHERE modul = 'addendum' AND kontrak_id = ? AND ref_id IS NULL AND status = 'aktif' FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal)?;
+    for r in &rows {
+        let ledger_id: i64 = r.try_get(0).map_err(internal)?;
+        let nomor: String = r.try_get(1).map_err(internal)?;
+        let created_by: Option<i64> = r.try_get(2).map_err(internal)?;
+        let diminta = ledger_ids.contains(&ledger_id) || numbers.iter().any(|n| n == &nomor);
+        let milik = a.is_admin() || created_by == Some(a.user_id as i64);
+        if diminta && milik {
+            sqlx::query(
+                "UPDATE tbl_penomoran_ledger SET status = 'batal', \
+                 alasan_batal = 'Reservasi nomor addendum dibatalkan sebelum draft tersimpan', \
+                 updated_at = NOW() WHERE id = ? AND status = 'aktif' AND ref_id IS NULL",
+            )
+            .bind(ledger_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+            dibatalkan.push(ledger_id);
+        }
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(Json(json!({
+        "message": "Reservasi nomor yang belum terpakai dibatalkan",
+        "cancelled_ledger_ids": dibatalkan,
     }))
     .into_response())
 }
@@ -1863,6 +2037,7 @@ pub async fn store(
     insert_items(&mut tx, new_id, input.items.as_deref().unwrap_or(&[])).await?;
 
     catat_nomor_addendum(&mut tx, &row, a.user_id).await?;
+    taut_reservasi_lampiran(&mut tx, &row).await?;
 
     audit(
         &mut tx,
@@ -2016,8 +2191,10 @@ pub async fn update(
     }
 
     if after.nomor_addendum != current.nomor_addendum {
+        batalkan_nomor_lama(&mut tx, id, current.nomor_addendum.as_deref()).await?;
         catat_nomor_addendum(&mut tx, &after, a.user_id).await?;
     }
+    taut_reservasi_lampiran(&mut tx, &after).await?;
 
     if let Some((old, new)) = dirty(&before, &attributes(&after)) {
         audit(
@@ -2089,6 +2266,41 @@ pub async fn destroy(
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let terkunci = find_addendum_tx_for_update(&mut tx, id).await?;
     ensure_editable(&terkunci)?;
+    // Ledger nomor addendum dan lampirannya dibatalkan (tidak dihapus).
+    penomoran::batalkan_ref_tx(&mut tx, "addendum", id, "Addendum dihapus")
+        .await
+        .map_err(internal)?;
+    // Register lampiran yang dibentuk sistem saat process (attachment_type
+    // terisi) dihapus beserta ledgernya supaya tidak menjadi gap palsu.
+    // Register manual user yang tertaut (attachment_type kosong, mis. gap
+    // yang dilengkapi) hanya dilepas tautannya: ia kembali menjadi gap yang
+    // sah untuk dilengkapi ulang, bukan dihapus.
+    let register_sistem: Vec<i64> = sqlx::query_scalar(
+        "SELECT CAST(id AS SIGNED) FROM tbl_document_registers \
+         WHERE addendum_id = ? AND attachment_type IS NOT NULL AND attachment_type <> ''",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(internal)?;
+    for register_id in register_sistem {
+        penomoran::batalkan_ref_tx(&mut tx, "register", register_id, "Addendum dihapus")
+            .await
+            .map_err(internal)?;
+    }
+    sqlx::query(
+        "DELETE FROM tbl_document_registers \
+         WHERE addendum_id = ? AND attachment_type IS NOT NULL AND attachment_type <> ''",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?;
+    sqlx::query("UPDATE tbl_document_registers SET addendum_id = NULL WHERE addendum_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
     sqlx::query("DELETE FROM tbl_kontrak_addendum_items WHERE addendum_id = ?")
         .bind(id)
         .execute(&mut *tx)
@@ -2400,6 +2612,7 @@ pub async fn process(
     let after = find_addendum_tx(&mut tx, id).await?;
     link_register(&mut tx, &after).await?;
     if after.nomor_addendum != row.nomor_addendum {
+        batalkan_nomor_lama(&mut tx, id, row.nomor_addendum.as_deref()).await?;
         catat_nomor_addendum(&mut tx, &after, a.user_id).await?;
     }
 
@@ -2467,6 +2680,7 @@ pub async fn process(
             pekerjaan_id: None,
             kontrak_id: Some(after.kontrak_id),
             ref_id: Some(hasil.last_insert_id() as i64),
+            ref_type: None,
             perihal: label_of(&dok.ty).map(str::to_string),
             tanggal_dokumen: Some(tanggal),
             created_by: Some(a.user_id),
@@ -2568,6 +2782,7 @@ pub async fn approve(
     let after = find_addendum_tx(&mut tx, id).await?;
     link_register(&mut tx, &after).await?;
     if after.nomor_addendum != row.nomor_addendum {
+        batalkan_nomor_lama(&mut tx, id, row.nomor_addendum.as_deref()).await?;
         catat_nomor_addendum(&mut tx, &after, a.user_id).await?;
     }
     if let Some((old, new)) = dirty(&before, &attributes(&after)) {

@@ -934,6 +934,7 @@ async fn catat_nomor_ekspor(
         pekerjaan_id: kontrak.id_pekerjaan,
         kontrak_id: Some(kontrak.id),
         ref_id: Some(kontrak.id),
+        ref_type: None,
         perihal: Some(perihal.to_string()),
         tanggal_dokumen: Some(tanggal),
         created_by: Some(user_id),

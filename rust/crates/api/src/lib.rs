@@ -1063,6 +1063,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
             "/api/kontrak/{id}/addendum-numbers",
             post(kontrak_addendum::generate_numbers),
         )
+        .route(
+            "/api/kontrak/{id}/addendum-numbers/batalkan",
+            post(kontrak_addendum::cancel_number_reservations),
+        )
         .route("/api/kontrak/export/excel", get(kontrak_xlsx::export_excel))
         .route(
             "/api/kontrak/export-all-covers",

@@ -74,6 +74,8 @@ pub(crate) struct Catatan {
     pub pekerjaan_id: Option<i64>,
     pub kontrak_id: Option<i64>,
     pub ref_id: Option<i64>,
+    /// Tipe rujukan, mis. `addendum` atau `addendum_lampiran:cco`.
+    pub ref_type: Option<String>,
     pub perihal: Option<String>,
     pub tanggal_dokumen: Option<NaiveDate>,
     pub created_by: Option<u64>,
@@ -213,8 +215,8 @@ pub(crate) async fn catat_tx(
 ) -> Result<i64, CatatError> {
     let hasil = sqlx::query(
         "INSERT INTO tbl_penomoran_ledger (tahun_anggaran, sequence_number, nomor, type_id, modul, \
-         pekerjaan_id, kontrak_id, ref_id, perihal, tanggal_dokumen, status, created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'aktif', ?, NOW(), NOW())",
+         pekerjaan_id, kontrak_id, ref_id, ref_type, perihal, tanggal_dokumen, status, created_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'aktif', ?, NOW(), NOW())",
     )
     .bind(catatan.tahun_anggaran)
     .bind(catatan.sequence_number)
@@ -224,6 +226,7 @@ pub(crate) async fn catat_tx(
     .bind(catatan.pekerjaan_id)
     .bind(catatan.kontrak_id)
     .bind(catatan.ref_id)
+    .bind(&catatan.ref_type)
     .bind(&catatan.perihal)
     .bind(catatan.tanggal_dokumen)
     .bind(catatan.created_by)
@@ -246,7 +249,7 @@ pub(crate) async fn sinkron_tx(
 ) -> Result<(), CatatError> {
     let hasil = sqlx::query(
         "UPDATE tbl_penomoran_ledger SET tahun_anggaran = ?, sequence_number = ?, nomor = ?, type_id = ?, \
-         pekerjaan_id = ?, kontrak_id = COALESCE(?, kontrak_id), perihal = ?, tanggal_dokumen = ?, updated_at = NOW() \
+         pekerjaan_id = ?, kontrak_id = COALESCE(?, kontrak_id), ref_type = COALESCE(?, ref_type), perihal = ?, tanggal_dokumen = ?, updated_at = NOW() \
          WHERE modul = ? AND ref_id = ? AND status <> 'batal'",
     )
     .bind(catatan.tahun_anggaran)
@@ -255,6 +258,7 @@ pub(crate) async fn sinkron_tx(
     .bind(catatan.type_id)
     .bind(catatan.pekerjaan_id)
     .bind(catatan.kontrak_id)
+    .bind(&catatan.ref_type)
     .bind(&catatan.perihal)
     .bind(catatan.tanggal_dokumen)
     .bind(catatan.modul)
@@ -298,6 +302,30 @@ pub(crate) async fn batalkan_ref_tx(
     .bind(alasan)
     .bind(modul)
     .bind(ref_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Tandai batal baris ledger aktif milik satu rujukan dengan teks nomor
+/// tertentu (nomor lama yang diganti/dikosongkan). Baris tidak dihapus dan
+/// urutannya tidak dipakai ulang. Berlaku ke depan saja: baris yatim lama
+/// yang tidak lagi terhubung ke rujukan tidak disentuh.
+pub(crate) async fn batalkan_nomor_ref_tx(
+    conn: &mut MySqlConnection,
+    modul: &str,
+    ref_id: i64,
+    nomor: &str,
+    alasan: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE tbl_penomoran_ledger SET status = 'batal', alasan_batal = ?, updated_at = NOW() \
+         WHERE modul = ? AND ref_id = ? AND nomor = ? AND status = 'aktif'",
+    )
+    .bind(alasan)
+    .bind(modul)
+    .bind(ref_id)
+    .bind(nomor)
     .execute(conn)
     .await?;
     Ok(())
@@ -363,11 +391,12 @@ pub(crate) async fn taut_atau_catat_manual_tx(
         return Err(CatatError::Duplikat(catatan.nomor.clone()));
     }
     sqlx::query(
-        "UPDATE tbl_penomoran_ledger SET kontrak_id = COALESCE(kontrak_id, ?),          pekerjaan_id = COALESCE(pekerjaan_id, ?), ref_id = COALESCE(ref_id, ?),          perihal = COALESCE(perihal, ?), tanggal_dokumen = COALESCE(tanggal_dokumen, ?),          updated_at = NOW() WHERE id = ?",
+        "UPDATE tbl_penomoran_ledger SET kontrak_id = COALESCE(kontrak_id, ?),          pekerjaan_id = COALESCE(pekerjaan_id, ?), ref_id = COALESCE(ref_id, ?),          ref_type = COALESCE(ref_type, ?),          perihal = COALESCE(perihal, ?), tanggal_dokumen = COALESCE(tanggal_dokumen, ?),          updated_at = NOW() WHERE id = ?",
     )
     .bind(catatan.kontrak_id)
     .bind(catatan.pekerjaan_id)
     .bind(catatan.ref_id)
+    .bind(&catatan.ref_type)
     .bind(&catatan.perihal)
     .bind(catatan.tanggal_dokumen)
     .bind(id)
@@ -380,7 +409,7 @@ pub(crate) async fn taut_atau_catat_manual_tx(
 const SELECT_LEDGER: &str = "SELECT CAST(l.id AS SIGNED) AS id, CAST(l.tahun_anggaran AS SIGNED) AS tahun_anggaran, \
     CAST(l.sequence_number AS SIGNED) AS sequence_number, l.nomor, CAST(l.type_id AS SIGNED) AS type_id, \
     t.code AS type_code, t.name AS type_name, l.modul, CAST(l.pekerjaan_id AS SIGNED) AS pekerjaan_id, \
-    CAST(l.kontrak_id AS SIGNED) AS kontrak_id, CAST(l.ref_id AS SIGNED) AS ref_id, l.perihal, \
+    CAST(l.kontrak_id AS SIGNED) AS kontrak_id, CAST(l.ref_id AS SIGNED) AS ref_id, l.ref_type, l.perihal, \
     DATE_FORMAT(l.tanggal_dokumen, '%Y-%m-%d') AS tanggal_dokumen, l.status, l.alasan_batal, \
     CAST(l.created_by AS SIGNED) AS created_by, \
     DATE_FORMAT(l.created_at, '%Y-%m-%d %H:%i:%s') AS created_at, \
@@ -400,6 +429,7 @@ fn ledger_json(row: &sqlx::mysql::MySqlRow) -> Result<Value, ApiError> {
         "pekerjaan_id": row.try_get::<Option<i64>, _>("pekerjaan_id").map_err(internal)?,
         "kontrak_id": row.try_get::<Option<i64>, _>("kontrak_id").map_err(internal)?,
         "ref_id": row.try_get::<Option<i64>, _>("ref_id").map_err(internal)?,
+        "ref_type": row.try_get::<Option<String>, _>("ref_type").map_err(internal)?,
         "perihal": row.try_get::<Option<String>, _>("perihal").map_err(internal)?,
         "tanggal_dokumen": row.try_get::<Option<String>, _>("tanggal_dokumen").map_err(internal)?,
         "status": row.try_get::<String, _>("status").map_err(internal)?,
@@ -897,6 +927,7 @@ pub async fn ambil(
         pekerjaan_id,
         kontrak_id,
         ref_id: id_positif(&body, "ref_id"),
+        ref_type: None,
         perihal: teks(&body, "perihal"),
         tanggal_dokumen: Some(tanggal),
         created_by: Some(user.user_id),
@@ -961,6 +992,7 @@ pub async fn manual(
         pekerjaan_id: id_positif(&body, "pekerjaan_id"),
         kontrak_id: id_positif(&body, "kontrak_id"),
         ref_id: id_positif(&body, "ref_id"),
+        ref_type: None,
         perihal: teks(&body, "perihal"),
         tanggal_dokumen: Some(tanggal),
         created_by: Some(user.user_id),

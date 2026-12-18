@@ -199,6 +199,7 @@ pub async fn update(
             pekerjaan_id: Some(id as i64),
             kontrak_id: None,
             ref_id: Some(id as i64),
+            ref_type: None,
             perihal: Some("NPHD".to_string()),
             tanggal_dokumen: None,
             created_by: Some(user.user_id),
