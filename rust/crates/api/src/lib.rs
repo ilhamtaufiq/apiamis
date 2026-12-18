@@ -497,12 +497,33 @@ pub fn app(config: &Config, state: AppState) -> Router {
             "/api/lounge/story",
             get(lounge::index).post(lounge::store).layer(DefaultBodyLimit::max(lounge::BODY_LIMIT)),
         )
-        .route("/api/lounge/story/{id}", axum::routing::delete(lounge::destroy))
+        .route(
+            "/api/lounge/story/{id}",
+            patch(lounge::update)
+                .put(lounge::update)
+                .delete(lounge::destroy),
+        )
+        .route("/api/lounge/story/{id}/restore", post(lounge::restore))
+        .route(
+            "/api/lounge/story/{id}/resolved",
+            put(lounge::resolved).patch(lounge::resolved),
+        )
         .route("/api/lounge/like", post(lounge::toggle_like))
+        .route("/api/lounge/reaction", post(lounge::toggle_reaction))
+        .route("/api/lounge/mention-users", get(lounge::mention_users))
         .route("/api/lounge/counts", get(lounge::counts))
         .route("/api/lounge/events", get(lounge::events))
         .route("/api/lounge/comment", get(lounge::comment_index).post(lounge::comment_store))
-        .route("/api/lounge/comment/{id}", axum::routing::delete(lounge::comment_destroy))
+        .route(
+            "/api/lounge/comment/{id}",
+            patch(lounge::comment_update)
+                .put(lounge::comment_update)
+                .delete(lounge::comment_destroy),
+        )
+        .route(
+            "/api/lounge/comment/{id}/restore",
+            post(lounge::comment_restore),
+        )
         .route("/api/spam-tender-referensi/terapkan-anggaran", post(spam_tender_referensi::terapkan_anggaran))
         .route("/api/penilaian-penyedia", get(penilaian_penyedia::index))
         .route("/api/spam-terbangun/staging", get(spam_terbangun_staging::index))
