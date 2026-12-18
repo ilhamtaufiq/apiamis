@@ -1713,7 +1713,11 @@ pub async fn show(
 
 /// `GET /api/kontrak-addendums/export?status=&tahun=&search=&format=csv|json`:
 /// rekap addendum untuk admin, tanpa pagination (maks 10000 baris), filter
-/// sama dengan daftar. Format bawaan CSV.
+/// sama dengan daftar. Status kosong/`all` ikut memuat baris register-gap
+/// sebagai `perlu_dilengkapi`; status `perlu_dilengkapi` hanya baris gap itu.
+/// Bila hasil melebihi batas, `truncated` true pada JSON dan header
+/// `x-export-truncated: 1` pada CSV supaya pemotongan tidak diam-diam.
+/// Format bawaan CSV.
 pub async fn export_rekap(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1722,62 +1726,140 @@ pub async fn export_rekap(
     let a = actor(&state, &headers).await?;
     authorize_admin(&a)?;
 
-    let mut sql = format!("{} WHERE 1 = 1", kontrak::SELECT_ADDENDUM);
-    let mut binds: Vec<String> = Vec::new();
-    if let Some(status) = truthy_query(query.get("status")).filter(|s| *s != "all") {
-        sql.push_str(" AND status = ?");
-        binds.push(status.to_string());
-    }
-    if let Some(tahun) = truthy_query(query.get("tahun"))
+    let status = truthy_query(query.get("status")).filter(|s| *s != "all");
+    let tahun = truthy_query(query.get("tahun"))
         .and_then(|t| t.parse::<i64>().ok())
-        .filter(|t| (2000..=2100).contains(t))
-    {
-        sql.push_str(" AND YEAR(tanggal_addendum) = ?");
-        binds.push(tahun.to_string());
-    }
-    if let Some(search) = truthy_query(query.get("search")) {
-        let like = format!("%{search}%");
-        sql.push_str(
-            " AND (nomor_addendum LIKE ? OR alasan LIKE ? \
-             OR kontrak_id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id WHERE p.nama_paket LIKE ?) \
-             OR kontrak_id IN (SELECT k.id FROM tbl_kontrak k WHERE k.id_penyedia IN (SELECT id FROM tbl_penyedia WHERE nama LIKE ?)))",
-        );
-        binds.extend(std::iter::repeat_n(like, 4));
-    }
-    sql.push_str(" ORDER BY tanggal_addendum DESC, id DESC LIMIT 10000");
-    let mut q = sqlx::query(&sql);
-    for b in &binds {
-        q = q.bind(b);
-    }
-    let rows = q.fetch_all(&state.pool).await.map_err(internal)?;
+        .filter(|t| (2000..=2100).contains(t));
+    let search = truthy_query(query.get("search"));
 
-    let mut items: Vec<Value> = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let row = kontrak::map_addendum(r).map_err(internal)?;
-        let summary = kontrak_summary(&state.pool, row.kontrak_id).await?;
-        items.push(json!({
-            "id": row.id,
-            "kontrak_id": row.kontrak_id,
-            "pekerjaan": summary["pekerjaan"]["nama_paket"].clone(),
-            "pekerjaans": summary["pekerjaans"].clone(),
-            "penyedia": summary["penyedia"]["nama"].clone(),
-            "addendum_ke": row.addendum_ke,
-            "nomor_addendum": row.nomor_addendum,
-            "tanggal_addendum": fmt_date(row.tanggal_addendum),
-            "jenis_addendum": row.jenis_addendum,
-            "alasan": row.alasan,
-            "nilai_kontrak_sebelum": row.nilai_kontrak_sebelum.map_or(Value::Null, number_like_php),
-            "nilai_kontrak_sesudah": row.nilai_kontrak_sesudah.map_or(Value::Null, number_like_php),
-            "tgl_selesai_sebelum": fmt_date(row.tgl_selesai_sebelum),
-            "tgl_selesai_sesudah": fmt_date(row.tgl_selesai_sesudah),
-            "status": row.status,
-            "alasan_penolakan": row.alasan_penolakan,
-            "kelengkapan_override": row.kelengkapan_override,
-        }));
+    let mut items: Vec<Value> = Vec::new();
+    if status != Some("perlu_dilengkapi") {
+        let mut sql = format!("{} WHERE 1 = 1", kontrak::SELECT_ADDENDUM);
+        let mut binds: Vec<String> = Vec::new();
+        if let Some(status) = status {
+            sql.push_str(" AND status = ?");
+            binds.push(status.to_string());
+        }
+        if let Some(tahun) = tahun {
+            sql.push_str(" AND YEAR(tanggal_addendum) = ?");
+            binds.push(tahun.to_string());
+        }
+        if let Some(search) = search {
+            let like = format!("%{search}%");
+            // Pencarian sama dengan daftar: nomor, alasan, nama paket
+            // pekerjaan utama maupun pivot konsolidasi, dan penyedia.
+            sql.push_str(
+                " AND (nomor_addendum LIKE ? OR alasan LIKE ? \
+                 OR kontrak_id IN (SELECT k.id FROM tbl_kontrak k WHERE k.id_pekerjaan IN (SELECT id FROM tbl_pekerjaan WHERE nama_paket LIKE ?)) \
+                 OR kontrak_id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id WHERE p.nama_paket LIKE ?) \
+                 OR kontrak_id IN (SELECT k.id FROM tbl_kontrak k WHERE k.id_penyedia IN (SELECT id FROM tbl_penyedia WHERE nama LIKE ?)))",
+            );
+            binds.extend(std::iter::repeat_n(like, 5));
+        }
+        sql.push_str(" ORDER BY tanggal_addendum DESC, id DESC LIMIT 10001");
+        let mut q = sqlx::query(&sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        let rows = q.fetch_all(&state.pool).await.map_err(internal)?;
+
+        for r in &rows {
+            let row = kontrak::map_addendum(r).map_err(internal)?;
+            let summary = kontrak_summary(&state.pool, row.kontrak_id).await?;
+            items.push(json!({
+                "id": row.id,
+                "register_id": Value::Null,
+                "kontrak_id": row.kontrak_id,
+                "pekerjaan": summary["pekerjaan"]["nama_paket"].clone(),
+                "pekerjaans": summary["pekerjaans"].clone(),
+                "penyedia": summary["penyedia"]["nama"].clone(),
+                "addendum_ke": row.addendum_ke,
+                "nomor_addendum": row.nomor_addendum,
+                "tanggal_addendum": fmt_date(row.tanggal_addendum),
+                "jenis_addendum": row.jenis_addendum,
+                "alasan": row.alasan,
+                "nilai_kontrak_sebelum": row.nilai_kontrak_sebelum.map_or(Value::Null, number_like_php),
+                "nilai_kontrak_sesudah": row.nilai_kontrak_sesudah.map_or(Value::Null, number_like_php),
+                "tgl_selesai_sebelum": fmt_date(row.tgl_selesai_sebelum),
+                "tgl_selesai_sesudah": fmt_date(row.tgl_selesai_sesudah),
+                "status": row.status,
+                "alasan_penolakan": row.alasan_penolakan,
+                "kelengkapan_override": row.kelengkapan_override,
+            }));
+        }
     }
+
+    if status.is_none() || status == Some("perlu_dilengkapi") {
+        // Baris register-gap berbentuk sama dengan baris addendum, filter
+        // tahun dan search mengikuti counts pada daftar.
+        for (_, v) in crate::kontrak_register_gap::gap_items(&state.pool).await? {
+            if let Some(tahun) = tahun {
+                let tgl = v["tanggal_register"].as_str().unwrap_or("");
+                if !tgl.starts_with(&tahun.to_string()) {
+                    continue;
+                }
+            }
+            if let Some(search) = search {
+                let needle = search.to_lowercase();
+                let hay = format!(
+                    "{} {} {} {}",
+                    v["nomor_register"].as_str().unwrap_or(""),
+                    v["pekerjaan"]["nama_paket"].as_str().unwrap_or(""),
+                    v["penyedia"]["nama"].as_str().unwrap_or(""),
+                    v["pekerjaans"]
+                        .as_array()
+                        .map(|list| list
+                            .iter()
+                            .filter_map(|p| p["nama_paket"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" "))
+                        .unwrap_or_default(),
+                )
+                .to_lowercase();
+                if !hay.contains(&needle) {
+                    continue;
+                }
+            }
+            items.push(json!({
+                "id": Value::Null,
+                "register_id": v["register_id"].clone(),
+                "kontrak_id": v["kontrak_id"].clone(),
+                "pekerjaan": v["pekerjaan"]["nama_paket"].clone(),
+                "pekerjaans": v["pekerjaans"].clone(),
+                "penyedia": v["penyedia"]["nama"].clone(),
+                "addendum_ke": v["addendum_count"].as_i64().unwrap_or(0) + 1,
+                "nomor_addendum": v["nomor_register"].clone(),
+                "tanggal_addendum": v["tanggal_register"].clone(),
+                "jenis_addendum": Value::Null,
+                "alasan": v["description"].clone(),
+                "nilai_kontrak_sebelum": Value::Null,
+                "nilai_kontrak_sesudah": v["nilai"].clone(),
+                "tgl_selesai_sebelum": Value::Null,
+                "tgl_selesai_sesudah": Value::Null,
+                "status": "perlu_dilengkapi",
+                "alasan_penolakan": Value::Null,
+                "kelengkapan_override": false,
+            }));
+        }
+    }
+
+    // Gabungan addendum dan gap diurutkan tanggal menurun seperti daftar.
+    items.sort_by(|x, y| {
+        y["tanggal_addendum"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(x["tanggal_addendum"].as_str().unwrap_or(""))
+    });
+    let truncated = items.len() > 10000;
+    items.truncate(10000);
 
     if query.get("format").map(|f| f.as_str()) == Some("json") {
-        return Ok(Json(json!({ "data": items, "total": items.len() })).into_response());
+        return Ok(Json(json!({
+            "data": items,
+            "total": items.len(),
+            "truncated": truncated,
+        }))
+        .into_response());
     }
     fn csv_cell(v: &Value) -> String {
         let text = match v {
@@ -1792,10 +1874,23 @@ pub async fn export_rekap(
         }
     }
     let kolom = [
-        "id", "kontrak_id", "pekerjaan", "penyedia", "addendum_ke",
-        "nomor_addendum", "tanggal_addendum", "jenis_addendum", "alasan",
-        "nilai_kontrak_sebelum", "nilai_kontrak_sesudah", "tgl_selesai_sebelum",
-        "tgl_selesai_sesudah", "status", "alasan_penolakan", "kelengkapan_override",
+        "id",
+        "register_id",
+        "kontrak_id",
+        "pekerjaan",
+        "penyedia",
+        "addendum_ke",
+        "nomor_addendum",
+        "tanggal_addendum",
+        "jenis_addendum",
+        "alasan",
+        "nilai_kontrak_sebelum",
+        "nilai_kontrak_sesudah",
+        "tgl_selesai_sebelum",
+        "tgl_selesai_sesudah",
+        "status",
+        "alasan_penolakan",
+        "kelengkapan_override",
     ];
     let mut csv = kolom.join(",");
     csv.push('\n');
@@ -1810,6 +1905,10 @@ pub async fn export_rekap(
             (
                 axum::http::header::CONTENT_DISPOSITION,
                 "attachment; filename=\"rekap-addendum-kontrak.csv\"",
+            ),
+            (
+                axum::http::HeaderName::from_static("x-export-truncated"),
+                if truncated { "1" } else { "0" },
             ),
         ],
         csv,
@@ -2832,11 +2931,14 @@ pub async fn process(
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-        // `tanggal` dan `type_id` wajib di tabel; nilai kosong membuat insert gagal seperti di Laravel.
+        // `tanggal` wajib di tabel register. Nomor lampiran boleh tercatat
+        // tanpa tanggal (checklist FE), jadi tanggal kosong memakai tanggal
+        // addendum, bukan menggagalkan process dengan error internal.
         let tanggal = dok
             .tanggal
             .as_deref()
             .and_then(parse_date_str)
+            .or(after.tanggal_addendum)
             .ok_or_else(|| internal("Column 'tanggal' cannot be null"))?;
         let type_id =
             addendum_type_id.ok_or_else(|| internal("Column 'type_id' cannot be null"))?;

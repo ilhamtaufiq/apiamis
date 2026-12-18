@@ -351,6 +351,40 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         "{body}"
     );
     let nomor1 = numbers[0].as_str().unwrap().to_string();
+    // Kontrak generate untuk FE: ledger_ids sejajar numbers dan ledger_id
+    // adalah id pertama; reservasi lampiran yang tidak dipakai dibatalkan
+    // lewat endpoint batalkan, pengulangan tidak membatalkan apa pun lagi.
+    let ledger_ids = body["ledger_ids"].as_array().unwrap().clone();
+    assert_eq!(ledger_ids.len(), 3, "{body}");
+    assert_eq!(body["ledger_id"], ledger_ids[0], "{body}");
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak/{kontrak}/addendum-numbers/batalkan"),
+        Some(&admin_token),
+        Payload::Json(json!({ "ledger_ids": [ledger_ids[1], ledger_ids[2]] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["cancelled_ledger_ids"].as_array().unwrap().len(),
+        2,
+        "{body}"
+    );
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak/{kontrak}/addendum-numbers/batalkan"),
+        Some(&admin_token),
+        Payload::Json(json!({ "ledger_ids": [ledger_ids[1]] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["cancelled_ledger_ids"].as_array().unwrap().len(),
+        0,
+        "{body}"
+    );
 
     // Create draft dengan item dan nomor lampiran.
     let (status, body) = send(
@@ -496,7 +530,7 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         Some(&admin_token),
         Payload::Json(json!({
             "nomor_addendum": nomor1,
-            "dokumen": [{ "type": "cco", "nomor": "CCO-UJI-2", "tanggal": "2099-03-03" }, { "type": "cco_kosong", "nomor": null }]
+            "dokumen": [{ "type": "cco", "nomor": "CCO-UJI-2", "tanggal": "2099-03-03" }, { "type": "berita_acara_penelitian", "nomor": "BA-UJI-1" }, { "type": "cco_kosong", "nomor": null }]
         })),
     )
     .await;
@@ -514,7 +548,28 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["status"], "disetujui", "{body}");
     assert_eq!(body["data"]["approved_by"], admin, "{body}");
-    let reg: (u64, String, String) = sqlx::query_as("SELECT addendum_id, attachment_type, nomor FROM tbl_document_registers WHERE addendum_id = ?")
+    // Detail memuat riwayat audit untuk timeline FE.
+    let (status, body) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/kontrak-addendums/{add1}"),
+        Some(&admin_token),
+        Payload::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let riwayat = body["data"]["riwayat"].as_array().unwrap().clone();
+    assert!(
+        riwayat.iter().any(|r| r["event"] == "created"
+            && r["actor"]["name"] == "Uji Addendum"),
+        "{body}"
+    );
+    assert!(
+        riwayat.iter().any(|r| r["status_dari"] == "diproses"
+            && r["status_ke"] == "disetujui"),
+        "{body}"
+    );
+    let reg: (u64, String, String) = sqlx::query_as("SELECT addendum_id, attachment_type, nomor FROM tbl_document_registers WHERE addendum_id = ? AND attachment_type = 'cco'")
         .bind(add1)
         .fetch_one(&pool)
         .await
@@ -524,12 +579,21 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
         (add1, "cco", "CCO-UJI-2")
     );
     let type_id: u64 =
-        sqlx::query_scalar("SELECT type_id FROM tbl_document_registers WHERE addendum_id = ?")
+        sqlx::query_scalar("SELECT type_id FROM tbl_document_registers WHERE addendum_id = ? AND attachment_type = 'cco'")
             .bind(add1)
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(type_id, add_type);
+    // Nomor lampiran tanpa tanggal tetap terdaftar dengan tanggal addendum.
+    let ba_tanggal: String = sqlx::query_scalar(
+        "SELECT DATE_FORMAT(tanggal, '%Y-%m-%d') FROM tbl_document_registers WHERE addendum_id = ? AND attachment_type = 'berita_acara_penelitian'",
+    )
+    .bind(add1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ba_tanggal, "2099-03-05");
 
     let (status, body) = send(
         &pool,
@@ -726,6 +790,111 @@ async fn addendum_flow_numbers_registers_attachments_and_access() {
             .unwrap()
             .iter()
             .all(|r| r["status"] == "disetujui"),
+        "{body}"
+    );
+
+    // Daftar: counts per status, sort nilai, dan filter tahun backend.
+    let (status, body) = send(
+        &pool,
+        Method::GET,
+        "/api/kontrak-addendums?sort=nilai_asc&tahun=2099&search=UJI",
+        Some(&admin_token),
+        Payload::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["counts"]["disetujui"].is_number(), "{body}");
+    assert!(body["counts"]["perlu_dilengkapi"].is_number(), "{body}");
+    assert!(body["meta"]["total"].is_number(), "{body}");
+    assert!(body["meta"]["last_page"].is_number(), "{body}");
+
+    // Register-gap: register ADD belum tertaut muncul di daftar gap dan
+    // export perlu_dilengkapi, lalu bisa dilengkapi dengan nomor register
+    // yang sama (payload register_id ekstra diabaikan backend).
+    sqlx::query(
+        "INSERT INTO tbl_document_registers (kontrak_id, type_id, nomor, tanggal, sequence_number, year, description, nilai, created_at, updated_at) \
+         VALUES (?, ?, 'GAP-UJI-1/2099', '2099-05-01', 0, 2099, 'Gap uji rekonsiliasi', 1300000, NOW(), NOW())",
+    )
+    .bind(kontrak)
+    .bind(add_type)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gap_register: u64 = sqlx::query_scalar(
+        "SELECT id FROM tbl_document_registers WHERE kontrak_id = ? AND nomor = 'GAP-UJI-1/2099'",
+    )
+    .bind(kontrak)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (status, body) = send(
+        &pool,
+        Method::GET,
+        "/api/kontrak-addendums/export?format=json&status=perlu_dilengkapi&search=GAP-UJI",
+        Some(&admin_token),
+        Payload::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["truncated"], false, "{body}");
+    let baris_gap = body["data"].as_array().unwrap().clone();
+    assert_eq!(baris_gap.len(), 1, "{body}");
+    assert_eq!(baris_gap[0]["status"], "perlu_dilengkapi", "{body}");
+    assert_eq!(baris_gap[0]["register_id"], gap_register, "{body}");
+    assert_eq!(baris_gap[0]["nomor_addendum"], "GAP-UJI-1/2099", "{body}");
+
+    let (status, body) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/kontrak/{kontrak}/addendums"),
+        Some(&admin_token),
+        Payload::Json(json!({
+            "addendum_ke": 3,
+            "nomor_addendum": "GAP-UJI-1/2099",
+            "tanggal_addendum": "2099-05-01",
+            "jenis_addendum": "lainnya",
+            "alasan": "Melengkapi register gap uji",
+            "register_id": gap_register
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "gap dengan nomor register sendiri harus bisa disimpan: {body}"
+    );
+    let add3 = body["data"]["id"].as_u64().unwrap();
+    let tertaut: Option<u64> = sqlx::query_scalar(
+        "SELECT addendum_id FROM tbl_document_registers WHERE id = ?",
+    )
+    .bind(gap_register)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(tertaut, Some(add3));
+    // Sesudah dilengkapi, export perlu_dilengkapi tidak lagi memuatnya dan
+    // export semua status memuatnya sebagai draft.
+    let (status, body) = send(
+        &pool,
+        Method::GET,
+        "/api/kontrak-addendums/export?format=json&status=perlu_dilengkapi&search=GAP-UJI",
+        Some(&admin_token),
+        Payload::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"].as_array().unwrap().len(), 0, "{body}");
+    let (status, body) = send(
+        &pool,
+        Method::GET,
+        "/api/kontrak-addendums/export?format=json&search=GAP-UJI&tahun=2099",
+        Some(&admin_token),
+        Payload::None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["data"].as_array().unwrap().iter().any(|r| r["id"] == add3 && r["status"] == "draft"),
         "{body}"
     );
 
