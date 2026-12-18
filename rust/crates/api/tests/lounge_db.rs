@@ -125,7 +125,12 @@ async fn kirim(
     }
 }
 
-async fn kirim_multipart(state: &AppState, bearer: &str, content_type: String, body: Vec<u8>) -> Jawaban {
+async fn kirim_multipart(
+    state: &AppState,
+    bearer: &str,
+    content_type: String,
+    body: Vec<u8>,
+) -> Jawaban {
     let res = app(&config(), state.clone())
         .oneshot(
             Request::builder()
@@ -198,12 +203,12 @@ async fn story_like_komentar_dan_event_lounge() {
     assert_eq!(created.body["data"]["caption"], "Halo dari Lounge");
     assert_eq!(created.body["data"]["user_name"], "Budi");
 
-    // Story wajib bergambar.
+    // Story tanpa teks dan tanpa lampiran ditolak (teks saja boleh).
     let (content_type, body) = {
         let boundary = "----tanpafoto";
         let mut b = Vec::new();
         b.extend_from_slice(
-            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nx\r\n--{boundary}--\r\n")
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n   \r\n--{boundary}--\r\n")
                 .as_bytes(),
         );
         (format!("multipart/form-data; boundary={boundary}"), b)
@@ -314,7 +319,8 @@ async fn story_like_komentar_dan_event_lounge() {
     .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    let uri = format!("/api/lounge/comment?commentable_type=lounge_story&commentable_id={story_id}");
+    let uri =
+        format!("/api/lounge/comment?commentable_type=lounge_story&commentable_id={story_id}");
     let r = kirim(&state, Method::GET, &uri, Some(&budi), None).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["data"].as_array().unwrap().len(), 1);
@@ -366,12 +372,15 @@ async fn story_like_komentar_dan_event_lounge() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
+    // Hapus lunak: baris dan media tetap ada, feed menyembunyikannya.
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_lounge_story")
-            .fetch_one(&pool)
-            .await
-            .unwrap(),
-        0
+        sqlx::query_scalar::<_, i64>(
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_lounge_story WHERE deleted_at IS NOT NULL"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -380,17 +389,23 @@ async fn story_like_komentar_dan_event_lounge() {
         .fetch_one(&pool)
         .await
         .unwrap(),
-        0
+        1
     );
+    let r = kirim(&state, Method::GET, "/api/lounge/story", Some(&budi), None).await;
+    assert_eq!(r.body["meta"]["total"], 0);
 
     // Event real-time: event yang sudah lewat dikirim saat `since=0`.
-    let r = kirim(&state, Method::GET, "/api/lounge/events?since=0&wait=1", Some(&budi), None).await;
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/events?since=0&wait=1",
+        Some(&budi),
+        None,
+    )
+    .await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let events = r.body["events"].as_array().unwrap();
-    let tipe: Vec<&str> = events
-        .iter()
-        .filter_map(|e| e["type"].as_str())
-        .collect();
+    let tipe: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
     assert!(tipe.contains(&"story_created"), "{tipe:?}");
     assert!(tipe.contains(&"like"), "{tipe:?}");
     assert!(tipe.contains(&"comment_created"), "{tipe:?}");
@@ -419,6 +434,497 @@ async fn story_like_komentar_dan_event_lounge() {
             .unwrap(),
         1
     );
+
+    pool.close().await;
+    drop_db(name).await;
+}
+
+/// Multipart story teks saja, opsional dengan field `mention_user_ids`.
+fn multipart_caption(caption: &str, mention: Option<&str>) -> (String, Vec<u8>) {
+    let boundary = "----ujiutasboundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n{caption}\r\n"
+        )
+        .as_bytes(),
+    );
+    if let Some(m) = mention {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"mention_user_ids\"\r\n\r\n{m}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+async fn beri_role(pool: &MySqlPool, uid: u64, role: &str) {
+    sqlx::query(
+        "INSERT IGNORE INTO roles (name, guard_name, created_at, updated_at) VALUES (?, 'web', NOW(), NOW())",
+    )
+    .bind(role)
+    .execute(pool)
+    .await
+    .unwrap();
+    let rid: u64 =
+        sqlx::query_scalar("SELECT id FROM roles WHERE name = ? AND guard_name = 'web' LIMIT 1")
+            .bind(role)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT IGNORE INTO model_has_roles (role_id, model_type, model_id) VALUES (?, 'App\\\\Models\\\\User', ?)",
+    )
+    .bind(rid)
+    .bind(uid)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn jumlah_notif_mention(pool: &MySqlPool, uid: u64) -> i64 {
+    sqlx::query_scalar(
+        "SELECT CAST(COUNT(*) AS SIGNED) FROM notifications \
+         WHERE notifiable_id = ? AND CAST(data AS CHAR) LIKE '%\"type\":\"mention\"%'",
+    )
+    .bind(uid)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "butuh DATABASE_URL"]
+async fn utas_reaksi_resolved_edit_hapus_lunak_dan_mention() {
+    let name = "apiamis_uji_lounge_utas";
+    let pool = fresh_db(name).await;
+    let state = AppState::new(pool.clone(), "http://localhost".to_string());
+    let (uid_budi, budi) = pengguna(&pool, "uji-utas-budi@example.test", "Budi Utas").await;
+    let (uid_sari, sari) = pengguna(&pool, "uji-utas-sari@example.test", "Sari Utas").await;
+    let (uid_rina, rina) = pengguna(&pool, "uji-utas-rina@example.test", "Rina Utas").await;
+    let (uid_admin, admin) = pengguna(&pool, "uji-utas-admin@example.test", "Admin Utas").await;
+    beri_role(&pool, uid_admin, "admin").await;
+    beri_role(&pool, uid_sari, "operator").await;
+
+    // Pencarian mention: berdasarkan nama, tanpa email, tanpa diri sendiri.
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/mention-users?q=Utas",
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let hasil = r.body["data"].as_array().unwrap();
+    assert!(hasil.iter().all(|u| u["id"].as_u64() != Some(uid_budi)));
+    assert!(hasil.iter().all(|u| u.get("email").is_none()));
+    assert!(hasil
+        .iter()
+        .any(|u| u["id"].as_u64() == Some(uid_sari) && u["role"] == "operator"));
+
+    // Story Budi menyebut Sari (duplikat + diri sendiri tidak dobel).
+    let mention = format!("[{uid_sari},{uid_sari},{uid_budi}]");
+    let (ct, body) = multipart_caption("Halo @Sari Utas, butuh bantuan", Some(&mention));
+    let created = kirim_multipart(&state, &budi, ct, body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let story_id = created.body["data"]["id"].as_i64().unwrap();
+    assert_eq!(
+        created.body["data"]["mentions"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        created.body["data"]["mentions"][0]["user_id"].as_u64(),
+        Some(uid_sari)
+    );
+    assert_eq!(created.body["data"]["edited"], false);
+    assert_eq!(jumlah_notif_mention(&pool, uid_sari).await, 1);
+    assert_eq!(jumlah_notif_mention(&pool, uid_budi).await, 0);
+
+    // Mention id tidak valid ditolak.
+    let (ct, body) = multipart_caption("Halo", Some("[999999]"));
+    let r = kirim_multipart(&state, &budi, ct, body).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Komentar tingkat 1 oleh Sari, balasan bersarang oleh Budi, balasan Rina.
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/comment",
+        Some(&sari),
+        Some(json!({
+            "commentable_type": "lounge_story",
+            "commentable_id": story_id,
+            "body": "Sudah saya cek @Budi Utas",
+            "mention_user_ids": [uid_budi],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let komentar_id = r.body["data"]["id"].as_i64().unwrap();
+    assert_eq!(r.body["data"]["parent_id"], Value::Null);
+    assert_eq!(jumlah_notif_mention(&pool, uid_budi).await, 1);
+
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/comment",
+        Some(&budi),
+        Some(json!({
+            "commentable_type": "lounge_story",
+            "commentable_id": story_id,
+            "body": "Terima kasih",
+            "parent_id": komentar_id,
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let balasan_id = r.body["data"]["id"].as_i64().unwrap();
+    assert_eq!(r.body["data"]["parent_id"], komentar_id);
+
+    // Parent pada target lain ditolak.
+    let (ct, body) = multipart_caption("Cerita lain", None);
+    let lain = kirim_multipart(&state, &rina, ct, body).await;
+    let story_lain = lain.body["data"]["id"].as_i64().unwrap();
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/comment",
+        Some(&rina),
+        Some(json!({
+            "commentable_type": "lounge_story",
+            "commentable_id": story_lain,
+            "body": "Salah utas",
+            "parent_id": komentar_id,
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Like hati pada balasan + counts lounge_comment.
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/like",
+        Some(&sari),
+        Some(json!({ "likeable_type": "lounge_comment", "likeable_id": balasan_id })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["liked"], true);
+    assert_eq!(r.body["likes_count"], 1);
+    let uri = format!("/api/lounge/counts?likeable_type=lounge_comment&ids={balasan_id}");
+    let r = kirim(&state, Method::GET, &uri, Some(&budi), None).await;
+    assert_eq!(r.body["data"][0]["likes_count"], 1);
+    assert_eq!(r.body["data"][0]["liked_by_me"], false);
+
+    // Reaksi toggle unik per user+target+reaksi.
+    for (token, aktif, thumbs) in [(&sari, true, 1), (&rina, true, 2), (&sari, false, 1)] {
+        let r = kirim(
+            &state,
+            Method::POST,
+            "/api/lounge/reaction",
+            Some(token),
+            Some(json!({
+                "target_type": "lounge_comment",
+                "target_id": komentar_id,
+                "reaction": "thumbs",
+            })),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        assert_eq!(r.body["active"], aktif);
+        assert_eq!(r.body["counts"]["thumbs"], thumbs);
+    }
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/reaction",
+        Some(&sari),
+        Some(json!({ "target_type": "lounge_story", "target_id": story_id, "reaction": "heart" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Feed menyertakan komentar datar + like/reaksi/mention per node.
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?sort=oldest",
+        Some(&sari),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let item = &r.body["data"][0];
+    assert_eq!(item["id"], story_id);
+    assert_eq!(item["comments_count"], 2);
+    let comments = item["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["reactions"]["thumbs"], 1);
+    assert_eq!(
+        comments[0]["mentions"][0]["user_id"].as_u64(),
+        Some(uid_budi)
+    );
+    assert_eq!(comments[1]["parent_id"], komentar_id);
+    assert_eq!(comments[1]["likes_count"], 1);
+    assert_eq!(comments[1]["liked_by_me"], true);
+
+    // Resolved: bukan pemilik/admin ditolak, pemilik boleh, komentar asing ditolak.
+    let r = kirim(
+        &state,
+        Method::PATCH,
+        &format!("/api/lounge/story/{story_id}/resolved"),
+        Some(&sari),
+        Some(json!({ "comment_id": komentar_id })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = kirim(
+        &state,
+        Method::PATCH,
+        &format!("/api/lounge/story/{story_id}/resolved"),
+        Some(&budi),
+        Some(json!({ "comment_id": 999999 })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let r = kirim(
+        &state,
+        Method::PUT,
+        &format!("/api/lounge/story/{story_id}/resolved"),
+        Some(&budi),
+        Some(json!({ "comment_id": komentar_id })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["resolved_comment_id"], komentar_id);
+    assert_eq!(r.body["data"]["resolved_comment_id"], komentar_id);
+
+    // Filter resolved/mine/unanswered dan sort top/invalid.
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?filter=resolved",
+        Some(&sari),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["meta"]["total"], 1);
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?filter=mine",
+        Some(&rina),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["meta"]["total"], 1);
+    assert_eq!(r.body["data"][0]["id"], story_lain);
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?filter=unanswered",
+        Some(&sari),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["meta"]["total"], 1);
+    assert_eq!(r.body["data"][0]["id"], story_lain);
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?sort=top",
+        Some(&sari),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["data"][0]["id"], story_id);
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?sort=sembarang",
+        Some(&sari),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Edit story: bukan pemilik ditolak; pemilik menambah mention Rina
+    // (Sari tetap, tidak dinotifikasi ulang; Rina dinotifikasi sekali).
+    let r = kirim(
+        &state,
+        Method::PATCH,
+        &format!("/api/lounge/story/{story_id}"),
+        Some(&sari),
+        Some(json!({ "caption": "Diubah orang lain" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = kirim(
+        &state,
+        Method::PATCH,
+        &format!("/api/lounge/story/{story_id}"),
+        Some(&budi),
+        Some(json!({
+            "caption": "Halo @Sari Utas dan @Rina Utas",
+            "mention_user_ids": [uid_sari, uid_rina],
+        })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["edited"], true);
+    assert_eq!(r.body["data"]["mentions"].as_array().unwrap().len(), 2);
+    assert_eq!(jumlah_notif_mention(&pool, uid_sari).await, 1);
+    assert_eq!(jumlah_notif_mention(&pool, uid_rina).await, 1);
+
+    // Edit komentar: pemilik saja.
+    let r = kirim(
+        &state,
+        Method::PATCH,
+        &format!("/api/lounge/comment/{komentar_id}"),
+        Some(&budi),
+        Some(json!({ "body": "Diubah orang lain" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = kirim(
+        &state,
+        Method::PATCH,
+        &format!("/api/lounge/comment/{komentar_id}"),
+        Some(&sari),
+        Some(json!({ "body": "Sudah saya cek ulang" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["edited"], true);
+
+    // Hapus lunak komentar induk menyembunyikan balasannya dan membersihkan resolved.
+    let r = kirim(
+        &state,
+        Method::DELETE,
+        &format!("/api/lounge/comment/{komentar_id}"),
+        Some(&sari),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?sort=oldest",
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["data"][0]["comments_count"], 0);
+    assert_eq!(r.body["data"][0]["resolved_comment_id"], Value::Null);
+    // Like/reaksi ke komentar terhapus ditolak.
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/like",
+        Some(&rina),
+        Some(json!({ "likeable_type": "lounge_comment", "likeable_id": balasan_id })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // Balasan tidak bisa dipulihkan sebelum induknya.
+    let r = kirim(
+        &state,
+        Method::POST,
+        &format!("/api/lounge/comment/{balasan_id}/restore"),
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Restore induk memulihkan balasan yang ikut terhapus, tanpa notif ulang.
+    let r = kirim(
+        &state,
+        Method::POST,
+        &format!("/api/lounge/comment/{komentar_id}/restore"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/story?sort=oldest",
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["data"][0]["comments_count"], 2);
+    assert_eq!(jumlah_notif_mention(&pool, uid_budi).await, 1);
+
+    // Hapus lunak story menyembunyikan dari feed/counts; restore oleh pemilik.
+    let r = kirim(
+        &state,
+        Method::DELETE,
+        &format!("/api/lounge/story/{story_id}"),
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let uri = format!("/api/lounge/counts?likeable_type=lounge_story&ids={story_id}");
+    let r = kirim(&state, Method::GET, &uri, Some(&sari), None).await;
+    assert_eq!(r.body["data"][0]["likes_count"], 0);
+    assert_eq!(r.body["data"][0]["comments_count"], 0);
+    let r = kirim(
+        &state,
+        Method::POST,
+        &format!("/api/lounge/story/{story_id}/restore"),
+        Some(&sari),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = kirim(
+        &state,
+        Method::POST,
+        &format!("/api/lounge/story/{story_id}/restore"),
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["data"]["comments"].as_array().unwrap().len(), 2);
+    assert_eq!(jumlah_notif_mention(&pool, uid_sari).await, 1);
+
+    // Event baru diterbitkan.
+    let r = kirim(
+        &state,
+        Method::GET,
+        "/api/lounge/events?since=0&wait=1",
+        Some(&budi),
+        None,
+    )
+    .await;
+    let tipe: Vec<&str> = r.body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    for wajib in [
+        "reaction",
+        "resolved",
+        "story_edited",
+        "comment_edited",
+        "comment_deleted",
+        "comment_restored",
+        "story_deleted",
+        "story_restored",
+    ] {
+        assert!(tipe.contains(&wajib), "{wajib} tidak ada di {tipe:?}");
+    }
 
     pool.close().await;
     drop_db(name).await;
