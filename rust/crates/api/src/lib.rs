@@ -245,6 +245,32 @@ pub async fn require_auth(
         .map_err(|_| ApiError::unauthenticated())
 }
 
+/// Security header di semua respons API (pentest 19 Des 2026). CSP masih
+/// report-only; API JSON tidak memuat script, jadi kebijakannya ketat.
+async fn security_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    for (name, value) in [
+        ("strict-transport-security", "max-age=31536000; includeSubDomains"),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "SAMEORIGIN"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+        (
+            "content-security-policy-report-only",
+            "default-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'",
+        ),
+    ] {
+        headers
+            .entry(name)
+            .or_insert_with(|| axum::http::HeaderValue::from_static(value));
+    }
+    res
+}
+
 /// Router utama. Dipisah dari `main` supaya bisa diuji tanpa membuka port.
 pub fn app(config: &Config, state: AppState) -> Router {
     let permission_state = state.clone();
@@ -1391,6 +1417,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(axum::middleware::from_fn(security_headers))
 }
 
 /// Setara `config/cors.php`: `supports_credentials` aktif, sehingga header dan
