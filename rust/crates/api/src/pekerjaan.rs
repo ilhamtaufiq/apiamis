@@ -924,9 +924,7 @@ pub async fn index(
         return Ok(Json(json!({ "data": data })).into_response());
     }
 
-    // `(int) $request->get('per_page', 20)`; di bawah 1 jadi 20, di atas 100 jadi 100.
-    let pp = query.get("per_page").map_or(20, |v| php_int(v));
-    let per_page = if pp < 1 { 20 } else { pp.min(100) as u64 };
+    let per_page = index_per_page(&query);
     // Paginator::resolveCurrentPage: FILTER_VALIDATE_INT dan >= 1, selain itu halaman 1.
     let page = query
         .get("page")
@@ -989,9 +987,48 @@ pub async fn show(
     Ok(Json(json!({ "data": data })).into_response())
 }
 
+/// Ukuran halaman daftar pekerjaan: `(int) $request->get('per_page', 20)`;
+/// di bawah 1 jadi 20, di atas 100 jadi 100. `limit` diterima sebagai alias
+/// bila `per_page` tidak ada (temuan pentest 2026-12-19), dengan aturan yang
+/// sama; mode semua baris tetap hanya lewat `per_page=-1`.
+fn index_per_page(query: &HashMap<String, String>) -> u64 {
+    let pp = query
+        .get("per_page")
+        .or_else(|| query.get("limit"))
+        .map_or(20, |v| php_int(v));
+    if pp < 1 {
+        20
+    } else {
+        pp.min(100) as u64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_per_page_honors_limit_alias_and_cap() {
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(index_per_page(&q(&[])), 20);
+        assert_eq!(index_per_page(&q(&[("per_page", "5")])), 5);
+        assert_eq!(index_per_page(&q(&[("limit", "1")])), 1);
+        assert_eq!(index_per_page(&q(&[("limit", "999999")])), 100);
+        assert_eq!(index_per_page(&q(&[("per_page", "200")])), 100);
+        // per_page menang atas limit; limit=-1 bukan mode semua baris.
+        assert_eq!(
+            index_per_page(&q(&[("per_page", "30"), ("limit", "1")])),
+            30
+        );
+        for bad in ["0", "-1", "abc", ""] {
+            assert_eq!(index_per_page(&q(&[("limit", bad)])), 20);
+        }
+    }
 
     #[test]
     fn only_full_access_roles_pass_the_gate() {
