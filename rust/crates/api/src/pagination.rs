@@ -29,19 +29,32 @@ pub struct PageParams {
     pub per_page: u64,
 }
 
+/// Ukuran halaman dari query: `per_page` adalah konvensi utama, `limit`
+/// diterima sebagai alias (temuan pentest 2026-12-19: `?limit=1` sebelumnya
+/// diabaikan diam-diam). `per_page` yang valid menang bila keduanya ada.
+/// Nilai tidak valid, 0, atau negatif jatuh ke `default`, lalu dijepit
+/// `MAX_PER_PAGE`.
+pub fn per_page_param(query: &HashMap<String, String>, default: u64) -> u64 {
+    let parsed = |key: &str| {
+        query
+            .get(key)
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|p| *p >= 1)
+    };
+    cap_per_page(
+        parsed("per_page")
+            .or_else(|| parsed("limit"))
+            .unwrap_or(default),
+    )
+}
+
 pub fn page_params(query: &HashMap<String, String>) -> PageParams {
     let page = query
         .get("page")
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|p| *p >= 1)
         .unwrap_or(1);
-    let per_page = cap_per_page(
-        query
-            .get("per_page")
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|p| *p >= 1)
-            .unwrap_or(DEFAULT_PER_PAGE),
-    );
+    let per_page = per_page_param(query, DEFAULT_PER_PAGE);
     PageParams { page, per_page }
 }
 
@@ -291,5 +304,40 @@ mod tests {
         // ditangani handler masing-masing dengan cap MAX_ALL_ROWS.
         assert_eq!(page_params(&q("-1")).per_page, DEFAULT_PER_PAGE);
         assert_eq!(cap_per_page(50), 50);
+    }
+
+    #[test]
+    fn limit_is_alias_for_per_page() {
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        // limit dihormati, termasuk nilai kecil dari temuan pentest.
+        assert_eq!(page_params(&q(&[("limit", "1")])).per_page, 1);
+        assert_eq!(page_params(&q(&[("limit", "50")])).per_page, 50);
+        // Cap maksimum tetap berlaku untuk limit.
+        assert_eq!(
+            page_params(&q(&[("limit", "999999")])).per_page,
+            MAX_PER_PAGE
+        );
+        // per_page valid menang atas limit; per_page invalid jatuh ke limit.
+        assert_eq!(
+            page_params(&q(&[("per_page", "20"), ("limit", "1")])).per_page,
+            20
+        );
+        assert_eq!(
+            page_params(&q(&[("per_page", "abc"), ("limit", "5")])).per_page,
+            5
+        );
+        // Invalid/0/negatif aman: default.
+        for bad in ["0", "-1", "abc", ""] {
+            assert_eq!(
+                page_params(&q(&[("limit", bad)])).per_page,
+                DEFAULT_PER_PAGE
+            );
+        }
+        assert_eq!(per_page_param(&HashMap::new(), 20), 20);
     }
 }

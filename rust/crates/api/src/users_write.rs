@@ -618,13 +618,8 @@ pub async fn index(
     axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     require_auth(&state, &headers).await?;
-    let per_page = crate::pagination::cap_per_page(
-        query
-            .get("per_page")
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v >= 1)
-            .unwrap_or(15),
-    );
+    // `limit` diterima sebagai alias `per_page` (lihat pagination::per_page_param).
+    let per_page = crate::pagination::per_page_param(&query, 15);
     let page = query
         .get("page")
         .and_then(|v| v.parse::<u64>().ok())
@@ -671,7 +666,7 @@ pub async fn index(
             .await
             .map_err(internal)?
         {
-            data.push(v);
+            data.push(list_item(v));
         }
     }
     let base = format!("{}/api/users", state.app_url.trim_end_matches('/'));
@@ -730,4 +725,37 @@ pub async fn me_raw(
         "created_at": carbon_json(created),
         "updated_at": carbon_json(updated),
     })))
+}
+
+/// Item daftar `GET /api/users`: sama dengan resource detail, tanpa
+/// `permissions` per user. Daftar permission tiap user tidak dipakai UI
+/// daftar/picker (form edit mengambil `GET /api/users/{id}`), jadi tidak
+/// perlu ikut terkirim untuk semua baris. Field lain yang tampak sensitif
+/// dipertahankan karena dipakai UI: `nip` ditampilkan di tabel users dan
+/// `whatsapp` dipakai hitungan penerima broadcast.
+fn list_item(mut v: Value) -> Value {
+    if let Some(m) = v.as_object_mut() {
+        m.remove("permissions");
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_item_drops_permissions_only() {
+        let v = json!({
+            "id": 1, "name": "A", "email": "a@b.c", "nip": "123",
+            "whatsapp": "08", "roles": [], "permissions": [{"id": 1, "name": "x"}],
+            "bidangs": []
+        });
+        let item = list_item(v);
+        assert!(item.get("permissions").is_none());
+        assert_eq!(item["nip"], "123");
+        assert_eq!(item["whatsapp"], "08");
+        assert!(item.get("roles").is_some());
+        assert!(item.get("bidangs").is_some());
+    }
 }
