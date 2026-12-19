@@ -167,6 +167,10 @@ Bentuk request/response dan aturan akses adalah kontrak dengan tiga klien. Jika 
 
 Dokumentasi operasional lebih lanjut ada di [`docs/backend/`](docs/backend/), termasuk referensi API, database, izin rute, dan kunci API publik.
 
+## Kontribusi
+
+Baca [CONTRIBUTING.md](CONTRIBUTING.md) untuk alur branch, verifikasi lokal, dan cara membuka pull request. Judul dan isi PR dapat di-generate otomatis dari commit dan file yang berubah dengan `node scripts/git-pr.mjs --dry-run`; keterangan merge di-generate dengan `node scripts/git-merge.mjs <nomor-pr>`.
+
 ## Lisensi
 
-[MIT](LICENSE) — Copyright (c) 2025 ARUMANIS. Dependensi pihak ketiga beserta lisensinya dicatat di [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE) — Copyright (c) 2025 arumanis. Dependensi pihak ketiga beserta lisensinya dicatat di [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
