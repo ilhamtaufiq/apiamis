@@ -25,3 +25,13 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "limit", "request-id", "timeout", "trace", "uuid"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Profile release diarahkan ke kecepatan build deploy: opt-level 2 (bukan 3) dan
+# codegen-units lebih banyak agar crate api yang besar ter-compile lebih paralel,
+# dengan trade-off optimasi runtime sedikit lebih rendah (beban API didominasi IO
+# database/jaringan). incremental mempercepat build ulang di cache target Docker,
+# dengan trade-off artefak cache lebih besar.
+[profile.release]
+opt-level = 2
+codegen-units = 64
+incremental = true

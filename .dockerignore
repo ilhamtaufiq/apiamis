@@ -38,6 +38,12 @@ __pycache__/
 ~$*
 
 # ============ Test & scaffolding lokal ============
+# Test dan fixture Rust hanya dipakai cargo test lokal (fixture di-include_str
+# dari modul #[cfg(test)] dan test integrasi), tidak di-compile pada build
+# release Docker; mengecualikannya dari konteks Docker mencegah perubahan
+# test saja memicu layer build ulang. cargo test lokal tidak terpengaruh.
+/rust/crates/*/tests
+/rust/fixtures
 /tests
 /scratch
 /tmp_template
