@@ -3,14 +3,19 @@
 # meneruskan /, /up, dan /api ke binary Rust.
 
 # Stage 1: binary Rust (apiamis-api)
-FROM rust:1-bookworm AS rust-build
-RUN apt-get update && apt-get install -y --no-install-recommends cmake clang \
+# Versi Rust di-pin agar rilis Rust baru tidak menghanguskan cache dependensi
+# dan mengubah hasil build tanpa disadari; naikkan versi ini secara manual.
+FROM rust:1.100-bookworm AS rust-build
+# mold mempercepat link akhir binary. cmake/clang tidak lagi diperlukan karena
+# provider TLS disatukan ke ring (aws-lc-sys, satu-satunya pemakai cmake, hilang);
+# gcc bawaan image rust cukup untuk ring dan zstd-sys.
+RUN apt-get update && apt-get install -y --no-install-recommends mold \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/rust
 COPY rust/ ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/rust/target \
-    cargo build --release -p api --locked \
+    RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo build --release -p api --locked \
     && cp target/release/api /usr/local/bin/apiamis-api
 
 # Stage 2: runtime tanpa PHP
