@@ -34,7 +34,7 @@ use crate::{
     dashboard::{rows, Bind},
     desa::internal,
     foto::COLLECTION as FOTO_COLLECTION,
-    media, php, require_auth, AppState,
+    media, php, require_auth, storage_guard, AppState,
 };
 
 const FOTO_MODEL: &str = "App\\Models\\Foto";
@@ -474,6 +474,7 @@ async fn search_foto(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Value)>, sqlx::
         let tahun_row: Option<String> = row.try_get("tahun")?;
         let (image_url, _thumb) =
             media::first_urls(ctx.pool, ctx.app_url, FOTO_MODEL, id as u64, FOTO_COLLECTION).await?;
+        let image_url = storage_guard::sign_storage_url(&image_url);
         out.push((
             "Dokumentasi",
             json!({

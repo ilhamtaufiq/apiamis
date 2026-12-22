@@ -14,7 +14,10 @@ use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 use std::collections::HashMap;
 
-use crate::{desa::internal, format::iso8601_utc, maintenance, require_auth, AppState};
+use crate::{
+    bidang, desa::internal, format::iso8601_utc, maintenance, require_auth, storage_guard,
+    AppState,
+};
 
 /// Bentuk Carbon mentah (`toJSON`) untuk kolom datetime model Eloquent.
 /// Format belum diverifikasi terhadap produksi (lihat T17).
@@ -38,13 +41,29 @@ pub fn is_filled(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Nilai dan `is_configured` yang dikirim untuk satu setting.
-/// `media_url` dipakai untuk tipe `file`: `Some` berarti ada berkas.
+/// Nilai dan `is_configured` yang dikirim untuk satu setting, dilihat
+/// publik (tanpa login admin). Lihat `setting_view_for`.
 pub fn setting_view(
     key: &str,
     kind: &str,
     value: Option<&str>,
     media_url: Option<String>,
+) -> (Value, bool) {
+    setting_view_for(key, kind, value, media_url, false)
+}
+
+/// Sama dengan `setting_view`, dengan kesadaran peran penonton: berkas
+/// setting non-publik (mis. `kontrak_template_*`) hanya memuat URL-nya
+/// untuk admin. Untuk publik nilainya `null` tetapi `is_configured`
+/// tetap menunjukkan berkas ada, supaya UI tidak mengira template kosong.
+/// Jalur admin mengunduh template tetap lewat
+/// `GET /api/app-settings/kontrak-templates/{key}/download`.
+pub fn setting_view_for(
+    key: &str,
+    kind: &str,
+    value: Option<&str>,
+    media_url: Option<String>,
+    viewer_is_admin: bool,
 ) -> (Value, bool) {
     let (mut out, mut configured) = if is_hidden_setting(key) {
         (Value::Null, is_filled(value))
@@ -55,10 +74,29 @@ pub fn setting_view(
         )
     };
     if kind == "file" {
-        out = media_url.clone().map_or(Value::Null, Value::String);
         configured = media_url.is_some();
+        out = if viewer_is_admin || storage_guard::is_public_setting_key(key) {
+            media_url.map_or(Value::Null, Value::String)
+        } else {
+            Value::Null
+        };
     }
     (out, configured)
+}
+
+/// Apakah request membawa token admin yang sah. Token tidak ada/tidak sah
+/// berarti bukan admin (endpoint ini publik).
+async fn viewer_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(token) = crate::session::token_from_headers(headers, &state.session) else {
+        return false;
+    };
+    let Ok(user) = auth::authenticate(&state.pool, &token).await else {
+        return false;
+    };
+    match auth::login::roles_of(&state.pool, user.user_id).await {
+        Ok(roles) => bidang::is_admin_roles(&roles),
+        Err(_) => false,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,8 +151,13 @@ async fn setting_media_url(
     }))
 }
 
-/// `GET /api/app-settings`: publik, `{"data": [...]}`.
-pub async fn index(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+/// `GET /api/app-settings`: publik, `{"data": [...]}`. URL berkas setting
+/// non-publik (template kontrak dan sejenisnya) hanya untuk admin.
+pub async fn index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let viewer_is_admin = viewer_is_admin(&state, &headers).await;
     let rows = settings(&state.pool).await.map_err(internal)?;
     let mut data = Vec::with_capacity(rows.len());
     for s in &rows {
@@ -125,7 +168,8 @@ pub async fn index(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
         } else {
             None
         };
-        let (value, configured) = setting_view(&s.key, &s.kind, s.value.as_deref(), media_url);
+        let (value, configured) =
+            setting_view_for(&s.key, &s.kind, s.value.as_deref(), media_url, viewer_is_admin);
         data.push(json!({
             "id": s.id,
             "key": s.key,
@@ -320,6 +364,29 @@ mod tests {
         let (v, configured) = setting_view("logo", "file", None, None);
         assert_eq!(v, Value::Null);
         assert!(!configured);
+    }
+
+    #[test]
+    fn private_file_setting_url_is_admin_only() {
+        let url = Some("http://x/storage/9/template.docx".to_string());
+        // Publik: URL template tidak bocor, tetapi status terkonfigurasi tetap.
+        let (v, configured) =
+            setting_view_for("kontrak_template_spk", "file", None, url.clone(), false);
+        assert_eq!(v, Value::Null);
+        assert!(configured);
+        // Admin tetap melihat URL-nya.
+        let (v, configured) =
+            setting_view_for("kontrak_template_spk", "file", None, url.clone(), true);
+        assert_eq!(v, json!("http://x/storage/9/template.docx"));
+        assert!(configured);
+        // Key file tak dikenal juga privat untuk publik.
+        let (v, _) = setting_view_for("berkas_lain", "file", None, url.clone(), false);
+        assert_eq!(v, Value::Null);
+        // Logo/favicon/cover login tetap publik.
+        for key in ["logo", "favicon", "login_cover"] {
+            let (v, _) = setting_view_for(key, "file", None, url.clone(), false);
+            assert_eq!(v, json!("http://x/storage/9/template.docx"), "{key}");
+        }
     }
 
     #[test]

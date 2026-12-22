@@ -138,6 +138,7 @@ pub mod route_permission;
 pub mod route_permissions;
 pub mod route_permissions_sync;
 pub mod session;
+pub mod storage_guard;
 pub mod sk;
 pub mod skp_atasan;
 pub mod skp_bukti;
@@ -281,6 +282,17 @@ pub fn app(config: &Config, state: AppState) -> Router {
         // Sama seperti `health: '/up'` di bootstrap/app.php (Laravel).
         .route("/", get(root))
         .route("/up", get(up))
+        // Guard berkas media: klasifikasi publik/privat + otorisasi per
+        // koleksi (lihat storage_guard). Inert di produksi selama Apache
+        // masih meng-alias /storage statis; cutover adalah PR terpisah.
+        .route(
+            "/storage/{media_id}/{file}",
+            get(storage_guard::serve),
+        )
+        .route(
+            "/storage/{media_id}/conversions/{file}",
+            get(storage_guard::serve_conversion),
+        )
         .route("/api/health", get(health))
         .route("/api/kecamatan", get(kecamatan::index))
         .route("/api/kecamatan", post(kecamatan_write::store))
@@ -1543,6 +1555,28 @@ mod tests {
     #[tokio::test]
     async fn unknown_route_returns_laravel_style_404() {
         let (status, body) = get_json("/tidak-ada").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, json!({ "message": "Not Found." }));
+    }
+
+    #[tokio::test]
+    async fn storage_guard_routes_are_registered() {
+        // POST ke route GET-only menjawab 405 bila route terdaftar;
+        // fallback menjawab 404. Membuktikan kedua route guard ada di
+        // router produksi tanpa butuh database.
+        for path in ["/storage/1/berkas.pdf", "/storage/1/conversions/berkas-thumb.jpg"] {
+            let res = send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+        }
+        // media_id bukan angka ditolak handler sebagai 404 sebelum query DB.
+        let (status, body) = get_json("/storage/bukan-angka/berkas.pdf").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, json!({ "message": "Not Found." }));
     }

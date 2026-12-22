@@ -470,7 +470,7 @@ async fn validate_kontrak_member(
 /// Otorisasi satu berkas (show/update/destroy/bulk): berhak atas pekerjaan primer,
 /// atau — bila berkas terikat kontrak — atas salah satu pekerjaan anggota kontrak
 /// itu. Bukan anggota tetap ditolak seperti sebelumnya.
-async fn ensure_berkas_scope(
+pub(crate) async fn ensure_berkas_scope(
     state: &AppState,
     actor: u64,
     row: &BerkasRow,
@@ -575,7 +575,7 @@ pub(crate) async fn nested_resource(
 }
 
 /// Berkas terlihat untuk pengawas: milik sendiri, atau berjudul bersama yang aktif (sama dengan daftar).
-async fn visible_to_field(pool: &MySqlPool, actor: u64, row: &BerkasRow) -> Result<bool, ApiError> {
+pub(crate) async fn visible_to_field(pool: &MySqlPool, actor: u64, row: &BerkasRow) -> Result<bool, ApiError> {
     if row.uploaded_by == Some(actor as i64) {
         return Ok(true);
     }

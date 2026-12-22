@@ -28,7 +28,7 @@ use crate::{
     bidang::BidangAccess,
     capaian_bidang::persen,
     dashboard::{rows, Bind},
-    php,
+    php, storage_guard,
     AppState,
 };
 
@@ -506,7 +506,7 @@ async fn build(
             let file: String = r.try_get("file").unwrap_or_default();
             json!({
                 "media_id": media_id,
-                "url": format!("/storage/{media_id}/{file}"),
+                "url": storage_guard::sign_storage_url(&format!("/storage/{media_id}/{file}")),
                 "keterangan": r.try_get::<Option<String>, _>("keterangan").ok().flatten(),
                 "nama": r.try_get::<String, _>("nama").unwrap_or_default(),
                 "tanggal": r.try_get::<Option<NaiveDate>, _>("tgl").ok().flatten().map(|d| d.to_string()),
@@ -691,7 +691,7 @@ async fn build_detail(
             let file: String = r.try_get("file").unwrap_or_default();
             json!({
                 "media_id": media_id,
-                "url": format!("/storage/{media_id}/{file}"),
+                "url": storage_guard::sign_storage_url(&format!("/storage/{media_id}/{file}")),
                 "keterangan": r.try_get::<Option<String>, _>("keterangan").ok().flatten(),
             })
         })
