@@ -451,3 +451,541 @@ async fn pengawas_sees_own_and_shared_titles_only() {
         .await
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// Mirror berkas kontrak satu sumber (migrasi 0033)
+// ---------------------------------------------------------------------------
+
+async fn mirror_cleanup(pool: &MySqlPool, tag: &str) {
+    let berkas: Vec<i64> =
+        sqlx::query_scalar("SELECT CAST(id AS SIGNED) FROM tbl_berkas WHERE jenis_dokumen LIKE ?")
+            .bind(format!("%{tag}%"))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    for b in &berkas {
+        sqlx::query(
+            "DELETE FROM media WHERE model_type = 'App\\\\Models\\\\Berkas' AND model_id = ?",
+        )
+        .bind(b)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM tbl_audit_logs WHERE auditable_type = 'App\\\\Models\\\\Berkas' AND auditable_id = ?")
+            .bind(b)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM tbl_berkas WHERE jenis_dokumen LIKE ?")
+        .bind(format!("%{tag}%"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let kontrak: Vec<i64> = sqlx::query_scalar(
+        "SELECT CAST(id AS SIGNED) FROM tbl_kontrak WHERE kode_paket LIKE 'UJI-BERKAS-MIRROR%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let pekerjaan: Vec<i64> = sqlx::query_scalar(
+        "SELECT CAST(id AS SIGNED) FROM tbl_pekerjaan WHERE nama_paket LIKE 'UJI Berkas Mirror%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let users: Vec<u64> =
+        sqlx::query_scalar("SELECT id FROM users WHERE email LIKE 'uji-berkas-mirror-%'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    for k in &kontrak {
+        sqlx::query("DELETE FROM kontrak_pekerjaan WHERE kontrak_id = ?")
+            .bind(k)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for p in &pekerjaan {
+        sqlx::query("DELETE FROM kontrak_pekerjaan WHERE pekerjaan_id = ?")
+            .bind(p)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM user_pekerjaan WHERE pekerjaan_id = ?")
+            .bind(p)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for u in &users {
+        sqlx::query("DELETE FROM user_pekerjaan WHERE user_id = ?")
+            .bind(u)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM tbl_audit_logs WHERE user_id = ?")
+            .bind(u)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = ?")
+            .bind(u)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for k in &kontrak {
+        sqlx::query("DELETE FROM tbl_kontrak WHERE id = ?")
+            .bind(k)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for p in &pekerjaan {
+        sqlx::query("DELETE FROM tbl_pekerjaan WHERE id = ?")
+            .bind(p)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    for u in &users {
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(u)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+async fn mirror_user(pool: &MySqlPool, email: &str) -> u64 {
+    sqlx::query("DELETE FROM users WHERE email = ?")
+        .bind(email)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO users (name, email, password, created_at, updated_at) VALUES ('Uji Mirror', ?, 'x', NOW(), NOW())")
+        .bind(email)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query_scalar("SELECT id FROM users WHERE email = ?")
+        .bind(email)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn mirror_pekerjaan(pool: &MySqlPool, nama: &str) -> i64 {
+    sqlx::query("INSERT INTO tbl_pekerjaan (nama_paket, pagu, is_konsultan, created_at, updated_at) VALUES (?, 0, 1, NOW(), NOW())")
+        .bind(nama)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_id() as i64
+}
+
+async fn mirror_berkas(
+    pool: &MySqlPool,
+    pekerjaan_id: i64,
+    kontrak_id: Option<i64>,
+    jenis: &str,
+    by: u64,
+) -> i64 {
+    sqlx::query("INSERT INTO tbl_berkas (pekerjaan_id, kontrak_id, jenis_dokumen, uploaded_by, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())")
+        .bind(pekerjaan_id)
+        .bind(kontrak_id)
+        .bind(jenis)
+        .bind(by)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_id() as i64
+}
+
+fn mirror_ids(list: &Value) -> Vec<i64> {
+    let mut ids: Vec<i64> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_i64().unwrap())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn mirror_find<'v>(list: &'v Value, id: i64) -> &'v Value {
+    list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"].as_i64() == Some(id))
+        .unwrap_or_else(|| panic!("berkas {id} tidak ada di {list}"))
+}
+
+/// Mirror satu sumber: daftar kontrak tanpa duplikat, mirror di pekerjaan
+/// anggota lain, otorisasi anggota vs bukan anggota, store/update kontrak_id.
+#[tokio::test]
+#[ignore = "butuh DATABASE_URL dan migrasi 0033"]
+async fn berkas_kontrak_mirror_daftar_dan_otorisasi() {
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL belum di-set");
+    let pool = MySqlPool::connect(&url).await.unwrap();
+    let storage = std::env::temp_dir().join(format!("uji-berkas-mirror-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&storage);
+    std::env::set_var("PUBLIC_STORAGE_PATH", &storage);
+    let tag = format!("UJI-MIRROR-{}", std::process::id());
+    mirror_cleanup(&pool, &tag).await;
+
+    let admin = make_admin(&pool).await;
+    let token_admin = auth::login::create_token(&pool, admin, "uji-berkas-mirror")
+        .await
+        .unwrap();
+    // Anggota: tanpa role, hanya ditugaskan ke pekerjaan B. Bukan anggota: tanpa penugasan.
+    let member = mirror_user(&pool, "uji-berkas-mirror-anggota@example.test").await;
+    let outsider = mirror_user(&pool, "uji-berkas-mirror-luar@example.test").await;
+    let token_member = auth::login::create_token(&pool, member, "uji-berkas-mirror")
+        .await
+        .unwrap();
+    let token_outsider = auth::login::create_token(&pool, outsider, "uji-berkas-mirror")
+        .await
+        .unwrap();
+
+    let a = mirror_pekerjaan(&pool, "UJI Berkas Mirror A").await;
+    let b = mirror_pekerjaan(&pool, "UJI Berkas Mirror B").await;
+    let c = mirror_pekerjaan(&pool, "UJI Berkas Mirror C").await;
+    let kontrak: i64 = sqlx::query("INSERT INTO tbl_kontrak (id_pekerjaan, kode_paket, spk, created_at, updated_at) VALUES (?, ?, NULL, NOW(), NOW())")
+        .bind(a)
+        .bind(format!("UJI-BERKAS-MIRROR-{}", std::process::id()))
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_id() as i64;
+    for p in [a, b] {
+        sqlx::query("INSERT INTO kontrak_pekerjaan (kontrak_id, pekerjaan_id, created_at, updated_at) VALUES (?, ?, NOW(), NOW())")
+            .bind(kontrak)
+            .bind(p)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO user_pekerjaan (user_id, pekerjaan_id, created_at, updated_at) VALUES (?, ?, NOW(), NOW())")
+        .bind(member)
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let b_kontrak = mirror_berkas(&pool, a, Some(kontrak), &format!("Kontrak {tag}"), admin).await;
+    let b_a = mirror_berkas(&pool, a, None, &format!("BiasaA {tag}"), admin).await;
+    let b_b = mirror_berkas(&pool, b, None, &format!("BiasaB {tag}"), admin).await;
+    let b_luar = mirror_berkas(&pool, c, None, &format!("Luar {tag}"), admin).await;
+
+    // Daftar kontrak: berkas kontrak + berkas pekerjaan anggota, tanpa
+    // duplikat, berkas pekerjaan luar tidak ikut, mirror=false semua.
+    let (status, list) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?kontrak_id={kontrak}&search={tag}&per_page=100"),
+        &token_admin,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let mut expected = vec![b_kontrak, b_a, b_b];
+    expected.sort_unstable();
+    assert_eq!(mirror_ids(&list), expected, "daftar kontrak tanpa duplikat");
+    let row = mirror_find(&list, b_kontrak);
+    assert_eq!(row["mirror"], false);
+    assert_eq!(row["dari_kontrak"], true);
+    assert_eq!(row["sumber"], "kontrak");
+    assert_eq!(row["kontrak_id"], kontrak);
+    assert_eq!(row["pekerjaan"]["id"], a);
+    let row = mirror_find(&list, b_b);
+    assert_eq!(row["mirror"], false);
+    assert_eq!(row["dari_kontrak"], false);
+    assert_eq!(row["sumber"], "pekerjaan");
+    assert!(row["kontrak_id"].is_null());
+
+    // Daftar pekerjaan anggota lain: berkas sendiri + mirror berkas kontrak.
+    let (status, list) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?pekerjaan_id={b}&search={tag}&per_page=100"),
+        &token_admin,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let mut expected = vec![b_kontrak, b_b];
+    expected.sort_unstable();
+    assert_eq!(mirror_ids(&list), expected);
+    let row = mirror_find(&list, b_kontrak);
+    assert_eq!(row["mirror"], true);
+    assert_eq!(row["dari_kontrak"], true);
+    assert_eq!(row["pekerjaan_id"], a, "pekerjaan sumber tetap primer");
+    assert_eq!(mirror_find(&list, b_b)["mirror"], false);
+
+    // Di pekerjaan primernya sendiri berkas kontrak bukan mirror.
+    let (status, list) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?pekerjaan_id={a}&search={tag}&per_page=100"),
+        &token_admin,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(mirror_find(&list, b_kontrak)["mirror"], false);
+
+    // Daftar global tidak berubah: semua berkas sekali, mirror=false.
+    let (status, list) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?search={tag}&per_page=100"),
+        &token_admin,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let mut expected = vec![b_kontrak, b_a, b_b, b_luar];
+    expected.sort_unstable();
+    assert_eq!(mirror_ids(&list), expected);
+    assert!(list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["mirror"] == false));
+
+    // Otorisasi anggota (ditugaskan ke B) vs bukan anggota.
+    let (status, list) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?kontrak_id={kontrak}&search={tag}&per_page=100"),
+        &token_member,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(mirror_ids(&list).contains(&b_kontrak));
+    let (status, list) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?pekerjaan_id={b}&search={tag}&per_page=100"),
+        &token_member,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(mirror_find(&list, b_kontrak)["mirror"], true);
+    let (status, shown) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas/{b_kontrak}"),
+        &token_member,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["data"]["kontrak_id"], kontrak);
+    assert_eq!(shown["data"]["mirror"], false);
+
+    let (status, _) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?kontrak_id={kontrak}&search={tag}"),
+        &token_outsider,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "bukan anggota kontrak");
+    let (status, _) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas/{b_kontrak}"),
+        &token_outsider,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, list) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/berkas?pekerjaan_id={b}&search={tag}&per_page=100"),
+        &token_outsider,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert!(
+        list["data"].as_array().unwrap().is_empty(),
+        "tanpa akses pekerjaan yang diminta, mirror tidak bocor: {list}"
+    );
+
+    // Relasi berkas pada detail dan media pekerjaan B ikut memuat mirror.
+    let (status, detail) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/pekerjaan/{b}"),
+        &token_admin,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let relasi = detail["data"]["berkas"].as_array().unwrap();
+    let mirror_row = relasi
+        .iter()
+        .find(|r| r["id"].as_i64() == Some(b_kontrak))
+        .expect("mirror ada di detail pekerjaan B");
+    assert_eq!(mirror_row["mirror"], true);
+    assert_eq!(mirror_row["kontrak_id"], kontrak);
+    assert!(
+        mirror_row.get("pekerjaan").is_none(),
+        "nested tanpa pekerjaan"
+    );
+    let (status, media) = send(
+        &pool,
+        Method::GET,
+        &format!("/api/pekerjaan/{b}/media"),
+        &token_admin,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{media}");
+    assert!(media["berkas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"].as_i64() == Some(b_kontrak) && r["mirror"] == true));
+
+    // Store manual dengan kontrak_id: pekerjaan anggota sah, bukan anggota
+    // dan kontrak tidak ada ditolak validasi.
+    let pdf = b"%PDF-1.4 uji mirror".to_vec();
+    let jenis_manual = format!("Manual {tag}");
+    let (status, created) = send(
+        &pool,
+        Method::POST,
+        "/api/berkas",
+        &token_admin,
+        Some(multipart(
+            &[
+                ("pekerjaan_id", &b.to_string()),
+                ("kontrak_id", &kontrak.to_string()),
+                ("jenis_dokumen", &jenis_manual),
+            ],
+            Some(("manual.pdf", &pdf)),
+        )),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["data"]["kontrak_id"], kontrak);
+    assert_eq!(created["data"]["dari_kontrak"], true);
+    assert_eq!(created["data"]["sumber"], "kontrak");
+    assert_eq!(created["data"]["mirror"], false);
+    let b_manual = created["data"]["id"].as_i64().unwrap();
+
+    let (status, rejected) = send(
+        &pool,
+        Method::POST,
+        "/api/berkas",
+        &token_admin,
+        Some(multipart(
+            &[
+                ("pekerjaan_id", &c.to_string()),
+                ("kontrak_id", &kontrak.to_string()),
+                ("jenis_dokumen", &jenis_manual),
+            ],
+            Some(("manual.pdf", &pdf)),
+        )),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+    let (status, rejected) = send(
+        &pool,
+        Method::POST,
+        "/api/berkas",
+        &token_admin,
+        Some(multipart(
+            &[
+                ("pekerjaan_id", &b.to_string()),
+                ("kontrak_id", "999999999"),
+                ("jenis_dokumen", &jenis_manual),
+            ],
+            Some(("manual.pdf", &pdf)),
+        )),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+
+    // Update: kosongkan kontrak_id, pasang lagi, lalu pindah ke pekerjaan
+    // bukan anggota dengan kontrak terpasang ditolak.
+    let (status, updated) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/berkas/{b_manual}"),
+        &token_admin,
+        Some(multipart(&[("_method", "PUT"), ("kontrak_id", "")], None)),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(updated["data"]["kontrak_id"].is_null());
+    assert_eq!(updated["data"]["sumber"], "pekerjaan");
+    let (status, updated) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/berkas/{b_manual}"),
+        &token_admin,
+        Some(multipart(
+            &[("_method", "PUT"), ("kontrak_id", &kontrak.to_string())],
+            None,
+        )),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["data"]["kontrak_id"], kontrak);
+    let (status, rejected) = send(
+        &pool,
+        Method::POST,
+        &format!("/api/berkas/{b_manual}"),
+        &token_admin,
+        Some(multipart(
+            &[("_method", "PUT"), ("pekerjaan_id", &c.to_string())],
+            None,
+        )),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejected}");
+
+    // Bulk destroy tetap jalan untuk berkas kontrak.
+    let (status, msg) = send(
+        &pool,
+        Method::DELETE,
+        "/api/berkas/bulk",
+        &token_admin,
+        None,
+        Some(serde_json::json!({ "ids": [b_manual] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{msg}");
+    assert_eq!(msg["deleted"], 1);
+
+    mirror_cleanup(&pool, &tag).await;
+    let _ = std::fs::remove_dir_all(&storage);
+}

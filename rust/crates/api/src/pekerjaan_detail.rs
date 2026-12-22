@@ -143,7 +143,11 @@ pub async fn build(
 
     let mut berkas_list = Vec::new();
     for b in berkas::rows_for_pekerjaan(pool, row.id as i64).await? {
-        berkas_list.push(berkas::nested_resource(pool, &state.app_url, &b).await?);
+        // Mirror berkas kontrak: baris yang pekerjaan primernya pekerjaan
+        // anggota lain ditandai `mirror=true`, pekerjaan sumber tetap terbaca
+        // dari `pekerjaan_id` pada resource.
+        let mirror = b.pekerjaan_id != row.id as i64;
+        berkas_list.push(berkas::nested_resource(pool, &state.app_url, &b, mirror).await?);
     }
     out.insert("berkas".into(), Value::Array(berkas_list));
 
