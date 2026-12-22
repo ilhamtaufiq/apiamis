@@ -886,7 +886,8 @@ async fn dokumen_impor_dan_zip() {
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["message"], "The selected jenis paket is invalid.");
 
-    // Impor: satu berhasil, satu 404, satu seksi lama (ditolak sebelum unduh).
+    // Impor: Penawaran + SPSE + legacy "SPSE Dokumen" berhasil, satu 404,
+    // satu seksi lama (ditolak sebelum unduh), satu jenis tak dikenal.
     let pekerjaan = insert_pekerjaan(&pool, "UJI PS dokumen Irigasi").await;
     let (s, b) = send(
         &pool,
@@ -897,31 +898,46 @@ async fn dokumen_impor_dan_zip() {
             "pekerjaan_id": pekerjaan,
             "kode_paket": "UJI-PS-KODE-1",
             "documents": [
-                { "url": format!("{base}/uji-ok/dl/rab-uji.pdf"), "jenis_dokumen": "SPSE Dokumen", "label": "RAB Uji" },
-                { "url": format!("{base}/uji-ok/dl/rusak.pdf"), "jenis_dokumen": "SPSE Dokumen" },
-                { "url": format!("{base}/uji-ok/nontender/77/pengumumanlelang"), "jenis_dokumen": "SPSE Dokumen" },
+                { "url": format!("{base}/uji-ok/dl/rab-uji.pdf"), "jenis_dokumen": "Penawaran", "label": "RAB Uji" },
+                { "url": format!("{base}/uji-ok/dl/rusak.pdf"), "jenis_dokumen": "SPSE" },
+                { "url": format!("{base}/uji-ok/nontender/77/pengumumanlelang"), "jenis_dokumen": "SPSE" },
                 { "url": format!("{base}/uji-ok/dl/rab-uji.pdf"), "jenis_dokumen": "RAB" },
+                { "url": format!("{base}/uji-ok/dl/rab-uji.pdf"), "jenis_dokumen": "SPSE Dokumen", "label": "Berita Acara Uji" },
+                { "url": format!("{base}/uji-ok/dl/rab-uji.pdf"), "jenis_dokumen": " spse ", "label": "Pengumuman Uji" },
             ],
         })),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["imported"], 1);
+    assert_eq!(b["imported"], 3);
     assert_eq!(b["failed"], 3);
-    assert_eq!(b["message"], "Import selesai: 1 berhasil, 3 gagal.");
+    assert_eq!(b["message"], "Import selesai: 3 berhasil, 3 gagal.");
     let results = b["results"].as_array().unwrap();
     assert_eq!(results[0]["status"], "imported");
     assert_eq!(results[1]["reason"], "SPSE unduh gagal: HTTP 404 (URL tidak ada atau butuh sesi berbeda).");
     assert!(results[2]["reason"].as_str().unwrap().starts_with("URL section SPSE"));
-    // Jenis selain "SPSE Dokumen" ditolak, tidak masuk ke tbl_berkas.
-    assert!(results[3]["reason"].as_str().unwrap().contains("tidak dikenal"));
+    // Jenis selain "Penawaran"/"SPSE" ditolak, tidak masuk ke tbl_berkas.
+    let reason = results[3]["reason"].as_str().unwrap();
+    assert!(reason.contains("tidak dikenal"), "{reason}");
+    assert!(
+        reason.contains("'Penawaran'") && reason.contains("'SPSE'"),
+        "{reason}"
+    );
+    assert_eq!(results[4]["status"], "imported");
+    assert_eq!(results[5]["status"], "imported");
 
-    let jenis: String = sqlx::query_scalar("SELECT jenis_dokumen FROM tbl_berkas WHERE pekerjaan_id = ?")
-        .bind(pekerjaan)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(jenis, "SPSE Dokumen", "hanya unduhan yang berhasil yang tersimpan, berjenis SPSE Dokumen");
+    let jenis: Vec<String> = sqlx::query_scalar(
+        "SELECT jenis_dokumen FROM tbl_berkas WHERE pekerjaan_id = ? ORDER BY id",
+    )
+    .bind(pekerjaan)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        jenis,
+        vec!["Penawaran", "SPSE", "SPSE"],
+        "hanya unduhan yang berhasil yang tersimpan; legacy \"SPSE Dokumen\" dan \" spse \" dinormalisasi menjadi SPSE"
+    );
     let media: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM media m JOIN tbl_berkas bk ON bk.id = m.model_id \
          WHERE m.model_type = 'App\\\\Models\\\\Berkas' AND m.collection_name = 'berkas/dokumen' AND bk.pekerjaan_id = ?",
@@ -930,7 +946,7 @@ async fn dokumen_impor_dan_zip() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(media, 1);
+    assert_eq!(media, 3);
 
     // ZIP: berkas yang berhasil plus _gagal.json.
     let (s, headers, bytes) = raw(
