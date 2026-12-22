@@ -28,9 +28,10 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{
     berkas, changes, kontrak::decode_entities, media, notify::new_uuid,
+    procurement_html_pdf::convert_html_to_pdf,
     procurement_spse::{
         absolute_url, download_binary, fetch_page, full_url, internal, is_downloadable_binary,
-        spse_root, spse_url_allowed,
+        looks_like_login, spse_root, spse_url_allowed,
         mb_take, php_empty, regex_once, require_session, strip_tags, url_decode, Session,
         SpseError,
     },
@@ -544,6 +545,7 @@ pub async fn package_documents(
 struct FileInfo {
     body: Vec<u8>,
     filename: String,
+    mime: String,
 }
 
 /// `sanitizeFilename`: karakter terlarang menjadi `-`, tepi dipangkas, maksimal 200 karakter.
@@ -624,23 +626,71 @@ fn resolve_filename(
     format!("dokumen-spse{}", extension_for_mime(mime))
 }
 
+/// Nama berkas hasil konversi HTML: ekstensi lama `.html`/`.htm` diganti
+/// `.pdf`, label tanpa ekstensi diberi `.pdf` (mis. `Harga.pdf`).
+fn pdf_filename(filename: String) -> String {
+    let lower = filename.to_lowercase();
+    if lower.ends_with(".html") {
+        format!("{}.pdf", &filename[..filename.len() - 5])
+    } else if lower.ends_with(".htm") {
+        format!("{}.pdf", &filename[..filename.len() - 4])
+    } else if lower.ends_with(".pdf") {
+        filename
+    } else {
+        format!("{filename}.pdf")
+    }
+}
+
+/// Finalisasi unduhan: isi `text/html` (halaman rincian Administrasi dan
+/// Teknis / Harga) dikonversi menjadi PDF; berkas non-HTML apa adanya.
+/// Konversi yang gagal adalah galat, bukan diam-diam menyimpan `.html`.
+fn finalize_download(
+    body: Vec<u8>,
+    content_type: Option<&str>,
+    content_disposition: Option<&str>,
+    final_url: &str,
+    label: Option<&str>,
+) -> Result<FileInfo, SpseError> {
+    if body.is_empty() {
+        return Err(SpseError::Failed("File SPSE kosong.".to_string()));
+    }
+    let mime = resolve_mime(content_type, &body);
+    if mime == "text/html" {
+        if looks_like_login(&body) {
+            return Err(SpseError::Expired);
+        }
+        let pdf = convert_html_to_pdf(&body, content_type, label.unwrap_or(""))
+            .map_err(SpseError::Failed)?;
+        let filename = pdf_filename(resolve_filename(
+            content_disposition,
+            final_url,
+            label,
+            "application/pdf",
+        ));
+        return Ok(FileInfo {
+            body: pdf,
+            filename,
+            mime: "application/pdf".to_string(),
+        });
+    }
+    let filename = resolve_filename(content_disposition, final_url, label, &mime);
+    Ok(FileInfo {
+        body,
+        filename,
+        mime,
+    })
+}
+
 /// `SpseDocumentDownloader::download`.
 async fn download_file(s: &Session, url: &str, label: Option<&str>) -> Result<FileInfo, SpseError> {
     let d = download_binary(s, url).await?;
-    if d.body.is_empty() {
-        return Err(SpseError::Failed("File SPSE kosong.".to_string()));
-    }
-    let mime = resolve_mime(d.content_type.as_deref(), &d.body);
-    let filename = resolve_filename(
+    finalize_download(
+        d.body,
+        d.content_type.as_deref(),
         d.content_disposition.as_deref(),
         &d.final_url,
         label,
-        &mime,
-    );
-    Ok(FileInfo {
-        body: d.body,
-        filename,
-    })
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -778,7 +828,13 @@ async fn import_one(
         .await
         .map_err(|e| e.message())?;
     let stored_name = format!("{}-{}", new_uuid(), file.filename);
-    let mime = media::mime_for_name(&stored_name);
+    // Hasil konversi HTML adalah PDF sungguhan; mime berkas mengikuti isi,
+    // bukan tebakan dari nama lama.
+    let mime = if file.mime == "application/pdf" {
+        "application/pdf"
+    } else {
+        media::mime_for_name(&stored_name)
+    };
     let upload = media::Upload {
         original_name: stored_name,
         bytes: file.body,
@@ -1081,7 +1137,7 @@ pub async fn download_zip(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_jenis_dokumen, resolve_filename};
+    use super::{canonical_jenis_dokumen, finalize_download, resolve_filename};
 
     #[test]
     fn jenis_penawaran_dan_spse_kanonis() {
@@ -1119,5 +1175,65 @@ mod tests {
     fn nama_dari_url_yang_sudah_berekstensi_dibiarkan() {
         let name = resolve_filename(None, "https://spse.example/dl/surat.pdf", None, "application/pdf");
         assert_eq!(name, "surat.pdf");
+    }
+
+    #[test]
+    fn halaman_html_dikonversi_pdf_dengan_nama_label() {
+        let html = "<html><body><h2>Rincian</h2><table>\
+                    <tr><th>Uraian</th><th>Jumlah</th></tr>\
+                    <tr><td>Contoh pekerjaan</td><td>Rp 1.000,00</td></tr>\
+                    </table></body></html>";
+        let file = finalize_download(
+            html.as_bytes().to_vec(),
+            Some("text/html; charset=utf-8"),
+            None,
+            "https://spse.example/rincian_penawaran",
+            Some("Harga"),
+        )
+        .expect("konversi harga");
+        assert_eq!(file.filename, "Harga.pdf");
+        assert_eq!(file.mime, "application/pdf");
+        assert!(file.body.starts_with(b"%PDF"));
+
+        let file = finalize_download(
+            html.as_bytes().to_vec(),
+            Some("text/html"),
+            Some("attachment; filename=rincian.html"),
+            "https://spse.example/rincian_adminteknis",
+            Some("Administrasi dan Teknis"),
+        )
+        .expect("konversi admin teknis");
+        assert_eq!(file.filename, "rincian.pdf");
+        assert_eq!(file.mime, "application/pdf");
+    }
+
+    #[test]
+    fn pdf_asli_lolos_apa_adanya() {
+        let body = b"%PDF-1.4 isi contoh".to_vec();
+        let file = finalize_download(
+            body.clone(),
+            Some("application/pdf"),
+            None,
+            "https://spse.example/dl/surat.pdf",
+            Some("Surat Penawaran"),
+        )
+        .expect("pdf asli");
+        assert_eq!(file.body, body);
+        assert_eq!(file.filename, "Surat Penawaran.pdf");
+        assert_eq!(file.mime, "application/pdf");
+    }
+
+    #[test]
+    fn html_kosong_gagal_bukan_disimpan_html() {
+        let err = finalize_download(
+            b"<html><body><script>var x = 1;</script></body></html>".to_vec(),
+            Some("text/html"),
+            None,
+            "https://spse.example/rincian_penawaran",
+            Some("Harga"),
+        )
+        .err()
+        .expect("harus gagal");
+        assert!(err.message().contains("tidak berisi"));
     }
 }
