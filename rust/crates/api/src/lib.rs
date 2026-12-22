@@ -110,6 +110,7 @@ pub mod pekerjaan_rel;
 pub mod pekerjaan_write;
 pub mod pengawas_write;
 pub mod procurement_docs;
+pub mod procurement_html_pdf;
 pub mod procurement_spse;
 pub mod procurement_push;
 pub mod penerima;
