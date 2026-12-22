@@ -345,8 +345,30 @@ fn push_document(
     });
 }
 
-/// Jenis untuk semua dokumen yang diunduh dari SPSE.
-const JENIS_DOKUMEN_SPSE: &str = "SPSE Dokumen";
+/// Jenis dokumen (Berkas) yang sah untuk impor dari SPSE: dokumen halaman
+/// paket (`/nontender/...`, `/tender/...`) berjenis "SPSE", dokumen
+/// penawaran/kualifikasi/evaluasi berjenis "Penawaran".
+const JENIS_DOKUMEN_SPSE: &str = "SPSE";
+const JENIS_DOKUMEN_PENAWARAN: &str = "Penawaran";
+/// Nilai lama sebelum pemisahan SPSE/Penawaran. Tetap diterima demi
+/// kompatibilitas klien lama, tetapi dinormalisasi menjadi "SPSE" untuk
+/// impor baru; data existing tidak diubah.
+const JENIS_DOKUMEN_SPSE_LEGACY: &str = "SPSE Dokumen";
+
+/// Bentuk kanonis `jenis_dokumen` impor SPSE, atau `None` bila tidak dikenal.
+/// Pencocokan case-insensitive dan mengabaikan spasi tepi.
+fn canonical_jenis_dokumen(jenis: &str) -> Option<&'static str> {
+    let jenis = jenis.trim();
+    if jenis.eq_ignore_ascii_case(JENIS_DOKUMEN_PENAWARAN) {
+        Some(JENIS_DOKUMEN_PENAWARAN)
+    } else if jenis.eq_ignore_ascii_case(JENIS_DOKUMEN_SPSE)
+        || jenis.eq_ignore_ascii_case(JENIS_DOKUMEN_SPSE_LEGACY)
+    {
+        Some(JENIS_DOKUMEN_SPSE)
+    } else {
+        None
+    }
+}
 
 async fn try_fetch(s: &Session, path: &str, referer: &str) -> Option<String> {
     fetch_page(s, path, Some(referer)).await.ok()
@@ -679,25 +701,27 @@ pub async fn import_documents(
 
     for (index, doc) in documents.iter().enumerate() {
         let url = doc.url.clone();
-        // Semua dokumen dari SPSE berjenis sama. Nilai lain ditolak supaya daftar jenis tidak membengkak.
-        let jenis = doc.jenis_dokumen.clone().unwrap_or_default();
-        let jenis = jenis.trim().to_string();
+        // Hanya "Penawaran" dan "SPSE" yang sah (legacy "SPSE Dokumen"
+        // dinormalisasi menjadi "SPSE"). Nilai lain ditolak supaya daftar
+        // jenis tidak membengkak.
+        let jenis_input = doc.jenis_dokumen.clone().unwrap_or_default();
+        let jenis_input = jenis_input.trim().to_string();
         if url.is_empty() {
             failed += 1;
             results.push(json!({ "index": index, "status": "failed", "url": url, "reason": "url kosong" }));
             continue;
         }
-        if !jenis.eq_ignore_ascii_case(JENIS_DOKUMEN_SPSE) {
+        let Some(jenis) = canonical_jenis_dokumen(&jenis_input) else {
             failed += 1;
             results.push(json!({
                 "index": index,
                 "status": "failed",
                 "url": url,
-                "reason": format!("jenis_dokumen '{jenis}' tidak dikenal. Dokumen SPSE harus memakai '{JENIS_DOKUMEN_SPSE}'."),
+                "reason": format!("jenis_dokumen '{jenis_input}' tidak dikenal. Dokumen SPSE harus memakai '{JENIS_DOKUMEN_PENAWARAN}' atau '{JENIS_DOKUMEN_SPSE}'."),
             }));
             continue;
-        }
-        let jenis = JENIS_DOKUMEN_SPSE.to_string();
+        };
+        let jenis = jenis.to_string();
         if regex_once!(LEGACY_SECTION_PATTERN).is_match(&url) {
             failed += 1;
             results.push(json!({
@@ -1057,7 +1081,33 @@ pub async fn download_zip(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_filename;
+    use super::{canonical_jenis_dokumen, resolve_filename};
+
+    #[test]
+    fn jenis_penawaran_dan_spse_kanonis() {
+        assert_eq!(canonical_jenis_dokumen("Penawaran"), Some("Penawaran"));
+        assert_eq!(canonical_jenis_dokumen("SPSE"), Some("SPSE"));
+    }
+
+    #[test]
+    fn jenis_case_insensitive_dan_trim() {
+        assert_eq!(canonical_jenis_dokumen(" penawaran "), Some("Penawaran"));
+        assert_eq!(canonical_jenis_dokumen("spse"), Some("SPSE"));
+        assert_eq!(canonical_jenis_dokumen("SpSe"), Some("SPSE"));
+    }
+
+    #[test]
+    fn jenis_legacy_spse_dokumen_dinormalisasi_ke_spse() {
+        assert_eq!(canonical_jenis_dokumen("SPSE Dokumen"), Some("SPSE"));
+        assert_eq!(canonical_jenis_dokumen(" spse dokumen "), Some("SPSE"));
+    }
+
+    #[test]
+    fn jenis_tak_dikenal_ditolak() {
+        assert_eq!(canonical_jenis_dokumen("RAB"), None);
+        assert_eq!(canonical_jenis_dokumen("Berita Acara Hasil Evaluasi"), None);
+        assert_eq!(canonical_jenis_dokumen(""), None);
+    }
 
     #[test]
     fn nama_dari_url_tanpa_ekstensi_diberi_ekstensi_mime() {
