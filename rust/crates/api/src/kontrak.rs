@@ -1371,7 +1371,7 @@ pub async fn store(
 /// (utama atau pivot konsolidasi) bisa ia akses menurut aturan pekerjaan,
 /// atau berada di bidang penugasannya (arumanis+). URL langsung tidak lagi
 /// melewati gerbang bidang.
-async fn ensure_kontrak_readable(
+pub(crate) async fn ensure_kontrak_readable(
     state: &AppState,
     user_id: u64,
     row: &KontrakRow,

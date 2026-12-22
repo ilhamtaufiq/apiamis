@@ -783,7 +783,7 @@ pub async fn import_documents(
             continue;
         }
 
-        match import_one(&state, &headers, user.user_id, &session, pekerjaan_id, &jenis, &url, doc.label.as_deref(), &request_url).await {
+        match import_one(&state, &headers, user.user_id, &session, pekerjaan_id, &kode_paket, &jenis, &url, doc.label.as_deref(), &request_url).await {
             Ok(resource) => {
                 imported += 1;
                 results.push(json!({ "index": index, "status": "imported", "url": url, "berkas": resource }));
@@ -812,6 +812,11 @@ pub async fn import_documents(
 }
 
 /// Unduh satu dokumen lalu simpan sebagai berkas. Galat mengembalikan pesan untuk `reason`.
+///
+/// Berkas tersimpan sekali pada pekerjaan ter-mapping. `kontrak_id` diresolusi
+/// server dari `kode_paket` exact match ke kontrak yang memuat pekerjaan itu
+/// (mirror satu sumber); tidak ketemu/bukan anggota -> NULL dan impor tetap
+/// jalan. `kontrak_id` dari klien tidak pernah dipercaya di jalur ini.
 #[allow(clippy::too_many_arguments)]
 async fn import_one(
     state: &AppState,
@@ -819,6 +824,7 @@ async fn import_one(
     actor: u64,
     session: &Session,
     pekerjaan_id: i64,
+    kode_paket: &str,
     jenis: &str,
     url: &str,
     label: Option<&str>,
@@ -844,10 +850,20 @@ async fn import_one(
         tracing::error!("import berkas: {e}");
         "Gagal menyimpan berkas.".to_string()
     })?;
+    // Resolusi kontrak gagal (mis. query error) tidak menggagalkan impor:
+    // berkas tetap tersimpan sebagai berkas pekerjaan biasa.
+    let kontrak_id = match berkas::resolve_kontrak_id(&mut *tx, kode_paket, pekerjaan_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("import berkas resolusi kontrak: {e}");
+            None
+        }
+    };
     let id = sqlx::query(
-        "INSERT INTO tbl_berkas (pekerjaan_id, jenis_dokumen, created_at, updated_at) VALUES (?, ?, NOW(), NOW())",
+        "INSERT INTO tbl_berkas (pekerjaan_id, kontrak_id, jenis_dokumen, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
     )
     .bind(pekerjaan_id)
+    .bind(kontrak_id)
     .bind(jenis)
     .execute(&mut *tx)
     .await

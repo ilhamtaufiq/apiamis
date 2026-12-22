@@ -1039,3 +1039,99 @@ async fn mutasi_non_admin_ditolak_dan_session_wajib() {
 
     cleanup(&pool, "akses", "UJI-PS-AKSES%", &[]).await;
 }
+
+/// Impor SPSE: `kontrak_id` diresolusi server dari `kode_paket` exact match
+/// hanya bila pekerjaan ter-mapping anggota kontrak (utama/pivot); bukan
+/// anggota -> NULL dan impor tetap jalan. `kontrak_id` dari klien diabaikan.
+#[tokio::test]
+#[ignore = "butuh DATABASE_URL dan migrasi 0033"]
+async fn impor_spse_resolusi_kontrak_dari_kode_paket() {
+    spse_base();
+    let pool = MySqlPool::connect(&db_url()).await.unwrap();
+    let base = spse_base();
+    cleanup(&pool, "mirror", "UJI-PS-MIRROR%", &["UJI PS mirror%"]).await;
+
+    let admin = make_user(&pool, &email("mirror", "admin"), true).await;
+    let token = auth::login::create_token(&pool, admin, "uji-procurement")
+        .await
+        .unwrap();
+    insert_session(&pool, admin, "uji-ok", COOKIE_JSON).await;
+
+    let a = insert_pekerjaan(&pool, "UJI PS mirror A").await;
+    let b = insert_pekerjaan(&pool, "UJI PS mirror B").await;
+    let c = insert_pekerjaan(&pool, "UJI PS mirror C").await;
+    let kode = format!("UJI-PS-MIRROR-{}", std::process::id());
+    // Kontrak utama A, pivot A + B (konsolidasi); C bukan anggota.
+    let kontrak = insert_kontrak(&pool, &kode, Some(a)).await;
+    sqlx::query("INSERT INTO kontrak_pekerjaan (kontrak_id, pekerjaan_id, created_at, updated_at) VALUES (?, ?, NOW(), NOW())")
+        .bind(kontrak)
+        .bind(b)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let impor = |pekerjaan: i64, kontrak_klien: i64| {
+        let pool = pool.clone();
+        let token = token.clone();
+        let base = base.to_string();
+        let kode = kode.clone();
+        async move {
+            send(
+                &pool,
+                Method::POST,
+                "/api/procurement/spse/packages/import-documents",
+                Some(&token),
+                Some(json!({
+                    "pekerjaan_id": pekerjaan,
+                    "kode_paket": kode,
+                    "kontrak_id": kontrak_klien,
+                    "documents": [
+                        { "url": format!("{base}/uji-ok/dl/rab-uji.pdf"), "jenis_dokumen": "SPSE", "label": "RAB Mirror" },
+                    ],
+                })),
+            )
+            .await
+        }
+    };
+
+    // Anggota utama: kontrak ter-resolusi walau klien mengirim kontrak_id lain.
+    let (s, body) = impor(a, 999_999_999).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 1);
+    let berkas = &body["results"][0]["berkas"];
+    assert_eq!(berkas["kontrak_id"], kontrak);
+    assert_eq!(berkas["dari_kontrak"], true);
+    assert_eq!(berkas["sumber"], "kontrak");
+    assert_eq!(berkas["mirror"], false);
+    let tersimpan: Option<i64> =
+        sqlx::query_scalar("SELECT CAST(kontrak_id AS SIGNED) FROM tbl_berkas WHERE id = ?")
+            .bind(berkas["id"].as_i64().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tersimpan, Some(kontrak));
+
+    // Anggota pivot: ikut ter-resolusi ke kontrak yang sama (satu sumber).
+    let (s, body) = impor(b, 999_999_999).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 1);
+    assert_eq!(body["results"][0]["berkas"]["kontrak_id"], kontrak);
+
+    // Bukan anggota: NULL walau klien mengklaim kontrak itu, impor tetap jalan.
+    let (s, body) = impor(c, kontrak).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["imported"], 1);
+    let berkas = &body["results"][0]["berkas"];
+    assert!(berkas["kontrak_id"].is_null(), "{berkas}");
+    assert_eq!(berkas["dari_kontrak"], false);
+    assert_eq!(berkas["sumber"], "pekerjaan");
+    let tersimpan: Option<i64> =
+        sqlx::query_scalar("SELECT CAST(kontrak_id AS SIGNED) FROM tbl_berkas WHERE id = ?")
+            .bind(berkas["id"].as_i64().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tersimpan, None);
+
+    cleanup(&pool, "mirror", "UJI-PS-MIRROR%", &["UJI PS mirror%"]).await;
+}

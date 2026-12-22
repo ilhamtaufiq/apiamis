@@ -17,11 +17,10 @@ use axum::{
 };
 use serde_json::{json, Value};
 use shared::ApiError;
-use sqlx::{MySqlPool, Row};
+use sqlx::MySqlPool;
 
 use crate::{
-    access,
-    berkas::{self, BerkasRow},
+    access, berkas,
     desa::internal,
     format::number_like_php,
     foto,
@@ -250,26 +249,12 @@ pub async fn media(
         foto.push(foto::nested_resource(&state.pool, app_url, &row).await?);
     }
 
-    let rows = sqlx::query(
-        "SELECT CAST(id AS SIGNED) AS id, CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id, \
-         jenis_dokumen, CAST(uploaded_by AS SIGNED) AS uploaded_by, created_at, updated_at \
-         FROM tbl_berkas WHERE pekerjaan_id = ? ORDER BY id",
-    )
-    .bind(id)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
+    // Berkas pekerjaan ini plus mirror berkas kontrak satu sumber dari kontrak
+    // yang memuat pekerjaan ini (sama dengan relasi berkas pada detail).
     let mut berkas_out = Vec::new();
-    for r in &rows {
-        let row = BerkasRow {
-            id: r.try_get("id").map_err(internal)?,
-            pekerjaan_id: r.try_get("pekerjaan_id").map_err(internal)?,
-            jenis_dokumen: r.try_get("jenis_dokumen").map_err(internal)?,
-            uploaded_by: r.try_get("uploaded_by").map_err(internal)?,
-            created_at: r.try_get("created_at").map_err(internal)?,
-            updated_at: r.try_get("updated_at").map_err(internal)?,
-        };
-        berkas_out.push(berkas::resource(&state.pool, app_url, &row, false).await?);
+    for row in berkas::rows_for_pekerjaan(&state.pool, id as i64).await? {
+        let mirror = row.pekerjaan_id != id as i64;
+        berkas_out.push(berkas::resource_mirror(&state.pool, app_url, &row, false, mirror).await?);
     }
 
     Ok(Json(json!({ "foto": foto, "berkas": berkas_out })).into_response())

@@ -5,6 +5,13 @@
 //!
 //! Pengawas dan konsultan pengawas melihat berkas miliknya plus berkas berjudul yang diaktifkan
 //! di pengaturan (`AppSetting::applyPengawasSharedBerkasJudulFilter`, lihat `shared_clause`).
+//!
+//! Berkas kontrak satu sumber (mirror konsolidasi, migrasi 0033): berkas dengan `kontrak_id`
+//! tersimpan sekali pada pekerjaan primernya (`pekerjaan_id`), lalu tampil di daftar kontrak
+//! (`?kontrak_id=`) dan sebagai mirror (`mirror=true`) di daftar/detail pekerjaan anggota lain
+//! dari kontrak itu (utama `tbl_kontrak.id_pekerjaan` dan pivot `kontrak_pekerjaan`). Baris
+//! tidak pernah diduplikat per pekerjaan. Berkas lama `kontrak_id` NULL berperilaku seperti
+//! sebelumnya (`sumber="pekerjaan"`).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -25,7 +32,7 @@ use sqlx::{MySql, MySqlPool, QueryBuilder, Row};
 use crate::{
     access, changes,
     format::iso8601_utc,
-    foto,
+    foto, kontrak,
     lookup::carbon_json,
     media::{self, internal},
     pagination, penerima, require_auth, AppState,
@@ -37,16 +44,20 @@ const ROLE_PRIVILEGED: &[&str] = &["admin", "manager", "super-admin", "operator"
 const ROLE_FIELD: &[&str] = &["pengawas", "konsultan_pengawas"];
 
 const SELECT_BERKAS: &str = "SELECT CAST(id AS SIGNED) AS id, CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id, \
-     jenis_dokumen, CAST(uploaded_by AS SIGNED) AS uploaded_by, created_at, updated_at FROM tbl_berkas";
+     CAST(kontrak_id AS SIGNED) AS kontrak_id, jenis_dokumen, CAST(uploaded_by AS SIGNED) AS uploaded_by, \
+     created_at, updated_at FROM tbl_berkas";
 
 /// Kolom yang bisa diubah lewat update, urut tetap untuk audit.
-const COLUMNS: &[&str] = &["pekerjaan_id", "jenis_dokumen", "uploaded_by"];
+const COLUMNS: &[&str] = &["pekerjaan_id", "kontrak_id", "jenis_dokumen", "uploaded_by"];
 
 /// Baris `tbl_berkas`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BerkasRow {
     pub id: i64,
     pub pekerjaan_id: i64,
+    /// Kontrak pemilik berkas (mirror satu sumber); `None` untuk berkas pekerjaan biasa
+    /// dan semua berkas existing sebelum migrasi 0033.
+    pub kontrak_id: Option<i64>,
     pub jenis_dokumen: String,
     pub uploaded_by: Option<i64>,
     pub created_at: Option<DateTime<Utc>>,
@@ -57,11 +68,54 @@ fn map_row(r: &sqlx::mysql::MySqlRow) -> Result<BerkasRow, sqlx::Error> {
     Ok(BerkasRow {
         id: r.try_get("id")?,
         pekerjaan_id: r.try_get("pekerjaan_id")?,
+        kontrak_id: r.try_get("kontrak_id")?,
         jenis_dokumen: r.try_get("jenis_dokumen")?,
         uploaded_by: r.try_get("uploaded_by")?,
         created_at: r.try_get("created_at")?,
         updated_at: r.try_get("updated_at")?,
     })
+}
+
+/// `dari_kontrak` pada resource: berkas terikat ke satu kontrak.
+fn dari_kontrak(kontrak_id: Option<i64>) -> bool {
+    kontrak_id.is_some()
+}
+
+/// `sumber` pada resource: `"kontrak"` bila terikat kontrak, selain itu `"pekerjaan"`.
+fn sumber(kontrak_id: Option<i64>) -> &'static str {
+    if kontrak_id.is_some() {
+        "kontrak"
+    } else {
+        "pekerjaan"
+    }
+}
+
+/// Penanda `mirror` kontekstual untuk daftar/detail satu pekerjaan: baris yang
+/// pekerjaan primernya bukan pekerjaan yang diminta adalah mirror dari kontrak.
+/// Tanpa konteks pekerjaan (daftar global, daftar kontrak, show) selalu `false`.
+fn is_mirror(row_pekerjaan_id: i64, requested_pekerjaan_id: Option<i64>) -> bool {
+    requested_pekerjaan_id.is_some_and(|pid| pid != row_pekerjaan_id)
+}
+
+/// Klausa berkas satu kontrak: berkas berkontrak itu ATAU berkas pekerjaan
+/// anggotanya (utama `id_pekerjaan` + pivot). Satu baris hanya muncul sekali
+/// karena ini satu `WHERE` pada `tbl_berkas`, bukan `UNION`. Tiga bind, semuanya
+/// id kontrak yang sama.
+fn kontrak_clause() -> &'static str {
+    "(kontrak_id = ? \
+      OR pekerjaan_id IN (SELECT id_pekerjaan FROM tbl_kontrak \
+                          WHERE id = ? AND id_pekerjaan IS NOT NULL AND id_pekerjaan <> 0) \
+      OR pekerjaan_id IN (SELECT pekerjaan_id FROM kontrak_pekerjaan WHERE kontrak_id = ?))"
+}
+
+/// Klausa berkas satu pekerjaan plus mirror kontraknya: berkas milik pekerjaan
+/// itu ATAU berkas berkontrak dari kontrak yang memuat pekerjaan itu (utama
+/// atau pivot). Tiga bind, semuanya id pekerjaan yang sama.
+fn pekerjaan_mirror_clause() -> &'static str {
+    "(pekerjaan_id = ? \
+      OR (kontrak_id IS NOT NULL AND kontrak_id IN \
+          (SELECT id FROM tbl_kontrak WHERE id_pekerjaan = ? \
+           UNION SELECT kontrak_id FROM kontrak_pekerjaan WHERE pekerjaan_id = ?)))"
 }
 
 pub(crate) async fn find_row<'e, E>(exec: E, id: i64) -> Result<Option<BerkasRow>, sqlx::Error>
@@ -76,6 +130,7 @@ where
 fn col_json(row: &BerkasRow, col: &str) -> Value {
     match col {
         "pekerjaan_id" => json!(row.pekerjaan_id),
+        "kontrak_id" => json!(row.kontrak_id),
         "jenis_dokumen" => json!(row.jenis_dokumen),
         "uploaded_by" => json!(row.uploaded_by),
         _ => Value::Null,
@@ -95,11 +150,25 @@ pub(crate) fn attributes(row: &BerkasRow) -> Map<String, Value> {
 }
 
 /// `BerkasResource`. `uploader` hanya ada bila relasi dimuat (daftar dan store, bukan show dan update).
+/// Field aditif mirror satu sumber: `kontrak_id`, `dari_kontrak`, `mirror` (kontekstual,
+/// di sini selalu `false`), dan `sumber`. Field lama utuh.
 pub(crate) async fn resource(
     pool: &MySqlPool,
     app_url: &str,
     row: &BerkasRow,
     with_uploader: bool,
+) -> Result<Value, ApiError> {
+    resource_mirror(pool, app_url, row, with_uploader, false).await
+}
+
+/// `BerkasResource` dengan penanda `mirror` eksplisit untuk konteks satu pekerjaan
+/// (daftar `?pekerjaan_id=`, relasi berkas pada detail/media pekerjaan).
+pub(crate) async fn resource_mirror(
+    pool: &MySqlPool,
+    app_url: &str,
+    row: &BerkasRow,
+    with_uploader: bool,
+    mirror: bool,
 ) -> Result<Value, ApiError> {
     let base = app_url.trim_end_matches('/');
     let media = media::first_media(pool, MODEL, row.id as u64, COLLECTION)
@@ -131,6 +200,10 @@ pub(crate) async fn resource(
     out.insert("id".into(), json!(row.id));
     out.insert("jenis_dokumen".into(), json!(row.jenis_dokumen));
     out.insert("pekerjaan_id".into(), json!(row.pekerjaan_id));
+    out.insert("kontrak_id".into(), json!(row.kontrak_id));
+    out.insert("dari_kontrak".into(), json!(dari_kontrak(row.kontrak_id)));
+    out.insert("mirror".into(), json!(mirror));
+    out.insert("sumber".into(), json!(sumber(row.kontrak_id)));
     out.insert("uploaded_by".into(), json!(row.uploaded_by));
     out.insert("berkas_url".into(), json!(berkas_url));
     out.insert(
@@ -314,17 +387,168 @@ async fn ensure_pekerjaan_exists(pool: &MySqlPool, id: i64) -> Result<(), ApiErr
     Err(ApiError::validation("The given data was invalid.", errs))
 }
 
+/// Field `kontrak_id` dari form multipart, mengikuti pola presence existing:
+/// tidak dikirim -> `None` (tidak diubah), dikirim kosong/null -> `Some(None)`
+/// (kosongkan), nilai angka -> `Some(Some(id))`, selain itu galat validasi.
+fn kontrak_field(presence: foto::Presence<'_>) -> Result<Option<Option<i64>>, String> {
+    match presence {
+        foto::Presence::Absent => Ok(None),
+        foto::Presence::Null => Ok(Some(None)),
+        foto::Presence::Value(v) => {
+            let v = v.trim();
+            if v.is_empty() || v.eq_ignore_ascii_case("null") {
+                Ok(Some(None))
+            } else {
+                match v.parse::<i64>() {
+                    Ok(n) => Ok(Some(Some(n))),
+                    Err(_) => Err("The kontrak id field must be an integer.".into()),
+                }
+            }
+        }
+    }
+}
+
+/// Pekerjaan anggota satu kontrak: utama (`id_pekerjaan`, bila terisi) dan pivot.
+async fn kontrak_member_ids(pool: &MySqlPool, kontrak_id: i64) -> Result<Vec<i64>, ApiError> {
+    let mut ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT CAST(pekerjaan_id AS SIGNED) FROM kontrak_pekerjaan WHERE kontrak_id = ? ORDER BY pekerjaan_id",
+    )
+    .bind(kontrak_id)
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+    let utama: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT CAST(id_pekerjaan AS SIGNED) FROM tbl_kontrak WHERE id = ?")
+            .bind(kontrak_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    if let Some(Some(p)) = utama {
+        if p != 0 && !ids.contains(&p) {
+            ids.push(p);
+        }
+    }
+    Ok(ids)
+}
+
+/// Validasi pasangan kontrak-pekerjaan untuk upload/update manual: kontrak harus
+/// ada dan pekerjaan harus anggota kontrak itu (utama atau pivot).
+async fn validate_kontrak_member(
+    pool: &MySqlPool,
+    kontrak_id: i64,
+    pekerjaan_id: i64,
+) -> Result<(), ApiError> {
+    let ada: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tbl_kontrak WHERE id = ?")
+        .bind(kontrak_id)
+        .fetch_one(pool)
+        .await
+        .map_err(internal)?;
+    if ada == 0 {
+        let mut errs = BTreeMap::new();
+        foto::add(
+            &mut errs,
+            "kontrak_id",
+            "Kontrak yang dipilih tidak ditemukan.".into(),
+        );
+        return Err(ApiError::validation("The given data was invalid.", errs));
+    }
+    if kontrak_member_ids(pool, kontrak_id)
+        .await?
+        .contains(&pekerjaan_id)
+    {
+        return Ok(());
+    }
+    let mut errs = BTreeMap::new();
+    foto::add(
+        &mut errs,
+        "kontrak_id",
+        "Pekerjaan ini bukan anggota kontrak yang dipilih.".into(),
+    );
+    Err(ApiError::validation("The given data was invalid.", errs))
+}
+
+/// Otorisasi satu berkas (show/update/destroy/bulk): berhak atas pekerjaan primer,
+/// atau — bila berkas terikat kontrak — atas salah satu pekerjaan anggota kontrak
+/// itu. Bukan anggota tetap ditolak seperti sebelumnya.
+async fn ensure_berkas_scope(
+    state: &AppState,
+    actor: u64,
+    row: &BerkasRow,
+) -> Result<(), ApiError> {
+    let roles = auth::login::roles_of(&state.pool, actor)
+        .await
+        .map_err(internal)?;
+    if access::user_can_access(&state.pool, actor, &roles, row.pekerjaan_id as u64)
+        .await
+        .map_err(internal)?
+    {
+        return Ok(());
+    }
+    if let Some(kontrak_id) = row.kontrak_id {
+        for pid in kontrak_member_ids(&state.pool, kontrak_id).await? {
+            if pid != row.pekerjaan_id
+                && access::user_can_access(&state.pool, actor, &roles, pid as u64)
+                    .await
+                    .map_err(internal)?
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "Anda tidak memiliki akses untuk pekerjaan ini",
+    ))
+}
+
+/// Resolusi kontrak untuk impor SPSE: kontrak dengan `kode_paket` persis sama
+/// (exact match) yang memuat pekerjaan ter-mapping sebagai anggota (utama atau
+/// pivot). Tidak ketemu atau pekerjaan bukan anggota -> `None`, impor tetap
+/// jalan sebagai berkas pekerjaan biasa. `kontrak_id` dari klien tidak dipakai.
+pub(crate) async fn resolve_kontrak_id<'e, E>(
+    exec: E,
+    kode_paket: &str,
+    pekerjaan_id: i64,
+) -> Result<Option<i64>, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = MySql>,
+{
+    let kode = kode_paket.trim();
+    if kode.is_empty() {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        "SELECT CAST(id AS SIGNED) FROM tbl_kontrak WHERE kode_paket = ? \
+         AND (id_pekerjaan = ? OR id IN (SELECT kontrak_id FROM kontrak_pekerjaan WHERE pekerjaan_id = ?)) \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(kode)
+    .bind(pekerjaan_id)
+    .bind(pekerjaan_id)
+    .fetch_optional(exec)
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Daftar dan jenis dokumen
 // ---------------------------------------------------------------------------
 
-/// Berkas satu pekerjaan (urut id), untuk relasi `berkas` pada detail pekerjaan.
+/// Berkas satu pekerjaan (urut id) plus mirror berkas kontrak dari kontrak yang
+/// memuat pekerjaan itu, untuk relasi `berkas` pada detail/media pekerjaan.
+/// Pemakai hitung (checklist/register/statistik) tidak memakai fungsi ini —
+/// mereka query `tbl_berkas` per pekerjaan primer sendiri, jadi tidak ada
+/// penghitungan ganda dari mirror.
 pub(crate) async fn rows_for_pekerjaan(
     pool: &MySqlPool,
     pekerjaan_id: i64,
 ) -> Result<Vec<BerkasRow>, ApiError> {
-    let sql = format!("{SELECT_BERKAS} WHERE pekerjaan_id = ? ORDER BY id");
+    let sql = format!(
+        "{SELECT_BERKAS} WHERE {} ORDER BY id",
+        pekerjaan_mirror_clause()
+    );
     sqlx::query(&sql)
+        .bind(pekerjaan_id)
+        .bind(pekerjaan_id)
         .bind(pekerjaan_id)
         .fetch_all(pool)
         .await
@@ -336,12 +560,14 @@ pub(crate) async fn rows_for_pekerjaan(
 }
 
 /// `BerkasResource` dengan `uploader`, tanpa `pekerjaan` (sama dengan relasi yang dimuat pada detail).
+/// `mirror` menandai baris mirror kontrak untuk pekerjaan yang sedang dibuka.
 pub(crate) async fn nested_resource(
     pool: &MySqlPool,
     app_url: &str,
     row: &BerkasRow,
+    mirror: bool,
 ) -> Result<Value, ApiError> {
-    let mut v = resource(pool, app_url, row, true).await?;
+    let mut v = resource_mirror(pool, app_url, row, true, mirror).await?;
     if let Some(o) = v.as_object_mut() {
         o.remove("pekerjaan");
     }
@@ -367,6 +593,14 @@ async fn visible_to_field(pool: &MySqlPool, actor: u64, row: &BerkasRow) -> Resu
 }
 
 /// `GET /api/berkas`.
+///
+/// Tanpa filter pekerjaan/kontrak daftar global tidak berubah. `?kontrak_id={id}`
+/// adalah rumah berkas kontrak: berkas berkontrak itu plus berkas pekerjaan
+/// anggotanya, tanpa duplikat, `mirror=false` untuk semua; user harus berhak
+/// atas kontrak menurut aturan detail kontrak (`ensure_kontrak_readable`).
+/// `?pekerjaan_id={id}` memuat berkas pekerjaan itu plus mirror berkas kontrak
+/// dari kontrak yang memuat pekerjaan itu (`mirror=true` untuk baris yang
+/// pekerjaan primernya lain); akses ke pekerjaan yang diminta seperti sebelumnya.
 pub async fn index(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -380,17 +614,48 @@ pub async fn index(
     let privileged = names.iter().any(|n| ROLE_PRIVILEGED.contains(n));
     let field = names.iter().any(|n| ROLE_FIELD.contains(n));
 
+    let kontrak_id = query
+        .get("kontrak_id")
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| php_intval(v));
+    let pekerjaan_id = query.get("pekerjaan_id").map(|v| php_intval(v));
+    if let Some(kid) = kontrak_id {
+        let krow = kontrak::find_row(&state.pool, kid)
+            .await
+            .map_err(internal)?
+            .ok_or_else(ApiError::not_found)?;
+        kontrak::ensure_kontrak_readable(&state, user.user_id, &krow).await?;
+    }
+
     let mut clauses: Vec<String> = Vec::new();
     let mut binds: Vec<String> = Vec::new();
     // T36: role selain pengawas dibatasi ke pekerjaan yang bisa diakses (`byUserRole()`).
     // Pengawas tetap memakai aturan milik sendiri + judul bersama (lintas pekerjaan, sesuai Laravel).
-    if !field {
+    // Daftar kontrak sudah digerbang hak atas kontrak, jadi scope per pekerjaan
+    // primer tidak diterapkan di sana (berkas anggota lain tetap tampil).
+    // Daftar satu pekerjaan: gerbangnya akses ke pekerjaan yang diminta, bukan
+    // ke pekerjaan primer baris mirror.
+    if kontrak_id.is_none() && !field {
         let scope = access::restriction(user.user_id, &roles, "sp");
-        clauses.push(format!(
-            "pekerjaan_id IN (SELECT sp.id FROM tbl_pekerjaan sp WHERE 1=1{})",
-            scope.sql
-        ));
-        binds.extend(scope.binds.iter().map(u64::to_string));
+        match pekerjaan_id {
+            Some(pid) => {
+                if !scope.sql.is_empty() {
+                    clauses.push(format!(
+                        "? IN (SELECT sp.id FROM tbl_pekerjaan sp WHERE 1=1{})",
+                        scope.sql
+                    ));
+                    binds.push(pid.to_string());
+                    binds.extend(scope.binds.iter().map(u64::to_string));
+                }
+            }
+            None => {
+                clauses.push(format!(
+                    "pekerjaan_id IN (SELECT sp.id FROM tbl_pekerjaan sp WHERE 1=1{})",
+                    scope.sql
+                ));
+                binds.extend(scope.binds.iter().map(u64::to_string));
+            }
+        }
     }
     if query
         .get("tahun")
@@ -399,9 +664,13 @@ pub async fn index(
         clauses.push("pekerjaan_id IN (SELECT pk.id FROM tbl_pekerjaan pk JOIN tbl_kegiatan k ON k.id = pk.kegiatan_id WHERE k.tahun_anggaran = ?)".into());
         binds.push(query["tahun"].clone());
     }
-    if let Some(pid) = query.get("pekerjaan_id") {
-        clauses.push("pekerjaan_id = ?".into());
-        binds.push(pid.clone());
+    if let Some(kid) = kontrak_id {
+        clauses.push(kontrak_clause().into());
+        binds.extend([kid.to_string(), kid.to_string(), kid.to_string()]);
+    }
+    if let Some(pid) = pekerjaan_id {
+        clauses.push(pekerjaan_mirror_clause().into());
+        binds.extend([pid.to_string(), pid.to_string(), pid.to_string()]);
     }
     if let Some(search) = query.get("search").filter(|v| !v.is_empty()) {
         // Cocokkan jenis dokumen atau nama berkas yang diunggah (tabel media).
@@ -480,7 +749,10 @@ pub async fn index(
         .map_err(internal)?;
     let mut data = Vec::with_capacity(rows.len());
     for row in &rows {
-        data.push(resource(&state.pool, &state.app_url, row, true).await?);
+        // Daftar kontrak adalah rumahnya (`mirror=false`); mirror hanya
+        // kontekstual pada daftar satu pekerjaan.
+        let mirror = kontrak_id.is_none() && is_mirror(row.pekerjaan_id, pekerjaan_id);
+        data.push(resource_mirror(&state.pool, &state.app_url, row, true, mirror).await?);
     }
     // Paginator Laravel tanpa `withQueryString()`: tautan hanya membawa `page`.
     let base = format!("{}/api/berkas", state.app_url.trim_end_matches('/'));
@@ -542,6 +814,8 @@ pub async fn show(
     let privileged = names.iter().any(|n| ROLE_PRIVILEGED.contains(n));
     let field = names.iter().any(|n| ROLE_FIELD.contains(n));
     if field && !privileged {
+        // Role lapangan: aturan milik sendiri + judul bersama tetap berlaku,
+        // termasuk untuk berkas kontrak.
         if !visible_to_field(&state.pool, user.user_id, &row).await? {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -549,13 +823,14 @@ pub async fn show(
             ));
         }
     } else {
-        ensure_scope(&state, user.user_id, row.pekerjaan_id).await?;
+        ensure_berkas_scope(&state, user.user_id, &row).await?;
     }
     let data = resource(&state.pool, &state.app_url, &row, false).await?;
     Ok(Json(json!({ "data": data })).into_response())
 }
 
-/// `POST /api/berkas` (multipart): `pekerjaan_id`, `jenis_dokumen`, `file`.
+/// `POST /api/berkas` (multipart): `pekerjaan_id`, `jenis_dokumen`, `file`, dan
+/// `kontrak_id` opsional (berkas kontrak satu sumber; pekerjaan harus anggota kontrak).
 pub async fn store(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -605,6 +880,15 @@ pub async fn store(
         }
         foto::Presence::Value(v) => Some(v.to_string()),
     };
+    // `kontrak_id` opsional: berkas kontrak satu sumber. Kosong/null = berkas
+    // pekerjaan biasa.
+    let kontrak_id = match kontrak_field(raw.presence("kontrak_id")) {
+        Ok(v) => v.flatten(),
+        Err(msg) => {
+            foto::add(&mut errs, "kontrak_id", msg);
+            None
+        }
+    };
     let upload = raw.file.take();
     match &upload {
         None => foto::add(&mut errs, "file", "The file field is required.".into()),
@@ -623,13 +907,17 @@ pub async fn store(
     }
     ensure_pekerjaan_exists(&state.pool, pekerjaan_id).await?;
     ensure_scope(&state, user.user_id, pekerjaan_id).await?;
+    if let Some(kid) = kontrak_id {
+        validate_kontrak_member(&state.pool, kid, pekerjaan_id).await?;
+    }
 
     let url = format!("{}/api/berkas", state.app_url.trim_end_matches('/'));
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let id = sqlx::query(
-        "INSERT INTO tbl_berkas (pekerjaan_id, jenis_dokumen, uploaded_by, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
+        "INSERT INTO tbl_berkas (pekerjaan_id, kontrak_id, jenis_dokumen, uploaded_by, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())",
     )
     .bind(pekerjaan_id)
+    .bind(kontrak_id)
     .bind(&jenis)
     .bind(user.user_id)
     .execute(&mut *tx)
@@ -775,7 +1063,7 @@ async fn update_impl(
         .await
         .map_err(internal)?
         .ok_or_else(ApiError::not_found)?;
-    ensure_scope(&state, user.user_id, current.pekerjaan_id).await?;
+    ensure_berkas_scope(&state, user.user_id, &current).await?;
 
     let mut raw = foto::read_form(multipart).await?;
     if require_method_override && raw.presence("_method") != foto::Presence::Value("PUT") {
@@ -827,6 +1115,15 @@ async fn update_impl(
         }
         foto::Presence::Value(v) => Some(v.to_string()),
     };
+    // `kontrak_id`: tidak dikirim = tidak diubah, kosong/null eksplisit =
+    // kosongkan, nilai = pasang/ganti kontrak (divalidasi di bawah).
+    let kontrak_new: Option<Option<i64>> = match kontrak_field(raw.presence("kontrak_id")) {
+        Ok(v) => v,
+        Err(msg) => {
+            foto::add(&mut errs, "kontrak_id", msg);
+            None
+        }
+    };
     let upload = raw.file.take();
     if let Some(u) = &upload {
         if u.bytes.len() > media::MAX_FILE_BYTES {
@@ -849,8 +1146,24 @@ async fn update_impl(
     if let Some(p) = pekerjaan_new {
         next.pekerjaan_id = p;
     }
+    if let Some(k) = kontrak_new {
+        next.kontrak_id = k;
+    }
     if let Some(j) = jenis_new {
         next.jenis_dokumen = j;
+    }
+    // Pasangan kontrak-pekerjaan berubah dan kontrak terpasang: validasi sama
+    // dengan store (kontrak ada, pekerjaan efektif anggota, user berhak atas
+    // pekerjaan efektif). Mengosongkan kontrak dan mengirim nilai yang sama
+    // tidak divalidasi ulang, supaya anggota kontrak lain tetap bisa mengubah
+    // field lain berkas mirror.
+    let pasangan_berubah =
+        next.kontrak_id != current.kontrak_id || next.pekerjaan_id != current.pekerjaan_id;
+    if pasangan_berubah {
+        if let Some(kid) = next.kontrak_id {
+            ensure_scope(&state, user.user_id, next.pekerjaan_id).await?;
+            validate_kontrak_member(&state.pool, kid, next.pekerjaan_id).await?;
+        }
     }
     let changed: Vec<&str> = COLUMNS
         .iter()
@@ -870,6 +1183,9 @@ async fn update_impl(
             match *col {
                 "pekerjaan_id" => {
                     qb.push_bind(next.pekerjaan_id);
+                }
+                "kontrak_id" => {
+                    qb.push_bind(next.kontrak_id);
                 }
                 _ => {
                     qb.push_bind(next.jenis_dokumen.clone());
@@ -975,7 +1291,7 @@ pub async fn destroy(
         .await
         .map_err(internal)?
         .ok_or_else(ApiError::not_found)?;
-    ensure_scope(&state, user.user_id, row.pekerjaan_id).await?;
+    ensure_berkas_scope(&state, user.user_id, &row).await?;
     let url = format!("{}/api/berkas/{id}", state.app_url.trim_end_matches('/'));
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let dirs = delete_in_tx(&mut tx, &headers, user.user_id, &row, &url).await?;
@@ -1013,7 +1329,7 @@ pub async fn bulk_destroy(
         ));
     }
     for row in &rows {
-        ensure_scope(&state, user.user_id, row.pekerjaan_id).await?;
+        ensure_berkas_scope(&state, user.user_id, row).await?;
     }
     let url = format!("{}/api/berkas/bulk", state.app_url.trim_end_matches('/'));
     let mut tx = state.pool.begin().await.map_err(internal)?;
@@ -1056,6 +1372,43 @@ mod tests {
         assert_eq!(compact_judul(" g b r "), "gbr");
         assert_eq!(judul_aliases("rab"), vec!["rab", "r.a.b", "r a b"]);
         assert_eq!(judul_aliases("Lain"), vec!["lain"]);
+    }
+
+    #[test]
+    fn penanda_sumber_dan_mirror() {
+        assert!(!dari_kontrak(None));
+        assert!(dari_kontrak(Some(7)));
+        assert_eq!(sumber(None), "pekerjaan");
+        assert_eq!(sumber(Some(7)), "kontrak");
+        // Mirror hanya kontekstual: baris pekerjaan lain pada daftar satu pekerjaan.
+        assert!(is_mirror(10, Some(11)));
+        assert!(!is_mirror(10, Some(10)));
+        assert!(!is_mirror(10, None));
+    }
+
+    #[test]
+    fn klausa_kontrak_dan_mirror_memakai_utama_dan_pivot() {
+        for clause in [kontrak_clause(), pekerjaan_mirror_clause()] {
+            assert_eq!(clause.matches('?').count(), 3, "{clause}");
+            assert!(clause.contains("kontrak_pekerjaan"), "{clause}");
+            assert!(clause.contains("tbl_kontrak"), "{clause}");
+        }
+        assert!(kontrak_clause().contains("kontrak_id = ?"));
+        assert!(pekerjaan_mirror_clause().contains("pekerjaan_id = ?"));
+        assert!(pekerjaan_mirror_clause().contains("kontrak_id IS NOT NULL"));
+    }
+
+    #[test]
+    fn kontrak_field_presence() {
+        assert_eq!(kontrak_field(foto::Presence::Absent), Ok(None));
+        assert_eq!(kontrak_field(foto::Presence::Null), Ok(Some(None)));
+        assert_eq!(kontrak_field(foto::Presence::Value("")), Ok(Some(None)));
+        assert_eq!(kontrak_field(foto::Presence::Value("null")), Ok(Some(None)));
+        assert_eq!(
+            kontrak_field(foto::Presence::Value(" 42 ")),
+            Ok(Some(Some(42)))
+        );
+        assert!(kontrak_field(foto::Presence::Value("abc")).is_err());
     }
 
     #[test]
