@@ -134,6 +134,7 @@ pub mod search_index;
 pub mod analisa_tabel;
 pub mod signature_library;
 pub mod sipd_pekerjaan_links;
+pub mod sipd_penunjang_realisasi;
 pub mod route_permission;
 pub mod route_permissions;
 pub mod route_permissions_sync;
@@ -401,6 +402,18 @@ pub fn app(config: &Config, state: AppState) -> Router {
             get(sipd_pekerjaan_links::index)
                 .put(sipd_pekerjaan_links::upsert)
                 .delete(sipd_pekerjaan_links::destroy),
+        )
+        .route(
+            "/api/sipd-penunjang-realisasi",
+            get(sipd_penunjang_realisasi::index).post(sipd_penunjang_realisasi::store),
+        )
+        .route(
+            "/api/sipd-penunjang-realisasi/ringkasan",
+            get(sipd_penunjang_realisasi::ringkasan),
+        )
+        .route(
+            "/api/sipd-penunjang-realisasi/{id}",
+            put(sipd_penunjang_realisasi::update).delete(sipd_penunjang_realisasi::destroy),
         )
         .route(
             "/api/signature-libraries",
@@ -1592,6 +1605,16 @@ mod tests {
         assert!(!res
             .headers()
             .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+
+    /// Registrasi rute realisasi penunjang: router produksi harus berhasil
+    /// dibangun dengan rute baru (axum panik saat registrasi bila pola rute
+    /// bentrok). Probe HTTP tanpa DB tidak bisa dipakai di sini karena
+    /// middleware maintenance membaca database untuk semua rute /api;
+    /// perilaku endpoint diuji di tests/sipd_penunjang_realisasi_db.rs.
+    #[tokio::test]
+    async fn sipd_penunjang_realisasi_router_builds() {
+        let _router = app(&test_config(), test_state());
     }
 
     #[test]
