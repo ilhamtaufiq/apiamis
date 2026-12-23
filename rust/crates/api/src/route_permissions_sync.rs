@@ -391,6 +391,31 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/sipd-penunjang-realisasi",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/sipd-penunjang-realisasi",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/sipd-penunjang-realisasi/ringkasan",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/sipd-penunjang-realisasi/{id}",
+        methods: &["PUT"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/sipd-penunjang-realisasi/{id}",
+        methods: &["DELETE"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/kegiatan-role",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2570,6 +2595,22 @@ mod tests {
         assert_eq!(bool_value(&json!("true")), None);
         assert_eq!(bool_value(&json!(2)), None);
         assert_eq!(bool_value(&Value::Null), None);
+    }
+
+    #[test]
+    fn table_contains_sipd_penunjang_realisasi_routes() {
+        // Tanpa entri ini, sync permission (clean) menghapus rule seed
+        // migrasi 0034 dan mutasi realisasi kembali fail-closed admin saja.
+        let ada = |uri: &str, method: &str| {
+            ROUTES
+                .iter()
+                .any(|r| r.uri == uri && r.methods.contains(&method))
+        };
+        assert!(ada("api/sipd-penunjang-realisasi", "GET"));
+        assert!(ada("api/sipd-penunjang-realisasi", "POST"));
+        assert!(ada("api/sipd-penunjang-realisasi/ringkasan", "GET"));
+        assert!(ada("api/sipd-penunjang-realisasi/{id}", "PUT"));
+        assert!(ada("api/sipd-penunjang-realisasi/{id}", "DELETE"));
     }
 
     #[test]
