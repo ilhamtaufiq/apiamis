@@ -833,7 +833,7 @@ pub async fn store(State(state): State<AppState>, request: Request) -> Result<Re
     }
     media::remove_dirs(&pending.old_dirs).await;
 
-    lookup::index(State(state.clone()))
+    lookup::index(State(state.clone()), headers.clone())
         .await
         .map(IntoResponse::into_response)
 }

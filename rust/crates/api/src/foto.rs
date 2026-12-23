@@ -19,7 +19,7 @@ use sqlx::{mysql::MySqlRow, MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::{
     access, changes, crypt, format::iso8601_utc, koordinat, lookup::carbon_json, media, pagination,
-    penerima, require_auth, AppState,
+    penerima, require_auth, storage_guard, AppState,
 };
 
 pub const COLLECTION: &str = "foto/pekerjaan";
@@ -485,6 +485,10 @@ pub async fn resource(pool: &MySqlPool, app_url: &str, row: &FotoRow) -> Result<
     let (foto_url, thumb_url) = media::first_urls(pool, app_url, MODEL, row.id as u64, COLLECTION)
         .await
         .map_err(media::internal)?;
+    // Signed URL 72 jam: klien mobile pengawasan merender foto tanpa
+    // header auth; guard /storage menerima sig khusus media+berkas ini.
+    let foto_url = storage_guard::sign_storage_url(&foto_url);
+    let thumb_url = storage_guard::sign_storage_url(&thumb_url);
 
     let pekerjaan = match row.pekerjaan_id {
         Some(p) => sqlx::query(
@@ -618,6 +622,10 @@ pub(crate) async fn nested_resource(
     let (foto_url, thumb_url) = media::first_urls(pool, app_url, MODEL, row.id as u64, COLLECTION)
         .await
         .map_err(media::internal)?;
+    // Signed URL 72 jam: klien mobile pengawasan merender foto tanpa
+    // header auth; guard /storage menerima sig khusus media+berkas ini.
+    let foto_url = storage_guard::sign_storage_url(&foto_url);
+    let thumb_url = storage_guard::sign_storage_url(&thumb_url);
     Ok(json!({
         "id": row.id,
         "pekerjaan_id": row.pekerjaan_id,
