@@ -1056,6 +1056,21 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/buku-kontrak/preview",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/buku-kontrak/preview/{token}",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/buku-kontrak/simpan-preview",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/kontrak-addendums/register-gaps",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2664,6 +2679,22 @@ mod tests {
         assert!(ROUTES
             .iter()
             .any(|r| r.uri == "api/buku-kontrak/simpan" && r.methods.contains(&"POST")));
+    }
+
+    #[test]
+    fn table_contains_buku_kontrak_preview_routes() {
+        for (uri, method) in [
+            ("api/buku-kontrak/preview", "POST"),
+            ("api/buku-kontrak/preview/{token}", "GET"),
+            ("api/buku-kontrak/simpan-preview", "POST"),
+        ] {
+            assert!(
+                ROUTES
+                    .iter()
+                    .any(|r| r.uri == uri && r.methods.contains(&method)),
+                "{uri} {method}"
+            );
+        }
     }
 
     #[test]

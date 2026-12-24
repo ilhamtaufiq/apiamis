@@ -67,6 +67,7 @@ pub mod laporan_masa_pemeliharaan;
 pub mod nphd;
 pub mod nphd_data;
 pub mod buku_kontrak;
+pub mod buku_kontrak_preview;
 pub mod kontrak_document_data;
 pub mod ringkasan_overrides;
 pub mod xlsx_template;
@@ -1187,6 +1188,18 @@ pub fn app(config: &Config, state: AppState) -> Router {
             post(buku_kontrak::simpan).layer(DefaultBodyLimit::disable()),
         )
         .route(
+            "/api/buku-kontrak/preview",
+            post(buku_kontrak_preview::preview),
+        )
+        .route(
+            "/api/buku-kontrak/preview/{token}",
+            get(buku_kontrak_preview::ambil_preview),
+        )
+        .route(
+            "/api/buku-kontrak/simpan-preview",
+            post(buku_kontrak_preview::simpan_preview),
+        )
+        .route(
             "/api/kontrak/{id}/cover",
             post(kontrak_document::store_cover),
         )
@@ -1705,6 +1718,14 @@ mod tests {
     /// registrasi dan tanpa tertangkap sebagai id kontrak.
     #[tokio::test]
     async fn cover_semua_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute buku kontrak server-side: pola statis preview dan
+    /// simpan-preview harus berdampingan dengan konversi/simpan existing
+    /// dan pola token tanpa panik registrasi.
+    #[tokio::test]
+    async fn buku_kontrak_preview_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 

@@ -24,7 +24,10 @@ tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+# Gabung PDF buku kontrak server-side. Sudah ada di tree sebagai dependensi
+# compress-pdf; dijadikan langsung dengan versi yang sama.
+lopdf = "0.45"
 rust_xlsxwriter = "0.99"
 bcrypt = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
