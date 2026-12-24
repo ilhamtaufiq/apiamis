@@ -911,6 +911,11 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/desa/{desa}/peta",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/desa",
         methods: &["GET", "HEAD"],
         name: Some("desa.index"),
@@ -2611,6 +2616,15 @@ mod tests {
         assert!(ada("api/sipd-penunjang-realisasi/ringkasan", "GET"));
         assert!(ada("api/sipd-penunjang-realisasi/{id}", "PUT"));
         assert!(ada("api/sipd-penunjang-realisasi/{id}", "DELETE"));
+    }
+
+    #[test]
+    fn table_contains_desa_peta_route() {
+        // Sama seperti profile desa: tanpa entri ini, sync permission
+        // (clean) menghapus rule peta yang mungkin dibuat admin.
+        assert!(ROUTES
+            .iter()
+            .any(|r| r.uri == "api/desa/{desa}/peta" && r.methods.contains(&"GET")));
     }
 
     #[test]
