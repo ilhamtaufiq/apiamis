@@ -24,7 +24,8 @@ use crate::{
     checklist::require_full_access,
     disclaimer::DISCLAIMER,
     pekerjaan_checklist_write::{
-        checklist_table, tabel_gabungan, ChecklistTable, Konteks, KETERANGAN_GABUNGAN,
+        checklist_table, tabel_gabungan, ChecklistTable, Konteks, CATATAN_UJI_KUALITAS_PDF,
+        KETERANGAN_GABUNGAN_PDF,
     },
     require_auth, AppState,
 };
@@ -326,8 +327,151 @@ fn header_height(table: &ChecklistTable, xs: &[f64], widths: &[f64], pt: f64) ->
     h + row_height(&spans(&table.headings, xs, widths, true), pt, true)
 }
 
-/// Susun halaman-halaman PDF dari judul, baris meta, dan tabel.
-fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
+/// Gambar catatan di bawah tabel. Bila tidak muat di halaman terakhir
+/// (di atas ruang footer disclaimer), catatan pindah ke halaman baru.
+fn gambar_catatan(pages: &mut Vec<Page>, y: f64, bottom: f64, avail: f64, note: Option<&str>) {
+    let Some(note) = note else { return };
+    let lines = wrap(note, avail, META_PT, false);
+    let h = 8.0 + lines.len() as f64 * line_h(META_PT);
+    let mut y = y;
+    if y + h > bottom {
+        pages.push(Page::default());
+        y = MARGIN;
+    } else {
+        y += 8.0;
+    }
+    let page = pages.last_mut().expect("halaman catatan");
+    for line in &lines {
+        page.text(MARGIN, y + META_PT, META_PT, false, line);
+        y += line_h(META_PT);
+    }
+}
+
+/// Singkatan resmi yang bentuk bakunya memang huruf besar semua; jangan
+/// diturunkan menjadi Title Case saat menyamakan kapitalisasi PDF.
+const SINGKATAN_BAKU: &[&str] = &[
+    "AMS", "BA", "BAST", "BPK", "FHO", "KAK", "KK", "NPHD", "PHO", "PKP", "PPK", "RAB", "SK",
+    "SPAM", "SPK", "SPMK", "SPPBJ", "SPSE", "SR", "SSKK", "SSUK", "TA", "UKL", "UPL",
+];
+
+/// Kata penghubung yang tetap huruf kecil di tengah judul/header.
+const KATA_PENGHUBUNG: &[&str] = &["dan", "di", "ke", "dari", "untuk", "atau", "yang"];
+
+/// Pisahkan tanda baca di tepi kata dari intinya: ("(", "SPK", ")").
+fn pisah_tepi(kata: &str) -> (&str, &str, &str) {
+    let awal = kata
+        .char_indices()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map_or(kata.len(), |(i, _)| i);
+    let akhir = kata
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_alphanumeric())
+        .map_or(awal, |(i, c)| i + c.len_utf8());
+    (&kata[..awal], &kata[awal..akhir], &kata[akhir..])
+}
+
+fn title_kata(inti: &str) -> String {
+    let mut chars = inti.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// Satu kata dalam Title Case, dengan singkatan baku dan brand arumanis
+/// (selalu huruf kecil) dipertahankan.
+fn samakan_kata_judul(kata: &str, pertama: bool) -> String {
+    kata.split('-')
+        .map(|bagian| {
+            let (depan, inti, belakang) = pisah_tepi(bagian);
+            if inti.is_empty() || inti.chars().any(|c| c.is_ascii_digit()) {
+                return bagian.to_string();
+            }
+            let atas = inti.to_uppercase();
+            let hasil = if SINGKATAN_BAKU.contains(&atas.as_str()) {
+                atas
+            } else if inti.eq_ignore_ascii_case("arumanis") {
+                "arumanis".to_string()
+            } else if !pertama && KATA_PENGHUBUNG.contains(&inti.to_lowercase().as_str()) {
+                inti.to_lowercase()
+            } else {
+                title_kata(inti)
+            };
+            format!("{depan}{hasil}{belakang}")
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Judul, header grup, dan header kolom (termasuk nama item dari data)
+/// ditampilkan Title Case di PDF, tanpa mengubah data existing maupun Excel.
+fn title_case(teks: &str) -> String {
+    teks.split_whitespace()
+        .enumerate()
+        .map(|(i, kata)| samakan_kata_judul(kata, i == 0))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Isi sel, meta, dan catatan: hanya kata yang huruf besar semua yang
+/// diturunkan menjadi Title Case, selebihnya (nama, tanggal, kalimat biasa)
+/// dibiarkan apa adanya. Singkatan baku dan brand arumanis dipertahankan.
+fn samakan_kapital_semua(teks: &str) -> String {
+    teks.split_whitespace()
+        .map(|kata| {
+            kata.split('-')
+                .map(|bagian| {
+                    let (depan, inti, belakang) = pisah_tepi(bagian);
+                    let huruf: Vec<char> = inti.chars().filter(|c| c.is_alphabetic()).collect();
+                    let kapital_semua = huruf.len() >= 2
+                        && huruf.iter().all(|c| c.is_uppercase())
+                        && !inti.chars().any(|c| c.is_ascii_digit());
+                    if !kapital_semua || SINGKATAN_BAKU.contains(&inti) {
+                        return bagian.to_string();
+                    }
+                    if inti.eq_ignore_ascii_case("arumanis") {
+                        return format!("{depan}arumanis{belakang}");
+                    }
+                    format!("{depan}{}{belakang}", title_kata(inti))
+                })
+                .collect::<Vec<_>>()
+                .join("-")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Tabel dengan kapitalisasi tampilan PDF yang sudah disamakan.
+fn tabel_tampilan(table: &ChecklistTable) -> ChecklistTable {
+    ChecklistTable {
+        headings: table.headings.iter().map(|h| title_case(h)).collect(),
+        rows: table
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|c| samakan_kapital_semua(c)).collect())
+            .collect(),
+        groups: table.groups.as_ref().map(|groups| {
+            groups
+                .iter()
+                .map(|(label, start, span)| (title_case(label), *start, *span))
+                .collect()
+        }),
+    }
+}
+
+/// Susun halaman-halaman PDF dari judul, baris meta, tabel, dan catatan
+/// opsional di bawah tabel (sebelum footer disclaimer).
+fn layout(title: &str, meta: &str, table: &ChecklistTable, note: Option<&str>) -> Vec<Page> {
+    // Kapitalisasi tampilan disamakan saat render saja: judul dan header
+    // Title Case, isi sel/meta/catatan tanpa kata huruf besar semua.
+    let title = title_case(title);
+    let meta = samakan_kapital_semua(meta);
+    let note = note.map(samakan_kapital_semua);
+    let table = &tabel_tampilan(table);
+    let title = title.as_str();
+    let meta = meta.as_str();
+    let note = note.as_deref();
     let avail = PAGE_W - 2.0 * MARGIN;
     let pt = body_pt(table.headings.len());
     let widths = column_widths(&table.headings, &table.rows, avail, pt);
@@ -388,6 +532,8 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
             .last_mut()
             .expect("halaman")
             .row(y, &span, pt, false, None);
+        y += h;
+        gambar_catatan(&mut pages, y, bottom, avail, note);
         return pages;
     }
 
@@ -416,6 +562,7 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
             .row(y, &spans, pt, false, fill);
         y += h;
     }
+    gambar_catatan(&mut pages, y, bottom, avail, note);
     pages
 }
 
@@ -492,7 +639,17 @@ fn assemble(pages: &[Page], title: &str) -> Vec<u8> {
 
 /// Susun berkas PDF checklist dari tabel yang sudah dibaca.
 pub(crate) fn render(title: &str, meta: &str, table: &ChecklistTable) -> Vec<u8> {
-    let mut pages = layout(title, meta, table);
+    render_dengan_catatan(title, meta, table, None)
+}
+
+/// Sama dengan `render`, dengan catatan tercetak di bawah tabel.
+pub(crate) fn render_dengan_catatan(
+    title: &str,
+    meta: &str,
+    table: &ChecklistTable,
+    note: Option<&str>,
+) -> Vec<u8> {
+    let mut pages = layout(title, meta, table, note);
     // Footer disclaimer di tiap halaman, di bawah batas isi yang dicadangkan
     // pada `layout`. Baris meta (tanggal ekspor dan total baris) tetap terpisah
     // di bagian atas halaman pertama.
@@ -511,7 +668,7 @@ pub(crate) fn render(title: &str, meta: &str, table: &ChecklistTable) -> Vec<u8>
             );
         }
     }
-    assemble(&pages, title)
+    assemble(&pages, &title_case(title))
 }
 
 /// `GET /api/pekerjaan-checklist/export/pdf`: filter dan gate sama dengan ekspor Excel.
@@ -549,7 +706,9 @@ pub async fn export_post_pdf(
 }
 
 /// `GET /api/pekerjaan-checklist/export/gabungan/pdf`: satu tabel checklist dan post pekerjaan,
-/// header kelompok dua baris, filter dan gate sama dengan ekspor checklist.
+/// header kelompok dua baris, filter dan gate sama dengan ekspor checklist. Hanya paket
+/// berkontrak yang tidak batal yang tampil, ditutup kolom Keterangan Lengkap; Excel gabungan
+/// tetap memuat semua paket dengan ringkasan persen dan pembaruan terakhir.
 pub async fn export_gabungan_pdf(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -559,9 +718,9 @@ pub async fn export_gabungan_pdf(
     require_full_access(&state, &headers).await?;
     let gabungan = tabel_gabungan(&state.pool, &query).await?;
     let table = ChecklistTable {
-        headings: gabungan.headings(),
+        headings: gabungan.pdf_headings(),
         rows: gabungan.pdf_rows(),
-        groups: Some(gabungan.groups()),
+        groups: Some(gabungan.pdf_groups()),
     };
 
     let now = chrono::Utc::now();
@@ -577,10 +736,15 @@ pub async fn export_gabungan_pdf(
         "Diekspor: {} · Total baris: {} · {}",
         now.format("%d/%m/%Y %H:%M"),
         table.rows.len(),
-        KETERANGAN_GABUNGAN
+        KETERANGAN_GABUNGAN_PDF
     ));
 
-    let bytes = render("Checklist Pekerjaan", &meta, &table);
+    let bytes = render_dengan_catatan(
+        "Checklist Pekerjaan",
+        &meta,
+        &table,
+        Some(CATATAN_UJI_KUALITAS_PDF),
+    );
     let filename = format!(
         "checklist_pekerjaan_gabungan_{}.pdf",
         now.format("%Y%m%d_%H%M%S")
@@ -831,7 +995,7 @@ mod tests {
             rows,
             groups: None,
         };
-        let pages = layout("Checklist Pekerjaan", "Total baris: 120", &table);
+        let pages = layout("Checklist Pekerjaan", "Total baris: 120", &table, None);
         assert!(pages.len() > 1);
         for page in &pages {
             assert!(String::from_utf8_lossy(&page.ops).contains("(Nama Paket)"));
@@ -839,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn group_header_and_percent_text_are_rendered() {
+    fn group_header_and_keterangan_lengkap_are_rendered() {
         let table = ChecklistTable {
             headings: vec![
                 "No".into(),
@@ -847,27 +1011,105 @@ mod tests {
                 "Sub Kegiatan".into(),
                 "SPK".into(),
                 "Serah Terima".into(),
-                "% Total".into(),
+                "Keterangan Lengkap".into(),
             ],
             rows: vec![vec![
                 "1".into(),
                 "Paket A".into(),
                 "Kegiatan A".into(),
                 "Ya".into(),
-                "-".into(),
-                "50,0%".into(),
+                "Tidak".into(),
+                "Tidak".into(),
             ]],
             groups: Some(vec![
                 (String::new(), 0, 3),
                 ("Checklist Pekerjaan".into(), 3, 1),
                 ("Post Pekerjaan".into(), 4, 1),
-                ("Ringkasan".into(), 5, 1),
+                (String::new(), 5, 1),
             ]),
         };
         let pdf = render("Checklist Pekerjaan", "Total baris: 1", &table);
         let text = String::from_utf8_lossy(&pdf);
-        for needle in ["(Checklist Pekerjaan)", "(Post Pekerjaan)", "(50,0%)"] {
+        for needle in [
+            "(Checklist Pekerjaan)",
+            "(Post Pekerjaan)",
+            "(Keterangan Lengkap)",
+        ] {
             assert!(text.contains(needle), "hilang: {needle}");
+        }
+        for absent in ["(Ringkasan)", "(Pembaruan Terakhir)", "(% Total)"] {
+            assert!(!text.contains(absent), "seharusnya hilang: {absent}");
+        }
+    }
+
+    #[test]
+    fn kapitalisasi_disamakan_singkatan_dan_brand_dipertahankan() {
+        assert_eq!(title_case("UJI KUALITAS AIR"), "Uji Kualitas Air");
+        assert_eq!(title_case("SPK DAN RAB"), "SPK dan RAB");
+        assert_eq!(
+            title_case("CHECKLIST PEKERJAAN ARUMANIS"),
+            "Checklist Pekerjaan arumanis"
+        );
+        assert_eq!(title_case("nama paket"), "Nama Paket");
+        assert_eq!(
+            samakan_kapital_semua("REHAB JALAN (SPK) oleh BUDI"),
+            "Rehab Jalan (SPK) oleh Budi"
+        );
+        assert_eq!(
+            samakan_kapital_semua("Paket Budi periksa RAB arumanis"),
+            "Paket Budi periksa RAB arumanis"
+        );
+    }
+
+    #[test]
+    fn header_kapital_semua_tampil_title_case_dan_catatan_tampil() {
+        let table = ChecklistTable {
+            headings: vec![
+                "NO".into(),
+                "NAMA PAKET".into(),
+                "SUB KEGIATAN".into(),
+                "UJI KUALITAS AIR".into(),
+                "KETERANGAN LENGKAP".into(),
+            ],
+            rows: vec![vec![
+                "1".into(),
+                "PAKET CONTOH SANITASI".into(),
+                "KEGIATAN A".into(),
+                "Tidak perlu".into(),
+                "Ya".into(),
+            ]],
+            groups: Some(vec![
+                (String::new(), 0, 3),
+                ("POST PEKERJAAN".into(), 3, 1),
+                (String::new(), 4, 1),
+            ]),
+        };
+        let pdf = render_dengan_catatan(
+            "CHECKLIST PEKERJAAN",
+            "Total baris: 1",
+            &table,
+            Some(crate::pekerjaan_checklist_write::CATATAN_UJI_KUALITAS_PDF),
+        );
+        let text = String::from_utf8_lossy(&pdf);
+        for needle in [
+            "(Checklist Pekerjaan)",
+            "(Nama Paket)",
+            "(Uji Kualitas Air)",
+            "(Keterangan Lengkap)",
+            "(Post Pekerjaan)",
+            "Paket Contoh Sanitasi",
+            "uji kualitas air tidak diperlukan",
+            "periksa kembali RAB",
+        ] {
+            assert!(text.contains(needle), "hilang: {needle}");
+        }
+        for absent in [
+            "UJI KUALITAS AIR",
+            "NAMA PAKET",
+            "PAKET CONTOH",
+            "POST PEKERJAAN",
+        ] {
+            assert!(!text.contains(absent), "kapital semua tersisa: {absent}");
         }
     }
 }
