@@ -1,8 +1,8 @@
-<img src="docs/assets/logo-arumanis.png" alt="Arumanis" width="64" />
+<img src="docs/assets/logo-arumanis.png" alt="arumanis" width="64" />
 
 # APIAMIS
 
-Backend API ekosistem Arumanis untuk data air minum, sanitasi, perumahan, dan pertanahan Kabupaten Cianjur. APIAMIS adalah sumber kebenaran data dan otorisasi: frontend menampilkan data, tetapi keputusan akses dan validasi bisnis ditegakkan di sini.
+Backend API ekosistem arumanis untuk data air minum, sanitasi, perumahan, dan pertanahan Kabupaten Cianjur. APIAMIS adalah sumber kebenaran data dan otorisasi: frontend menampilkan data, tetapi keputusan akses dan validasi bisnis ditegakkan di sini.
 
 Produksi: [apiamis.cianjur.space](https://apiamis.cianjur.space)
 

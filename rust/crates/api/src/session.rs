@@ -225,7 +225,7 @@ pub fn auth_cookie_token(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 /// Header yang hanya bisa dikirim lewat fetch/XHR, bukan form lintas situs.
-/// Sama dengan aturan CSRF di Laravel (`X-Arumanis-App`, `X-Requested-With`, JSON).
+/// Sama dengan aturan CSRF di Laravel (`X-arumanis-App`, `X-Requested-With`, JSON).
 pub fn has_csrf_header(headers: &HeaderMap) -> bool {
     if headers.contains_key("x-arumanis-app") || headers.contains_key("x-requested-with") {
         return true;

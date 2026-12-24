@@ -1,4 +1,4 @@
-//! Disclaimer bersama untuk laporan PDF dan Excel yang dihasilkan Arumanis.
+//! Disclaimer bersama untuk laporan PDF dan Excel yang dihasilkan arumanis.
 //!
 //! Satu konstanta dipakai semua jalur ekspor laporan supaya redaksinya tidak
 //! berbeda antarfitur. Dokumen resmi (surat, kontrak/SPK, berita acara, NPHD,
@@ -11,9 +11,9 @@ use std::io::{Cursor, Read, Write};
 use rust_xlsxwriter::{Color, Format, FormatAlign, Worksheet, XlsxError};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-/// Redaksi disclaimer laporan Arumanis. Jangan diubah per fitur; ubah di sini
+/// Redaksi disclaimer laporan arumanis. Jangan diubah per fitur; ubah di sini
 /// bila redaksinya memang harus berubah untuk semua laporan.
-pub(crate) const DISCLAIMER: &str = "Dokumen ini dihasilkan oleh Arumanis hanya untuk kepentingan kedinasan dan tidak diperkenankan digunakan untuk tujuan lain. Arumanis bukan kanal resmi Pemerintah Kabupaten Cianjur; data yang ditampilkan mengacu pada instansi terkait dan hanya dapat digunakan sesuai kewenangan, izin, serta tujuan instansi tersebut.";
+pub(crate) const DISCLAIMER: &str = "Dokumen ini dihasilkan oleh arumanis hanya untuk kepentingan kedinasan dan tidak diperkenankan digunakan untuk tujuan lain. arumanis bukan kanal resmi Pemerintah Kabupaten Cianjur; data yang ditampilkan mengacu pada instansi terkait dan hanya dapat digunakan sesuai kewenangan, izin, serta tujuan instansi tersebut.";
 
 /// Format catatan disclaimer yang terbaca di dalam lembar Excel.
 fn catatan_format() -> Format {

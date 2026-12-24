@@ -1,6 +1,6 @@
-# Asisten ARUMANIS di WhatsApp
+# Asisten arumanis di WhatsApp
 
-Dokumen ini menjelaskan spesifikasi, alur logika, dan fitur Asisten ARUMANIS ketika dipakai lewat WhatsApp. Kanal ini memakai mesin AI dan data yang sama dengan Asisten Data di aplikasi web, dengan perbedaan pada cara pesan masuk dan keluar, serta riwayat percakapannya.
+Dokumen ini menjelaskan spesifikasi, alur logika, dan fitur Asisten arumanis ketika dipakai lewat WhatsApp. Kanal ini memakai mesin AI dan data yang sama dengan Asisten Data di aplikasi web, dengan perbedaan pada cara pesan masuk dan keluar, serta riwayat percakapannya.
 
 Status: sebagian fitur sudah di `main`, sebagian masih menunggu PR. Lihat bagian [Status implementasi](#status-implementasi).
 
@@ -137,7 +137,7 @@ Bot hanya menjawab di grup bila disebut. Ada tiga cara sebut yang dikenali: `@ar
 
 ### Prompt
 
-Prompt WhatsApp (`PROMPT_WA`) berisi identitas Asisten ARUMANIS, batasan (hanya seputar ARUMANIS, bukan nasihat hukum), dan gaya jawaban pendek. Bagian `{peran}` dan `{tahun}` diisi per giliran.
+Prompt WhatsApp (`PROMPT_WA`) berisi identitas Asisten arumanis, batasan (hanya seputar arumanis, bukan nasihat hukum), dan gaya jawaban pendek. Bagian `{peran}` dan `{tahun}` diisi per giliran.
 
 ### Tool
 
@@ -155,9 +155,9 @@ Tool yang tersedia untuk pengguna biasa dan admin ditentukan di `TOOLS` (`ai.rs`
 | Nomor belum terdaftar | Petunjuk mendaftarkan nomor di Profil. |
 | Pesan kosong | "Silakan tulis pertanyaan Anda." |
 | Batas pemakaian tercapai | Pesan dari `cek_batas`. |
-| Asisten gagal | "Maaf, Asisten ARUMANIS belum bisa menjawab: ..." |
-| Jawaban kosong | "Maaf, Asisten ARUMANIS tidak mendapat jawaban. Coba ulangi pertanyaannya." |
-| Gagal mencari pengguna atau membaca peran | "Maaf, Asisten ARUMANIS sedang tidak bisa diakses. Coba lagi beberapa saat." |
+| Asisten gagal | "Maaf, Asisten arumanis belum bisa menjawab: ..." |
+| Jawaban kosong | "Maaf, Asisten arumanis tidak mendapat jawaban. Coba ulangi pertanyaannya." |
+| Gagal mencari pengguna atau membaca peran | "Maaf, Asisten arumanis sedang tidak bisa diakses. Coba lagi beberapa saat." |
 | `catat` tanpa balasan | "Balas pesan yang ingin dicatat, lalu tulis @arumanis catat." |
 | Lampiran tidak bisa diunduh, tanpa teks | "Lampiran dari pesan yang dibalas tidak bisa diambil dari WhatsApp..." |
 

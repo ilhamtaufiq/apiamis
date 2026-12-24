@@ -1,6 +1,6 @@
-# DAFTAR WILAYAH KABUPATEN CIANJUR (ARUMANIS)
+# DAFTAR WILAYAH KABUPATEN CIANJUR (arumanis)
 
-Daftar ini berisi seluruh Kecamatan dan Desa yang terdaftar dalam sistem Arumanis.
+Daftar ini berisi seluruh Kecamatan dan Desa yang terdaftar dalam sistem arumanis.
 
 ## KECAMATAN: AGRABINTA
 Desa: Bojongkaso, Bunisari, Karangsari, Mekarsari, Mulyasari, Neglasari, Sinarlaut, Sukamanah, Tanjungsari, Wanasari, Wangunjaya

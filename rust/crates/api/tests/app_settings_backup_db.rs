@@ -317,7 +317,7 @@ fn make_zip(path: &PathBuf, entries: &[(&str, &[u8])]) {
 /// Dump kecil: satu tabel dengan dua baris (satu NULL) dan satu pernyataan terpisah dengan penanda.
 fn small_dump(rows: &str) -> String {
     format!(
-        "-- Arumanis backup\n-- Database: apiamis\nSET FOREIGN_KEY_CHECKS=0;\n{MARKER}\
+        "-- arumanis backup\n-- Database: apiamis\nSET FOREIGN_KEY_CHECKS=0;\n{MARKER}\
 DROP TABLE IF EXISTS `uji_asb_items`;\n{MARKER}\
 CREATE TABLE `uji_asb_items` (`id` int NOT NULL, `nama` varchar(50) NULL, PRIMARY KEY (`id`));\n{MARKER}\
 INSERT INTO `uji_asb_items` (`id`, `nama`) VALUES\n{rows};\n{MARKER}\

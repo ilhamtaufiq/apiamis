@@ -84,7 +84,7 @@ async fn sends_multipart_text_and_html_through_smtp() {
         username: "pengirim@example.test".into(),
         password: "rahasia".into(),
         from_address: "pengirim@example.test".into(),
-        from_name: "Arumanis Uji".into(),
+        from_name: "arumanis Uji".into(),
     };
     mailer::send(
         &settings,
@@ -128,7 +128,7 @@ async fn sends_multipart_text_and_html_through_smtp() {
     assert!(data.contains("Mohon dilengkapi data addendum"), "{data}");
     assert!(data.contains("<p>Yth. Pengawas Uji"), "{data}");
     assert!(
-        data.contains("\"Arumanis Uji\" <pengirim@example.test>"),
+        data.contains("\"arumanis Uji\" <pengirim@example.test>"),
         "{data}"
     );
 }
@@ -147,7 +147,7 @@ async fn sends_plain_text_when_no_html() {
         username: "pengirim@example.test".into(),
         password: "rahasia".into(),
         from_address: "pengirim@example.test".into(),
-        from_name: "Arumanis".into(),
+        from_name: "arumanis".into(),
     };
     mailer::send(
         &settings,
@@ -221,7 +221,7 @@ async fn load_settings_follows_app_settings_rules() {
     assert_eq!(s.port, 587);
     assert_eq!(s.encryption, "tls");
     assert_eq!(s.from_address, "pengirim@example.test");
-    assert_eq!(s.from_name, "Arumanis");
+    assert_eq!(s.from_name, "arumanis");
 
     // Laravel memberi default 587 pada `mail_port`, jadi `ssl` tetap memakai 587 kecuali port bernilai 0.
     set(pool.clone(), "mail_encryption", "ssl").await;

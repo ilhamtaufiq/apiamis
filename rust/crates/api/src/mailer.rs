@@ -54,7 +54,7 @@ pub async fn load_settings(pool: &MySqlPool) -> Result<Option<SmtpSettings>, sql
     let username = or(setting(pool, "mail_username").await?, "");
     let password = or(setting(pool, "mail_password").await?, "");
     let from_address = or(setting(pool, "mail_from_address").await?, &username);
-    let app_name = or(setting(pool, "app_name").await?, "Arumanis");
+    let app_name = or(setting(pool, "app_name").await?, "arumanis");
     let from_name = or(setting(pool, "mail_from_name").await?, &app_name);
 
     if host.trim().is_empty() || username.trim().is_empty() || password.is_empty() {
@@ -79,7 +79,7 @@ pub async fn load_settings(pool: &MySqlPool) -> Result<Option<SmtpSettings>, sql
             from_address.trim().to_string()
         },
         from_name: if from_name.trim().is_empty() {
-            "Arumanis".to_string()
+            "arumanis".to_string()
         } else {
             from_name.trim().to_string()
         },
