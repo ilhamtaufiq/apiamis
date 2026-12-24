@@ -14,7 +14,7 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{Path, Query, RawQuery, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -539,14 +539,53 @@ pub async fn store_cover(
     let ctx = load_ctx(&state.pool, kontrak).await?;
     let key = cover_key(&ctx.sub_bidang())?;
     let (bytes, name) = render_docx(&state.pool, &ctx, key, &Overrides::default()).await?;
-    if !pekerjaan_ids.is_empty() {
-        // Salinan di berkas pekerjaan hanya pelengkap. Bila folder storage tidak bisa ditulis,
-        // cover tetap diunduh dan kegagalannya dicatat di log.
-        if let Err(e) = berkas::simpan_cover_kontrak(&state, &headers, user.user_id, &pekerjaan_ids, &name, bytes.clone()).await {
-            tracing::warn!(kontrak_id, error = %e.message, "cover kontrak tidak tersimpan ke berkas pekerjaan");
+    // Salinan di berkas pekerjaan hanya pelengkap. Bila folder storage tidak bisa ditulis,
+    // cover tetap diunduh dan kegagalannya dicatat di log. Status simpan dilaporkan lewat
+    // header supaya frontend bisa membedakan tersimpan penuh, sebagian, atau tidak sama sekali.
+    let (tersimpan, gagal) = if pekerjaan_ids.is_empty() {
+        (0, false)
+    } else {
+        let (tersimpan, error) = berkas::simpan_cover_kontrak(
+            &state,
+            &headers,
+            user.user_id,
+            &pekerjaan_ids,
+            &name,
+            bytes.clone(),
+        )
+        .await;
+        if let Some(e) = &error {
+            tracing::warn!(
+                kontrak_id,
+                tersimpan,
+                error = %e.message,
+                "cover kontrak tidak tersimpan penuh ke berkas pekerjaan"
+            );
         }
+        (tersimpan, error.is_some())
+    };
+    let mut response = file_response(bytes, &name, DOCX_MIME);
+    for (nama, nilai) in cover_status_headers(tersimpan, gagal) {
+        response.headers_mut().insert(nama, nilai);
     }
-    Ok(file_response(bytes, &name, DOCX_MIME))
+    Ok(response)
+}
+
+/// Header status simpan cover ke berkas pekerjaan pada respons unduhan cover.
+/// `x-cover-berkas-tersimpan` selalu ada (0 bila tidak ada pekerjaan atau gagal total);
+/// `x-cover-berkas-gagal: 1` hanya bila simpan gagal atau hanya sebagian yang tersimpan.
+fn cover_status_headers(tersimpan: usize, gagal: bool) -> Vec<(HeaderName, HeaderValue)> {
+    let mut headers = vec![(
+        HeaderName::from_static("x-cover-berkas-tersimpan"),
+        HeaderValue::from(tersimpan),
+    )];
+    if gagal {
+        headers.push((
+            HeaderName::from_static("x-cover-berkas-gagal"),
+            HeaderValue::from_static("1"),
+        ));
+    }
+    headers
 }
 
 /// Pekerjaan yang terhubung ke kontrak: pivot `kontrak_pekerjaan` dan kolom legacy `id_pekerjaan`.
@@ -1109,6 +1148,24 @@ mod tests {
         assert_eq!(cover_key("Air Minum").unwrap(), COVER_AM_KEY);
         assert_eq!(cover_key("Sanitasi Lingkungan").unwrap(), COVER_SAN_KEY);
         assert!(cover_key("Lainnya").is_err());
+    }
+
+    #[test]
+    fn cover_status_headers_report_saved_count_and_failure() {
+        let penuh = cover_status_headers(3, false);
+        assert_eq!(penuh.len(), 1);
+        assert_eq!(penuh[0].0.as_str(), "x-cover-berkas-tersimpan");
+        assert_eq!(penuh[0].1.to_str().unwrap(), "3");
+
+        let sebagian = cover_status_headers(1, true);
+        assert_eq!(sebagian.len(), 2);
+        assert_eq!(sebagian[0].1.to_str().unwrap(), "1");
+        assert_eq!(sebagian[1].0.as_str(), "x-cover-berkas-gagal");
+        assert_eq!(sebagian[1].1.to_str().unwrap(), "1");
+
+        let kosong = cover_status_headers(0, false);
+        assert_eq!(kosong.len(), 1);
+        assert_eq!(kosong[0].1.to_str().unwrap(), "0");
     }
 
     #[test]
