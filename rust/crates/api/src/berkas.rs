@@ -111,11 +111,42 @@ fn kontrak_clause() -> &'static str {
 /// Klausa berkas satu pekerjaan plus mirror kontraknya: berkas milik pekerjaan
 /// itu ATAU berkas berkontrak dari kontrak yang memuat pekerjaan itu (utama
 /// atau pivot). Tiga bind, semuanya id pekerjaan yang sama.
-fn pekerjaan_mirror_clause() -> &'static str {
+pub(crate) fn pekerjaan_mirror_clause() -> &'static str {
     "(pekerjaan_id = ? \
       OR (kontrak_id IS NOT NULL AND kontrak_id IN \
           (SELECT id FROM tbl_kontrak WHERE id_pekerjaan = ? \
            UNION SELECT kontrak_id FROM kontrak_pekerjaan WHERE pekerjaan_id = ?)))"
+}
+
+/// Satu berkas beserta media pertamanya, hanya bila berkas itu milik
+/// pekerjaan yang diminta atau mirror kontraknya (klausa yang sama dengan
+/// daftar berkas pekerjaan). Dipakai gabung buku kontrak server-side supaya
+/// klien tidak bisa mencomot berkas pekerjaan lain lewat `berkas_id`.
+/// `None` berarti tidak ditemukan dalam lingkup pekerjaan itu, atau berkas
+/// tidak punya media.
+pub(crate) async fn berkas_dalam_lingkup_pekerjaan(
+    pool: &MySqlPool,
+    pekerjaan_id: i64,
+    berkas_id: i64,
+) -> Result<Option<(BerkasRow, media::MediaInfo)>, ApiError> {
+    let sql = format!(
+        "{SELECT_BERKAS} WHERE id = ? AND {}",
+        pekerjaan_mirror_clause()
+    );
+    let row = sqlx::query(&sql)
+        .bind(berkas_id)
+        .bind(pekerjaan_id)
+        .bind(pekerjaan_id)
+        .bind(pekerjaan_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal)?;
+    let Some(row) = row else { return Ok(None) };
+    let row = map_row(&row).map_err(internal)?;
+    let media = media::first_media(pool, MODEL, row.id as u64, COLLECTION)
+        .await
+        .map_err(internal)?;
+    Ok(media.map(|m| (row, m)))
 }
 
 pub(crate) async fn find_row<'e, E>(exec: E, id: i64) -> Result<Option<BerkasRow>, sqlx::Error>

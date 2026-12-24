@@ -1,6 +1,7 @@
 //! Buku kontrak: daftar kontrak konsolidasi untuk picker, konversi dokumen
-//! non-PDF ke PDF untuk digabung di browser, dan simpan hasil gabungannya
-//! sebagai berkas pekerjaan. Hanya admin.
+//! non-PDF ke PDF, simpan hasil gabungan browser sebagai berkas pekerjaan,
+//! dan kompres hasil gabungan. Jalur gabung+preview server-side ada di
+//! `buku_kontrak_preview`. Hanya admin.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -68,7 +69,7 @@ fn pilih_hasil_kompres(asli: Vec<u8>, hasil: Result<Vec<u8>, String>) -> (Vec<u8
 
 /// Kompres hasil gabungan sebelum disimpan, dengan fallback file asli pada
 /// semua kegagalan: simpan tidak boleh gagal gara-gara kompres.
-async fn kompres_untuk_simpan(isi: Vec<u8>) -> Vec<u8> {
+pub(crate) async fn kompres_untuk_simpan(isi: Vec<u8>) -> Vec<u8> {
     let ukuran_asli = isi.len();
     if ukuran_asli < AMBANG_KOMPRES_BYTES {
         tracing::info!(
@@ -435,7 +436,7 @@ pub async fn konversi(
 /// Isi berkas adalah PDF: penanda `%PDF-` di awal berkas (spesifikasi PDF
 /// membolehkan penanda ini tidak persis di byte pertama, jadi dicari pada
 /// 1024 byte pertama).
-fn adalah_pdf(isi: &[u8]) -> bool {
+pub(crate) fn adalah_pdf(isi: &[u8]) -> bool {
     isi[..isi.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
 }
 
