@@ -23,6 +23,7 @@ use crate::{
         checks_for, items_in_context, pekerjaan_page, require_full_access, user_name, CheckRow,
         ItemRow, PekerjaanFilter,
     },
+    disclaimer::{dengan_footer_cetak, tulis_catatan},
     require_auth,
     validation::Errors,
     AppState,
@@ -488,7 +489,11 @@ pub(crate) fn excel_bytes(table: &ChecklistTable) -> Result<Vec<u8>, ApiError> {
             }
         }
     }
-    wb.save_to_buffer().map_err(internal)
+    // Catatan disclaimer di bawah tabel (sesudah satu baris kosong), lalu
+    // footer cetak pada lembar. Struktur kolom data tidak diubah.
+    let last_col = table.headings.len().saturating_sub(1) as u16;
+    tulis_catatan(ws, table.rows.len() as u32 + 2, last_col).map_err(internal)?;
+    dengan_footer_cetak(wb.save_to_buffer().map_err(internal)?).map_err(internal)
 }
 
 /// Respons unduhan Excel dengan nama berkas `{prefix}_{waktu}.xlsx`.
@@ -843,12 +848,16 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
     ws.set_column_width((persen_col + 4) as u16, 20)
         .map_err(internal)?;
 
+    // Catatan disclaimer di bawah keterangan gabungan, lalu footer cetak
+    // pada lembar. Struktur kolom data tidak diubah.
+    tulis_catatan(ws, note_row + 1, last_col).map_err(internal)?;
+
     ws.set_freeze_panes(2, 3).map_err(internal)?;
     if !table.rows.is_empty() {
         ws.autofilter(1, 0, (table.rows.len() + 1) as u32, last_col)
             .map_err(internal)?;
     }
-    wb.save_to_buffer().map_err(internal)
+    dengan_footer_cetak(wb.save_to_buffer().map_err(internal)?).map_err(internal)
 }
 
 /// `GET /api/pekerjaan-checklist/export/gabungan/excel`: laporan gabungan checklist dan post

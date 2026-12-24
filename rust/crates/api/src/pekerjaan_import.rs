@@ -25,6 +25,7 @@ use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 
 use crate::{
+    disclaimer::dengan_footer_cetak,
     foto,
     kontrak_xlsx::{cell_text, php_float_prefix, read_rows, xlsx_response, Cell, ImportRow},
     require_auth, AppState,
@@ -418,7 +419,9 @@ pub async fn download_template(
         }
     }
 
-    let bytes = wb.save_to_buffer().map_err(internal)?;
+    // Template impor: cukup footer cetak pada semua lembar, tanpa catatan
+    // sel, supaya struktur yang diimpor ulang tidak berubah.
+    let bytes = dengan_footer_cetak(wb.save_to_buffer().map_err(internal)?).map_err(internal)?;
     Ok(xlsx_response(bytes, TEMPLATE_FILE))
 }
 

@@ -22,6 +22,7 @@ use shared::ApiError;
 
 use crate::{
     checklist::require_full_access,
+    disclaimer::DISCLAIMER,
     pekerjaan_checklist_write::{
         checklist_table, tabel_gabungan, ChecklistTable, Konteks, KETERANGAN_GABUNGAN,
     },
@@ -34,6 +35,8 @@ const MARGIN: f64 = 28.0;
 const TITLE_PT: f64 = 14.0;
 const BODY_PT: f64 = 8.0;
 const META_PT: f64 = 8.0;
+/// Ukuran huruf footer disclaimer di tiap halaman.
+const FOOTER_PT: f64 = 6.5;
 /// Padding sel Blade: `4px 5px` (sekitar 3pt vertikal, 3,75pt horizontal).
 const PAD_X: f64 = 3.75;
 const PAD_Y: f64 = 3.0;
@@ -334,7 +337,9 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
         xs.push(x);
         x += w;
     }
-    let bottom = PAGE_H - MARGIN;
+    // Ruang bawah dicadangkan untuk footer disclaimer agar tabel tidak menimpanya.
+    let footer_lines = wrap(DISCLAIMER, avail, FOOTER_PT, false);
+    let bottom = PAGE_H - MARGIN - footer_lines.len() as f64 * line_h(FOOTER_PT) - 8.0;
     let head_h = header_height(table, &xs, &widths, pt);
 
     let mut pages = vec![Page::default()];
@@ -487,7 +492,26 @@ fn assemble(pages: &[Page], title: &str) -> Vec<u8> {
 
 /// Susun berkas PDF checklist dari tabel yang sudah dibaca.
 pub(crate) fn render(title: &str, meta: &str, table: &ChecklistTable) -> Vec<u8> {
-    assemble(&layout(title, meta, table), title)
+    let mut pages = layout(title, meta, table);
+    // Footer disclaimer di tiap halaman, di bawah batas isi yang dicadangkan
+    // pada `layout`. Baris meta (tanggal ekspor dan total baris) tetap terpisah
+    // di bagian atas halaman pertama.
+    let avail = PAGE_W - 2.0 * MARGIN;
+    let lines = wrap(DISCLAIMER, avail, FOOTER_PT, false);
+    let first_baseline = PAGE_H - MARGIN - (lines.len() - 1) as f64 * line_h(FOOTER_PT);
+    for page in &mut pages {
+        for (i, line) in lines.iter().enumerate() {
+            let x = MARGIN + (avail - measure(line, FOOTER_PT, false)) / 2.0;
+            page.text(
+                x,
+                first_baseline + i as f64 * line_h(FOOTER_PT),
+                FOOTER_PT,
+                false,
+                line,
+            );
+        }
+    }
+    assemble(&pages, title)
 }
 
 /// `GET /api/pekerjaan-checklist/export/pdf`: filter dan gate sama dengan ekspor Excel.
@@ -733,6 +757,57 @@ mod tests {
         let first = compact.find("Rehab").unwrap();
         let second = compact.find("Paketkedua").unwrap();
         assert!(first < second, "urutan baris salah");
+    }
+
+    #[test]
+    fn footer_disclaimer_ada_di_tiap_halaman() {
+        let rows: Vec<Vec<String>> = (1..=120)
+            .map(|i| vec![i.to_string(), format!("Paket {i}"), "K".into()])
+            .collect();
+        let table = ChecklistTable {
+            headings: vec!["No".into(), "Nama Paket".into(), "Kegiatan".into()],
+            rows,
+            groups: None,
+        };
+        let pdf = render("Checklist Pekerjaan", "Total baris: 120", &table);
+        let text = String::from_utf8_lossy(&pdf).to_string();
+        // Ambil semua string literal PDF berurutan. Disclaimer terpenggal
+        // menjadi beberapa baris footer yang berurutan di akhir tiap halaman,
+        // jadi gabungan tanpa spasi harus memuat redaksi utuh per halaman.
+        let mut strings = Vec::new();
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '(' {
+                continue;
+            }
+            let mut isi = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some(escaped) = chars.next() {
+                            isi.push(escaped);
+                        }
+                    }
+                    ')' => break,
+                    _ => isi.push(c),
+                }
+            }
+            strings.push(isi);
+        }
+        let compact: String = strings
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let disclaimer_compact: String =
+            DISCLAIMER.chars().filter(|c| !c.is_whitespace()).collect();
+        let halaman = text.matches("/Type /Page ").count();
+        assert!(halaman > 1, "contoh harus lebih dari satu halaman");
+        assert_eq!(
+            compact.matches(&disclaimer_compact).count(),
+            halaman,
+            "footer disclaimer harus utuh di tiap halaman"
+        );
     }
 
     #[test]

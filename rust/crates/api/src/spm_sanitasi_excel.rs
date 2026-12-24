@@ -32,6 +32,7 @@ use sqlx::{MySql, MySqlPool, Transaction};
 
 use crate::{
     changes::{self, Target},
+    disclaimer::{dengan_footer_cetak, tulis_catatan_rentang},
     kontrak_xlsx::xlsx_response,
     require_auth,
     spm_sanitasi::{self, internal, Arg, COLUMNS},
@@ -320,6 +321,11 @@ async fn build_workbook(pool: &MySqlPool, f: &ExportFilter) -> Result<Vec<u8>, A
         let ws = wb.add_worksheet();
         ws.set_name(*sheet_name).map_err(excel_err)?;
         ws.write_string(0, 0, judul(jenis)).map_err(excel_err)?;
+        // Catatan disclaimer pada dua baris kosong di bawah judul. Impor
+        // melewati baris 1 sampai 4, jadi struktur data yang dapat diimpor
+        // ulang tidak berubah.
+        tulis_catatan_rentang(ws, 1, 2, (headers(jenis).len() - 1) as u16, 15.0)
+            .map_err(excel_err)?;
         for (col, h) in headers(jenis).iter().enumerate() {
             ws.write_string(3, col as u16, *h).map_err(excel_err)?;
         }
@@ -339,7 +345,8 @@ async fn build_workbook(pool: &MySqlPool, f: &ExportFilter) -> Result<Vec<u8>, A
             }
         }
     }
-    wb.save_to_buffer().map_err(excel_err)
+    // Footer cetak disclaimer pada ketiga lembar.
+    dengan_footer_cetak(wb.save_to_buffer().map_err(excel_err)?).map_err(excel_err)
 }
 
 /// `GET /api/spm-sanitasi/export`.

@@ -253,6 +253,12 @@ async fn pekerjaan_checklist_pdf_matches_excel_rows() {
     assert_eq!(status, StatusCode::OK);
     let table = excel_rows(xlsx);
     let (headings, body_rows) = table.split_first().expect("heading excel");
+    // Baris kosong dan catatan disclaimer di bawah tabel bukan baris data.
+    let body_rows: Vec<&Vec<String>> = body_rows
+        .iter()
+        .filter(|r| r.iter().any(|c| !c.is_empty()))
+        .filter(|r| !r[0].contains("dihasilkan oleh Arumanis"))
+        .collect();
     assert!(
         headings.iter().any(|h| h == ITEM_NAME),
         "kolom item uji tidak ada: {headings:?}"

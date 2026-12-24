@@ -19,7 +19,11 @@ use serde_json::{json, Map, Value};
 use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row, Transaction};
 
-use crate::{changes, foto, kontrak, require_auth, AppState};
+use crate::{
+    changes,
+    disclaimer::{dengan_footer_cetak, tulis_catatan},
+    foto, kontrak, require_auth, AppState,
+};
 
 const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const ALLOWED_EXT: [&str; 3] = ["xlsx", "xls", "csv"];
@@ -367,7 +371,11 @@ pub async fn export_excel(
         date_cell(ws, row, 11, r.tgl_selesai, &date_fmt)?;
     }
     ws.autofit();
-    let bytes = wb.save_to_buffer().map_err(excel_error)?;
+    // Catatan disclaimer di bawah tabel (sesudah satu baris kosong), lalu
+    // footer cetak pada lembar. Struktur kolom data tidak diubah.
+    tulis_catatan(ws, rows.len() as u32 + 2, (headings.len() - 1) as u16).map_err(excel_error)?;
+    let bytes =
+        dengan_footer_cetak(wb.save_to_buffer().map_err(excel_error)?).map_err(excel_error)?;
     Ok(xlsx_response(bytes, "data_kontrak.xlsx"))
 }
 
@@ -560,7 +568,10 @@ pub async fn download_template(
     }
     ws.autofit();
 
-    let bytes = wb.save_to_buffer().map_err(excel_error)?;
+    // Template impor: cukup footer cetak pada semua lembar, tanpa catatan
+    // sel, supaya struktur yang diimpor ulang tidak berubah.
+    let bytes =
+        dengan_footer_cetak(wb.save_to_buffer().map_err(excel_error)?).map_err(excel_error)?;
     Ok(xlsx_response(bytes, "template_kontrak.xlsx"))
 }
 

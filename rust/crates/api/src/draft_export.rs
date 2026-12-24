@@ -22,7 +22,11 @@ use rust_xlsxwriter::{Format, Workbook, Worksheet};
 use shared::ApiError;
 use sqlx::{MySqlPool, Row};
 
-use crate::{access, require_auth, AppState};
+use crate::{
+    access,
+    disclaimer::{dengan_footer_cetak, tulis_catatan},
+    require_auth, AppState,
+};
 
 const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const FILE_NAME: &str = "data_draft_pekerjaan.xlsx";
@@ -163,7 +167,10 @@ pub async fn export_excel(
         text_cell(ws, row, 8, r.penyedia_nama.as_deref())?;
     }
     ws.autofit();
-    let bytes = wb.save_to_buffer().map_err(internal)?;
+    // Catatan disclaimer di bawah tabel (sesudah satu baris kosong), lalu
+    // footer cetak pada lembar. Struktur kolom data tidak diubah.
+    tulis_catatan(ws, rows.len() as u32 + 2, (HEADINGS.len() - 1) as u16).map_err(internal)?;
+    let bytes = dengan_footer_cetak(wb.save_to_buffer().map_err(internal)?).map_err(internal)?;
 
     Ok((
         [

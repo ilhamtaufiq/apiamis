@@ -48,6 +48,7 @@ pub mod document_registers;
 pub mod document_types_write;
 pub mod draft;
 pub mod draft_export;
+pub mod disclaimer;
 pub mod error_logs;
 pub mod events;
 pub mod format;
