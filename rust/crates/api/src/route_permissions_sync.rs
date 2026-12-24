@@ -1071,6 +1071,16 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/buku-kontrak/buat-simpan",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/buku-kontrak/pekerjaan",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/kontrak-addendums/register-gaps",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2687,6 +2697,8 @@ mod tests {
             ("api/buku-kontrak/preview", "POST"),
             ("api/buku-kontrak/preview/{token}", "GET"),
             ("api/buku-kontrak/simpan-preview", "POST"),
+            ("api/buku-kontrak/buat-simpan", "POST"),
+            ("api/buku-kontrak/pekerjaan", "GET"),
         ] {
             assert!(
                 ROUTES

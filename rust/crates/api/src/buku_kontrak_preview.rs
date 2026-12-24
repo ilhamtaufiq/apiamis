@@ -9,7 +9,9 @@
 //! menggabungkan dengan lopdf, mengompres preset `less` yang sama dengan
 //! jalur simpan lama, lalu menyimpan hasil sebagai preview sementara
 //! bertoken di direktori non-publik. Simpan mempromosikan file preview
-//! itu apa adanya, jadi yang di-preview persis yang tersimpan.
+//! itu apa adanya, jadi yang di-preview persis yang tersimpan. Jalur
+//! `buat-simpan` memakai pipeline yang sama lalu langsung menyimpan
+//! hasilnya sebagai berkas, tanpa preview dan tanpa token.
 //!
 //! Hanya admin. Setiap `berkas_id` wajib milik pekerjaan tujuan atau
 //! mirror kontraknya. Jalur browser lama (edit halaman, manual upload)
@@ -87,6 +89,17 @@ pub struct SimpanPreviewRequest {
     /// (`Buku Kontrak - {nama pekerjaan}.pdf`). Jenis dokumen tetap dari
     /// server; keterangan kategori belum ada hanya ditampilkan klien dan
     /// tidak disimpan, sama seperti flow lama.
+    #[serde(default)]
+    pub nama_file: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BuatSimpanRequest {
+    pub pekerjaan_id: i64,
+    pub items: Vec<ItemManifest>,
+    /// Nama file hasil, mengikuti flow existing
+    /// (`Buku Kontrak - {nama pekerjaan}.pdf`). Jenis dokumen tetap dari
+    /// server.
     #[serde(default)]
     pub nama_file: Option<String>,
 }
@@ -549,19 +562,27 @@ fn kembalikan_preview(token: &str, entri: EntriPreview) {
     }
 }
 
-/// `POST /api/buku-kontrak/preview` (JSON manifest): gabungkan berkas
-/// server sesuai susunan dan buat preview sementara bertoken. Hanya
-/// admin. Berkas yang gagal jadi `warnings`; request hanya gagal bila
-/// tidak ada satu pun berkas yang berhasil digabung.
-pub async fn preview(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<PreviewRequest>,
-) -> Result<Response, ApiError> {
-    let user = require_auth(&state, &headers).await?;
-    require_admin(&state.pool, user.user_id).await?;
-    validasi_manifest(&req.items)?;
-    berkas::ensure_pekerjaan_exists(&state.pool, req.pekerjaan_id).await?;
+/// Hasil pipeline gabung: PDF final yang sudah terkompres, siap dijadikan
+/// preview bertoken atau langsung disimpan sebagai berkas.
+struct HasilGabungan {
+    bytes: Vec<u8>,
+    halaman: usize,
+    ukuran: u64,
+    warnings: Vec<PeringatanBerkas>,
+}
+
+/// Pipeline bersama preview dan buat-simpan: validasi manifest dan lingkup
+/// berkas (termasuk mirror kontrak), baca file dari storage, konversi
+/// non-PDF, gabung lopdf, kompres preset `less`. Berkas yang gagal jadi
+/// `warnings`; hanya gagal bila tidak ada satu pun berkas yang berhasil
+/// digabung atau batas pipeline dilanggar.
+async fn gabung_dari_manifest(
+    state: &AppState,
+    pekerjaan_id: i64,
+    items: &[ItemManifest],
+) -> Result<HasilGabungan, ApiError> {
+    validasi_manifest(items)?;
+    berkas::ensure_pekerjaan_exists(&state.pool, pekerjaan_id).await?;
 
     // Selesaikan berkas + media dalam lingkup pekerjaan (termasuk mirror
     // kontrak). Yang tidak ditemukan jadi peringatan, bukan bocoran
@@ -569,8 +590,8 @@ pub async fn preview(
     let mut peringatan: Vec<PeringatanBerkas> = Vec::new();
     let mut antrean: Vec<(ItemManifest, String, media::MediaInfo)> = Vec::new();
     let mut total_bytes: u64 = 0;
-    for item in &req.items {
-        match berkas::berkas_dalam_lingkup_pekerjaan(&state.pool, req.pekerjaan_id, item.berkas_id)
+    for item in items {
+        match berkas::berkas_dalam_lingkup_pekerjaan(&state.pool, pekerjaan_id, item.berkas_id)
             .await?
         {
             Some((row, media_info)) => {
@@ -731,10 +752,28 @@ pub async fn preview(
             })?;
     peringatan.extend(peringatan_gabung);
 
-    // Kompres sebelum preview dibuat: yang di-preview persis yang
-    // tersimpan saat token dipromosikan.
+    // Kompres di akhir pipeline: yang di-preview persis yang tersimpan,
+    // dan jalur buat-simpan menyimpan bytes yang sama.
     let hasil = kompres_untuk_simpan(gabungan).await;
     let ukuran = hasil.len() as u64;
+    Ok(HasilGabungan {
+        bytes: hasil,
+        halaman: total_halaman,
+        ukuran,
+        warnings: peringatan,
+    })
+}
+
+/// `POST /api/buku-kontrak/preview` (JSON manifest): gabungkan berkas
+/// server sesuai susunan dan buat preview sementara bertoken. Hanya admin.
+pub async fn preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewRequest>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    require_admin(&state.pool, user.user_id).await?;
+    let hasil = gabung_dari_manifest(&state, req.pekerjaan_id, &req.items).await?;
 
     let dir = dir_preview();
     tokio::fs::create_dir_all(&dir).await.map_err(|e| {
@@ -745,7 +784,7 @@ pub async fn preview(
     })?;
     let token_sementara = token_baru();
     let path = dir.join(format!("{token_sementara}.pdf"));
-    tokio::fs::write(&path, &hasil).await.map_err(|e| {
+    tokio::fs::write(&path, &hasil.bytes).await.map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("preview tidak bisa ditulis: {e}"),
@@ -756,8 +795,8 @@ pub async fn preview(
         user_id: user.user_id,
         pekerjaan_id: req.pekerjaan_id,
         path,
-        halaman: total_halaman,
-        ukuran,
+        halaman: hasil.halaman,
+        ukuran: hasil.ukuran,
         kedaluwarsa: Instant::now() + UMUR_PREVIEW,
     });
 
@@ -765,11 +804,62 @@ pub async fn preview(
         "data": {
             "token": token,
             "pekerjaan_id": req.pekerjaan_id,
-            "halaman": total_halaman,
-            "ukuran": ukuran,
-            "warnings": peringatan,
+            "halaman": hasil.halaman,
+            "ukuran": hasil.ukuran,
+            "warnings": hasil.warnings,
             "kedaluwarsa_unix": kedaluwarsa_unix,
         }
+    }))
+    .into_response())
+}
+
+/// `POST /api/buku-kontrak/buat-simpan` (JSON manifest + `nama_file`):
+/// gabungkan berkas server sesuai susunan lalu langsung simpan hasilnya
+/// sebagai berkas pekerjaan jenis `Buku Kontrak`, tanpa preview dan tanpa
+/// token. Hanya admin. Respons membawa berkas tersimpan beserta jumlah
+/// halaman, ukuran, dan `warnings` berkas yang gagal ikut digabung.
+pub async fn buat_simpan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BuatSimpanRequest>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    require_admin(&state.pool, user.user_id).await?;
+    let hasil = gabung_dari_manifest(&state, req.pekerjaan_id, &req.items).await?;
+
+    let nama_file = req
+        .nama_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .unwrap_or("Buku Kontrak.pdf")
+        .to_string();
+    let upload = media::Upload {
+        original_name: nama_file,
+        bytes: hasil.bytes,
+    };
+    let data = berkas::simpan_berkas_baru(
+        &state,
+        &headers,
+        user.user_id,
+        req.pekerjaan_id,
+        None,
+        JENIS_BUKU_KONTRAK,
+        &upload,
+    )
+    .await?;
+    tracing::info!(
+        pekerjaan_id = req.pekerjaan_id,
+        halaman = hasil.halaman,
+        ukuran = hasil.ukuran,
+        peringatan = hasil.warnings.len(),
+        "buku kontrak server-side dibuat dan langsung disimpan"
+    );
+    Ok(Json(json!({
+        "data": data,
+        "halaman": hasil.halaman,
+        "ukuran": hasil.ukuran,
+        "warnings": hasil.warnings,
     }))
     .into_response())
 }
@@ -1018,6 +1108,42 @@ mod tests {
             assert_eq!(lebar_halaman(&pdf), vec![842]);
         }
         assert!(gambar_ke_pdf(b"bukan gambar").is_err());
+    }
+
+    /// Kontrak request buat-simpan yang dipakai frontend: manifest sama
+    /// dengan preview plus `nama_file`; `halaman: null` berarti semua
+    /// halaman. Bentuk `warnings` respons juga dikunci di sini.
+    #[test]
+    fn kontrak_request_buat_simpan() {
+        let req: BuatSimpanRequest = serde_json::from_value(json!({
+            "pekerjaan_id": 42,
+            "items": [
+                { "berkas_id": 7, "halaman": null },
+                { "berkas_id": 8, "halaman": [0, 2] },
+            ],
+            "nama_file": "Buku Kontrak - Paket Contoh.pdf",
+        }))
+        .unwrap();
+        assert_eq!(req.pekerjaan_id, 42);
+        assert_eq!(req.items.len(), 2);
+        assert_eq!(req.items[0].halaman, None);
+        assert_eq!(req.items[1].halaman, Some(vec![0, 2]));
+        assert_eq!(
+            req.nama_file.as_deref(),
+            Some("Buku Kontrak - Paket Contoh.pdf")
+        );
+        assert!(validasi_manifest(&req.items).is_ok());
+
+        let warnings = serde_json::to_value(vec![PeringatanBerkas {
+            berkas_id: 7,
+            nama: "spk.pdf".into(),
+            alasan: "isi berkas bukan PDF".into(),
+        }])
+        .unwrap();
+        assert_eq!(
+            warnings,
+            json!([{ "berkas_id": 7, "nama": "spk.pdf", "alasan": "isi berkas bukan PDF" }])
+        );
     }
 
     #[test]
