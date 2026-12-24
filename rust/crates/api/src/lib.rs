@@ -319,6 +319,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
                 .delete(desa_write::destroy),
         )
         .route("/api/desa/{id}/profile", get(desa_profile::profile))
+        .route("/api/desa/{id}/peta", get(desa_profile::peta))
         .route("/api/desa/kecamatan/{id}", get(desa_write::by_kecamatan))
         .route("/api/kegiatan", get(kegiatan::index))
         .route("/api/kegiatan", post(kegiatan_write::store))
@@ -1650,6 +1651,16 @@ mod tests {
     /// perilaku endpoint diuji di tests/sipd_penunjang_realisasi_db.rs.
     #[tokio::test]
     async fn sipd_penunjang_realisasi_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute peta desa: router produksi harus berhasil dibangun
+    /// dengan rute baru di samping `/api/desa/{id}/profile` dan
+    /// `/api/desa/{id}` (axum panik saat registrasi bila pola bentrok).
+    /// Probe HTTP tanpa DB tidak bisa dipakai karena middleware maintenance
+    /// membaca database untuk semua rute /api.
+    #[tokio::test]
+    async fn desa_peta_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 
