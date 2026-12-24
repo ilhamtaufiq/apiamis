@@ -39,6 +39,9 @@ futures-util = "0.3"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 tantivy = "0.22"
 prasasti = { version = "0.1.1", default-features = false, features = ["pdf"] }
+# Kompres PDF hasil buku kontrak saat disimpan. Crate masih muda (0.1.0),
+# jadi versi di-pin persis; naikkan manual setelah diuji.
+compress-pdf = "=0.1.0"
 
 [dev-dependencies]
 tower.workspace = true
