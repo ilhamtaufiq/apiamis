@@ -26,7 +26,8 @@ use sqlx::{MySqlPool, Row};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{
-    bmd_data, docx_template, kontrak, ringkasan_overrides, suket_data, xlsx_template,
+    bmd_data, disclaimer::dengan_footer_cetak, docx_template, kontrak, ringkasan_overrides,
+    suket_data, xlsx_template,
     kontrak::{KontrakRow, SELECT_ADDENDUM},
     kontrak_document_data::{
         self as data, DocCtx, DocSettings, KegiatanDoc, Overrides, PekerjaanDoc,
@@ -1076,6 +1077,10 @@ async fn render_ringkasan(
         .map_err(|m| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, m))?;
     let template_bytes = tokio::fs::read(&template).await.map_err(internal)?;
     let filled = xlsx_template::fill(&template_bytes, &values).map_err(internal)?;
+    // Ringkasan kontrak adalah laporan Excel dari template: pasang footer
+    // cetak disclaimer pada semua lembar tanpa mengubah isi sel template,
+    // yang tata letaknya dapat disesuaikan pengguna.
+    let filled = dengan_footer_cetak(filled).map_err(internal)?;
     let nama_paket = pekerjaan
         .nama_paket
         .clone()

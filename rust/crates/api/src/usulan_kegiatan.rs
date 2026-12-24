@@ -37,7 +37,9 @@ use shared::ApiError;
 use sqlx::{MySql, MySqlPool, Row};
 
 use crate::{
-    changes, desa, kecamatan,
+    changes, desa,
+    disclaimer::{dengan_footer_cetak, tulis_catatan},
+    kecamatan,
     kontrak_xlsx::xlsx_response,
     lookup::carbon_json,
     media::{self, internal, Upload},
@@ -1091,5 +1093,9 @@ fn build_export(rows: &[UsulanRow], dokumen: &[String]) -> Result<Vec<u8>, ApiEr
         write_text(ws, r, 10, Some(link))?;
     }
     ws.autofit();
-    wb.save_to_buffer().map_err(excel_error)
+    // Catatan disclaimer di bawah tabel (sesudah satu baris kosong), lalu
+    // footer cetak pada lembar. Struktur kolom data tidak diubah.
+    tulis_catatan(ws, rows.len() as u32 + 2, (EXPORT_HEADINGS.len() - 1) as u16)
+        .map_err(excel_error)?;
+    dengan_footer_cetak(wb.save_to_buffer().map_err(excel_error)?).map_err(excel_error)
 }
