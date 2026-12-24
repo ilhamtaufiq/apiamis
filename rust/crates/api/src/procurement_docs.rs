@@ -745,6 +745,7 @@ pub async fn import_documents(
     errors.finish()?;
 
     let mut imported = 0;
+    let mut dilewati = 0;
     let mut failed = 0;
     let mut results: Vec<Value> = Vec::new();
     let request_url = full_url(&state, "/api/procurement/spse/packages/import-documents");
@@ -758,7 +759,9 @@ pub async fn import_documents(
         let jenis_input = jenis_input.trim().to_string();
         if url.is_empty() {
             failed += 1;
-            results.push(json!({ "index": index, "status": "failed", "url": url, "reason": "url kosong" }));
+            results.push(
+                json!({ "index": index, "status": "failed", "url": url, "reason": "url kosong" }),
+            );
             continue;
         }
         let Some(jenis) = canonical_jenis_dokumen(&jenis_input) else {
@@ -783,32 +786,175 @@ pub async fn import_documents(
             continue;
         }
 
-        match import_one(&state, &headers, user.user_id, &session, pekerjaan_id, &kode_paket, &jenis, &url, doc.label.as_deref(), &request_url).await {
-            Ok(resource) => {
-                imported += 1;
-                results.push(json!({ "index": index, "status": "imported", "url": url, "berkas": resource }));
+        match import_one(
+            &state,
+            &headers,
+            user.user_id,
+            &session,
+            pekerjaan_id,
+            &kode_paket,
+            &jenis,
+            &url,
+            doc.label.as_deref(),
+            &request_url,
+        )
+        .await
+        {
+            Ok(hasil) => {
+                if hasil.dilewati {
+                    dilewati += 1;
+                } else {
+                    imported += 1;
+                }
+                results.push(json!({
+                    "index": index,
+                    "status": "imported",
+                    "url": url,
+                    "berkas": hasil.resource.clone(),
+                    "data": hasil.resource,
+                    "dilewati": hasil.dilewati,
+                    "alasan_dilewati": hasil.alasan_dilewati,
+                }));
             }
             Err(reason) => {
                 failed += 1;
                 let reason = if reason.contains("HTTP 404") {
-                    "SPSE unduh gagal: HTTP 404 (URL tidak ada atau butuh sesi berbeda).".to_string()
+                    "SPSE unduh gagal: HTTP 404 (URL tidak ada atau butuh sesi berbeda)."
+                        .to_string()
                 } else {
                     reason
                 };
-                results.push(json!({ "index": index, "status": "failed", "url": url, "reason": reason }));
+                results.push(
+                    json!({ "index": index, "status": "failed", "url": url, "reason": reason }),
+                );
             }
         }
     }
 
+    let message = if dilewati > 0 {
+        format!(
+            "Import selesai: {imported} berhasil, {dilewati} dilewati (sudah ada), {failed} gagal."
+        )
+    } else {
+        format!("Import selesai: {imported} berhasil, {failed} gagal.")
+    };
     Ok(Json(json!({
-        "message": format!("Import selesai: {imported} berhasil, {failed} gagal."),
+        "message": message,
         "kode_paket": kode_paket,
         "pekerjaan_id": pekerjaan_id,
         "imported": imported,
+        "dilewati": dilewati,
         "failed": failed,
         "results": results,
     }))
     .into_response())
+}
+
+/// Hasil impor satu berkas: resource berkas tersimpan (baru atau existing
+/// bila dilewati) beserta penanda dedupe untuk respons per berkas.
+struct HasilImport {
+    resource: Value,
+    dilewati: bool,
+    alasan_dilewati: Option<String>,
+}
+
+/// Batang nama berkas untuk kunci dedupe: tanpa ekstensi, trim, huruf kecil.
+/// Nama yang tersimpan di media adalah `{uuid}-{nama berkas}`, jadi batang
+/// inilah yang dicocokkan sebagai akhiran `media.name`.
+fn stem_kunci_dedupe(nama: &str) -> String {
+    let bersih = sanitize_filename(nama);
+    let stem = match bersih.rfind('.') {
+        Some(i) if i > 0 => &bersih[..i],
+        _ => &bersih,
+    };
+    stem.trim().to_lowercase()
+}
+
+/// Kandidat batang nama untuk dedupe sebelum unduh: dari label dokumen
+/// (label SPSE adalah nama berkasnya) dan dari nama berkas pada URL.
+/// Keduanya dinormalisasi seperti nama yang akhirnya tersimpan.
+fn kandidat_kunci_dedupe(label: Option<&str>, url: &str) -> Vec<String> {
+    let mut kandidat: Vec<String> = Vec::new();
+    let mut tambah = |nama: &str| {
+        let stem = stem_kunci_dedupe(nama);
+        if !stem.is_empty() && !kandidat.contains(&stem) {
+            kandidat.push(stem);
+        }
+    };
+    if let Some(label) = label.filter(|l| !php_empty(Some(*l))) {
+        tambah(label);
+    }
+    let nama_url = basename(&url_path(url));
+    if !nama_url.is_empty() {
+        tambah(&url_decode(&nama_url));
+    }
+    kandidat
+}
+
+fn escape_like_dedupe(term: &str) -> String {
+    term.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+/// Klausa lingkup dedupe: kontrak hasil resolusi bila ada (berkas shared
+/// satu sumber untuk semua pekerjaan anggota), selain itu pekerjaan tujuan.
+/// Satu bind id lingkup.
+fn klausa_lingkup_dedupe(kontrak_id: Option<i64>) -> &'static str {
+    if kontrak_id.is_some() {
+        "b.kontrak_id = ?"
+    } else {
+        "b.pekerjaan_id = ?"
+    }
+}
+
+/// Cari berkas existing dengan kunci dedupe yang sama: lingkup kontrak/
+/// pekerjaan, jenis dokumen sama, dan batang nama media sama dengan salah
+/// satu kandidat (persis, atau akhiran `-{batang}` dari pola nama tersimpan
+/// `{uuid}-{nama berkas}`), tidak peka huruf besar-kecil. Berkas terlama
+/// yang dikembalikan; data existing tidak diubah.
+async fn cari_berkas_existing(
+    pool: &sqlx::MySqlPool,
+    pekerjaan_id: i64,
+    kontrak_id: Option<i64>,
+    jenis: &str,
+    kandidat: &[String],
+) -> Result<Option<berkas::BerkasRow>, String> {
+    if kandidat.is_empty() {
+        return Ok(None);
+    }
+    let mut nama_clauses: Vec<String> = Vec::new();
+    for _ in kandidat {
+        nama_clauses.push("(LOWER(TRIM(m.name)) = ? OR LOWER(m.name) LIKE ? ESCAPE '\\\\')".into());
+    }
+    let sql = format!(
+        "SELECT CAST(b.id AS SIGNED) AS id FROM tbl_berkas b \
+         WHERE {} AND LOWER(TRIM(b.jenis_dokumen)) = ? \
+           AND EXISTS (SELECT 1 FROM media m \
+                       WHERE m.model_type = 'App\\\\Models\\\\Berkas' \
+                         AND m.model_id = b.id \
+                         AND m.collection_name = 'berkas/dokumen' \
+                         AND ({})) \
+         ORDER BY b.id ASC LIMIT 1",
+        klausa_lingkup_dedupe(kontrak_id),
+        nama_clauses.join(" OR ")
+    );
+    let mut query = sqlx::query_scalar::<_, i64>(&sql)
+        .bind(kontrak_id.unwrap_or(pekerjaan_id))
+        .bind(jenis.trim().to_lowercase());
+    for stem in kandidat {
+        query = query
+            .bind(stem.clone())
+            .bind(format!("%-{}", escape_like_dedupe(stem)));
+    }
+    let id = query.fetch_optional(pool).await.map_err(|e| {
+        tracing::error!("import berkas dedupe: {e}");
+        "Gagal memeriksa berkas yang sudah ada.".to_string()
+    })?;
+    match id {
+        Some(id) => berkas::find_row(pool, id).await.map_err(|e| e.to_string()),
+        None => Ok(None),
+    }
 }
 
 /// Unduh satu dokumen lalu simpan sebagai berkas. Galat mengembalikan pesan untuk `reason`.
@@ -816,7 +962,14 @@ pub async fn import_documents(
 /// Berkas tersimpan sekali pada pekerjaan ter-mapping. `kontrak_id` diresolusi
 /// server dari `kode_paket` exact match ke kontrak yang memuat pekerjaan itu
 /// (mirror satu sumber); tidak ketemu/bukan anggota -> NULL dan impor tetap
-/// jalan. `kontrak_id` dari klien tidak pernah dipercaya di jalur ini.
+/// jalan, dan respons selalu memuat `kontrak_id` hasil resolusi itu (null
+/// bila gagal) supaya klien bisa memperingatkan berkas tidak shared.
+/// `kontrak_id` dari klien tidak pernah dipercaya di jalur ini.
+///
+/// Impor ulang berkas yang sama dilewati (dedupe): kunci lingkup kontrak
+/// hasil resolusi bila ada, selain itu pekerjaan tujuan, ditambah jenis
+/// dokumen dan label/nama berkas. Yang dikembalikan berkas existing-nya,
+/// tanpa insert dan — bila label/URL sudah cukup mengenali — tanpa unduh.
 #[allow(clippy::too_many_arguments)]
 async fn import_one(
     state: &AppState,
@@ -829,10 +982,58 @@ async fn import_one(
     url: &str,
     label: Option<&str>,
     request_url: &str,
-) -> Result<Value, String> {
+) -> Result<HasilImport, String> {
+    // Resolusi kontrak sebelum unduh: lingkup dedupe bergantung hasilnya.
+    // Resolusi gagal (mis. query error) tidak menggagalkan impor: berkas
+    // tetap tersimpan sebagai berkas pekerjaan biasa.
+    let kontrak_id = match berkas::resolve_kontrak_id(&state.pool, kode_paket, pekerjaan_id).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("import berkas resolusi kontrak: {e}");
+            None
+        }
+    };
+    let alasan_dilewati = || {
+        Some(
+            "Berkas yang sama sudah ada di lingkup ini, impor dilewati agar tidak dobel."
+                .to_string(),
+        )
+    };
+    let mut kandidat = kandidat_kunci_dedupe(label, url);
+    if let Some(existing) =
+        cari_berkas_existing(&state.pool, pekerjaan_id, kontrak_id, jenis, &kandidat).await?
+    {
+        let resource = berkas::resource(&state.pool, &state.app_url, &existing, true)
+            .await
+            .map_err(|e| e.message)?;
+        return Ok(HasilImport {
+            resource,
+            dilewati: true,
+            alasan_dilewati: alasan_dilewati(),
+        });
+    }
+
     let file = download_file(session, url, label)
         .await
         .map_err(|e| e.message())?;
+    // Nama final bisa berbeda dari kandidat label/URL (Content-Disposition,
+    // konversi HTML): cek sekali lagi dengan nama final sebelum insert.
+    let stem_final = stem_kunci_dedupe(&file.filename);
+    if !stem_final.is_empty() && !kandidat.contains(&stem_final) {
+        kandidat.push(stem_final);
+        if let Some(existing) =
+            cari_berkas_existing(&state.pool, pekerjaan_id, kontrak_id, jenis, &kandidat).await?
+        {
+            let resource = berkas::resource(&state.pool, &state.app_url, &existing, true)
+                .await
+                .map_err(|e| e.message)?;
+            return Ok(HasilImport {
+                resource,
+                dilewati: true,
+                alasan_dilewati: alasan_dilewati(),
+            });
+        }
+    }
     let stored_name = format!("{}-{}", new_uuid(), file.filename);
     // Hasil konversi HTML adalah PDF sungguhan; mime berkas mengikuti isi,
     // bukan tebakan dari nama lama.
@@ -850,15 +1051,6 @@ async fn import_one(
         tracing::error!("import berkas: {e}");
         "Gagal menyimpan berkas.".to_string()
     })?;
-    // Resolusi kontrak gagal (mis. query error) tidak menggagalkan impor:
-    // berkas tetap tersimpan sebagai berkas pekerjaan biasa.
-    let kontrak_id = match berkas::resolve_kontrak_id(&mut *tx, kode_paket, pekerjaan_id).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!("import berkas resolusi kontrak: {e}");
-            None
-        }
-    };
     let id = sqlx::query(
         "INSERT INTO tbl_berkas (pekerjaan_id, kontrak_id, jenis_dokumen, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
     )
@@ -890,9 +1082,17 @@ async fn import_one(
     )
     .await
     .map_err(|_| "Gagal menyimpan berkas.".to_string())?;
-    let stored = media::attach(&mut tx, "App\\Models\\Berkas", id as u64, "berkas/dokumen", &upload, &mime, false)
-        .await
-        .map_err(|_| "Gagal menyimpan berkas.".to_string())?;
+    let stored = media::attach(
+        &mut tx,
+        "App\\Models\\Berkas",
+        id as u64,
+        "berkas/dokumen",
+        &upload,
+        &mime,
+        false,
+    )
+    .await
+    .map_err(|_| "Gagal menyimpan berkas.".to_string())?;
     if let Err(e) = tx.commit().await {
         media::remove_dirs(&[stored.dir]).await;
         tracing::error!("import berkas commit: {e}");
@@ -902,7 +1102,11 @@ async fn import_one(
     let resource = berkas::resource(&state.pool, &state.app_url, &row, true)
         .await
         .map_err(|e| e.message)?;
-    Ok(resource)
+    Ok(HasilImport {
+        resource,
+        dilewati: false,
+        alasan_dilewati: None,
+    })
 }
 
 /// Dokumen dari body: `url`, `jenis_dokumen`, dan `label` opsional.
@@ -1153,7 +1357,10 @@ pub async fn download_zip(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_jenis_dokumen, finalize_download, resolve_filename};
+    use super::{
+        canonical_jenis_dokumen, finalize_download, kandidat_kunci_dedupe,
+        klausa_lingkup_dedupe, resolve_filename, stem_kunci_dedupe,
+    };
 
     #[test]
     fn jenis_penawaran_dan_spse_kanonis() {
@@ -1182,14 +1389,58 @@ mod tests {
     }
 
     #[test]
+    fn kunci_dedupe_dari_label_dan_url() {
+        // Label SPSE adalah nama berkasnya: batang nama tanpa ekstensi,
+        // trim dan tidak peka huruf besar-kecil.
+        assert_eq!(stem_kunci_dedupe("  RAB Uji.PDF "), "rab uji");
+        assert_eq!(stem_kunci_dedupe("Harga"), "harga");
+        assert_eq!(
+            kandidat_kunci_dedupe(
+                Some("Berita Acara Uji.pdf"),
+                "https://spse.example/dl/rab-uji.pdf"
+            ),
+            vec!["berita acara uji".to_string(), "rab-uji".to_string()]
+        );
+        // Tanpa label, nama berkas URL yang jadi kunci; query dibuang.
+        assert_eq!(
+            kandidat_kunci_dedupe(None, "https://spse.example/dl/Surat%20Penawaran.pdf?x=1"),
+            vec!["surat penawaran".to_string()]
+        );
+        // Kandidat duplikat tidak diulang.
+        assert_eq!(
+            kandidat_kunci_dedupe(Some("RAB Uji"), "https://spse.example/dl/RAB Uji.pdf"),
+            vec!["rab uji".to_string()]
+        );
+    }
+
+    #[test]
+    fn lingkup_dedupe_kontrak_atau_pekerjaan() {
+        // Ada kontrak hasil resolusi: lingkupnya kontrak (shared satu
+        // sumber), bukan pekerjaan primer berkas existing.
+        assert_eq!(klausa_lingkup_dedupe(Some(9)), "b.kontrak_id = ?");
+        // Resolusi gagal: lingkupnya pekerjaan tujuan.
+        assert_eq!(klausa_lingkup_dedupe(None), "b.pekerjaan_id = ?");
+    }
+
+    #[test]
     fn nama_dari_url_tanpa_ekstensi_diberi_ekstensi_mime() {
-        let name = resolve_filename(None, "https://spse.example/dl/media-libraryJCGdWg", None, "application/pdf");
+        let name = resolve_filename(
+            None,
+            "https://spse.example/dl/media-libraryJCGdWg",
+            None,
+            "application/pdf",
+        );
         assert_eq!(name, "media-libraryJCGdWg.pdf");
     }
 
     #[test]
     fn nama_dari_url_yang_sudah_berekstensi_dibiarkan() {
-        let name = resolve_filename(None, "https://spse.example/dl/surat.pdf", None, "application/pdf");
+        let name = resolve_filename(
+            None,
+            "https://spse.example/dl/surat.pdf",
+            None,
+            "application/pdf",
+        );
         assert_eq!(name, "surat.pdf");
     }
 
