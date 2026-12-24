@@ -1179,6 +1179,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
             post(buku_kontrak::konversi).layer(DefaultBodyLimit::max(foto::BODY_LIMIT)),
         )
         .route(
+            "/api/buku-kontrak/simpan",
+            post(buku_kontrak::simpan).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
             "/api/kontrak/{id}/cover",
             post(kontrak_document::store_cover),
         )

@@ -369,7 +369,7 @@ async fn ensure_scope(state: &AppState, actor: u64, pekerjaan_id: i64) -> Result
     foto::ensure_access(state, actor, &roles, Some(pekerjaan_id)).await
 }
 
-async fn ensure_pekerjaan_exists(pool: &MySqlPool, id: i64) -> Result<(), ApiError> {
+pub(crate) async fn ensure_pekerjaan_exists(pool: &MySqlPool, id: i64) -> Result<(), ApiError> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tbl_pekerjaan WHERE id = ?")
         .bind(id)
         .fetch_one(pool)
@@ -911,6 +911,32 @@ pub async fn store(
         validate_kontrak_member(&state.pool, kid, pekerjaan_id).await?;
     }
 
+    let data = simpan_berkas_baru(
+        &state,
+        &headers,
+        user.user_id,
+        pekerjaan_id,
+        kontrak_id,
+        &jenis,
+        &upload,
+    )
+    .await?;
+    Ok(Json(json!({ "data": data })).into_response())
+}
+
+/// Simpan satu berkas baru: baris `tbl_berkas`, log perubahan, dan media terlampir,
+/// dalam satu transaksi. Dipakai `store` dan simpan hasil buku kontrak; validasi
+/// ukuran dan otorisasi adalah tanggung jawab pemanggil.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn simpan_berkas_baru(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: u64,
+    pekerjaan_id: i64,
+    kontrak_id: Option<i64>,
+    jenis: &str,
+    upload: &media::Upload,
+) -> Result<Value, ApiError> {
     let url = format!("{}/api/berkas", state.app_url.trim_end_matches('/'));
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let id = sqlx::query(
@@ -918,8 +944,8 @@ pub async fn store(
     )
     .bind(pekerjaan_id)
     .bind(kontrak_id)
-    .bind(&jenis)
-    .bind(user.user_id)
+    .bind(jenis)
+    .bind(user_id)
     .execute(&mut *tx)
     .await
     .map_err(internal)?
@@ -930,8 +956,8 @@ pub async fn store(
         .ok_or_else(|| internal("berkas baru tidak terbaca"))?;
     changes::log(
         &mut tx,
-        &headers,
-        user.user_id,
+        headers,
+        user_id,
         &changes::BERKAS,
         "created",
         id,
@@ -942,14 +968,13 @@ pub async fn store(
     )
     .await?;
     let mime = media::mime_for_name(&upload.original_name);
-    let stored = media::attach(&mut tx, MODEL, id as u64, COLLECTION, &upload, mime, false).await?;
+    let stored = media::attach(&mut tx, MODEL, id as u64, COLLECTION, upload, mime, false).await?;
     if let Err(e) = tx.commit().await {
         media::remove_dirs(&[stored.dir]).await;
         return Err(internal(e));
     }
 
-    let data = resource(&state.pool, &state.app_url, &row, true).await?;
-    Ok(Json(json!({ "data": data })).into_response())
+    resource(&state.pool, &state.app_url, &row, true).await
 }
 
 /// `PUT` dan `PATCH /api/berkas/{id}`. Field yang tidak dikirim tidak diubah.
