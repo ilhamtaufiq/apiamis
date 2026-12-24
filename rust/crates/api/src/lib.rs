@@ -276,12 +276,64 @@ async fn security_headers(
     res
 }
 
+/// Batas waktu route preview buku kontrak (detik). Pipeline-nya memang
+/// panjang: antre semaphore maks 30 detik, konversi ONLYOFFICE berurutan
+/// per berkas, gabung lopdf, lalu kompres dengan batas internal 120 detik.
+/// Timeout global (default 30 detik) memotongnya di tengah dengan 408,
+/// jadi route ini memakai batasnya sendiri.
+const TIMEOUT_BUKU_KONTRAK_PREVIEW_SECS: u64 = 600;
+/// Batas waktu route simpan buku kontrak (detik): upload hasil gabungan
+/// tanpa batas ukuran plus kompres batas internal 120 detik.
+const TIMEOUT_BUKU_KONTRAK_SIMPAN_SECS: u64 = 300;
+/// Batas waktu route konversi buku kontrak (detik): satu berkas lewat
+/// ONLYOFFICE, yang polling konversinya bisa berjalan jauh melewati
+/// timeout global untuk dokumen besar.
+const TIMEOUT_BUKU_KONTRAK_KONVERSI_SECS: u64 = 300;
+
+/// Layer timeout untuk satu route panjang, status sama dengan timeout global.
+fn timeout_route_panjang(detik: u64) -> TimeoutLayer {
+    TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, Duration::from_secs(detik))
+}
+
+/// Gabungkan router biasa dan router route panjang, lalu pasang layer luar
+/// bersama. Timeout global hanya membungkus router biasa; route panjang
+/// membawa timeout-nya sendiri per route. Layer luar (body limit global,
+/// CSRF, CORS, trace, request id, security headers) tetap berlaku untuk
+/// keduanya, sama seperti sebelum pemisahan ini.
+fn susun_router(
+    routes_biasa: Router,
+    routes_panjang: Router,
+    config: &Config,
+    csrf_state: AppState,
+) -> Router {
+    routes_biasa
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(config.request_timeout_secs),
+        ))
+        .merge(routes_panjang)
+        .fallback(not_found)
+        .layer(DefaultBodyLimit::max(config.body_limit_bytes))
+        // CSRF untuk cookie `arumanis_token`. Di dalam CORS agar 401 tetap membawa header CORS.
+        .layer(axum::middleware::from_fn_with_state(
+            csrf_state,
+            session::reject_cookie_csrf,
+        ))
+        .layer(cors_layer())
+        .layer(TraceLayer::new_for_http())
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(axum::middleware::from_fn(security_headers))
+}
+
 /// Router utama. Dipisah dari `main` supaya bisa diuji tanpa membuka port.
 pub fn app(config: &Config, state: AppState) -> Router {
     let permission_state = state.clone();
     let maintenance_state = state.clone();
+    let permission_state_panjang = state.clone();
+    let maintenance_state_panjang = state.clone();
     let csrf_state = state.clone();
-    Router::new()
+    let routes_biasa = Router::new()
         // Sama seperti `health: '/up'` di bootstrap/app.php (Laravel).
         .route("/", get(root))
         .route("/up", get(up))
@@ -1180,16 +1232,8 @@ pub fn app(config: &Config, state: AppState) -> Router {
             get(buku_kontrak::konsolidasi),
         )
         .route(
-            "/api/buku-kontrak/konversi",
-            post(buku_kontrak::konversi).layer(DefaultBodyLimit::max(foto::BODY_LIMIT)),
-        )
-        .route(
-            "/api/buku-kontrak/simpan",
-            post(buku_kontrak::simpan).layer(DefaultBodyLimit::disable()),
-        )
-        .route(
-            "/api/buku-kontrak/preview",
-            post(buku_kontrak_preview::preview),
+            "/api/buku-kontrak/pekerjaan",
+            get(buku_kontrak::pekerjaan),
         )
         .route(
             "/api/buku-kontrak/preview/{token}",
@@ -1453,7 +1497,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
             post(spam_kelembagaan::reject_submission),
         )
         .route("/api/{*rest}", any(not_found))
-        .with_state(state)
+        .with_state(state.clone())
         .route_layer(axum::middleware::from_fn_with_state(
             permission_state,
             route_permission::check,
@@ -1462,23 +1506,43 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route_layer(axum::middleware::from_fn_with_state(
             maintenance_state,
             maintenance::check,
+        ));
+    // Route buku kontrak yang prosesnya panjang: timeout sendiri per route,
+    // tidak kena timeout global. Middleware permission dan maintenance yang
+    // sama tetap dipasang; layer luar bersama dipasang di `susun_router`.
+    let routes_panjang = Router::new()
+        .route(
+            "/api/buku-kontrak/konversi",
+            post(buku_kontrak::konversi)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(foto::BODY_LIMIT))
+                .layer(timeout_route_panjang(TIMEOUT_BUKU_KONTRAK_KONVERSI_SECS)),
+        )
+        .route(
+            "/api/buku-kontrak/simpan",
+            post(buku_kontrak::simpan)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::disable())
+                .layer(timeout_route_panjang(TIMEOUT_BUKU_KONTRAK_SIMPAN_SECS)),
+        )
+        .route(
+            "/api/buku-kontrak/preview",
+            post(buku_kontrak_preview::preview)
+                .layer(timeout_route_panjang(TIMEOUT_BUKU_KONTRAK_PREVIEW_SECS)),
+        )
+        .route(
+            "/api/buku-kontrak/buat-simpan",
+            post(buku_kontrak_preview::buat_simpan)
+                .layer(timeout_route_panjang(TIMEOUT_BUKU_KONTRAK_PREVIEW_SECS)),
+        )
+        .with_state(state)
+        .route_layer(axum::middleware::from_fn_with_state(
+            permission_state_panjang,
+            route_permission::check,
         ))
-        .fallback(not_found)
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(config.request_timeout_secs),
-        ))
-        .layer(DefaultBodyLimit::max(config.body_limit_bytes))
-        // CSRF untuk cookie `arumanis_token`. Di dalam CORS agar 401 tetap membawa header CORS.
-        .layer(axum::middleware::from_fn_with_state(
-            csrf_state,
-            session::reject_cookie_csrf,
-        ))
-        .layer(cors_layer())
-        .layer(TraceLayer::new_for_http())
-        .layer(PropagateRequestIdLayer::x_request_id())
-        .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(axum::middleware::from_fn(security_headers))
+        .route_layer(axum::middleware::from_fn_with_state(
+            maintenance_state_panjang,
+            maintenance::check,
+        ));
+    susun_router(routes_biasa, routes_panjang, config, csrf_state)
 }
 
 /// Setara `config/cors.php`: `supports_credentials` aktif, sehingga header dan
@@ -1727,6 +1791,54 @@ mod tests {
     #[tokio::test]
     async fn buku_kontrak_preview_router_builds() {
         let _router = app(&test_config(), test_state());
+    }
+
+    /// Timeout global hanya memotong router biasa; route panjang dengan
+    /// timeout sendiri tidak ikut terpotong. Handler uji tidur 1,2 detik
+    /// dengan timeout global 1 detik: route biasa kena 408, route panjang
+    /// (timeout route 10 detik, meniru konstanta produksi yang jauh lebih
+    /// besar) selesai 200. Komposisi yang diuji adalah `susun_router` yang
+    /// sama dengan router produksi, tanpa DB dan tanpa ONLYOFFICE.
+    #[tokio::test]
+    async fn timeout_global_tidak_memotong_route_panjang() {
+        async fn lambat() -> Json<Value> {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            Json(json!({ "status": "ok" }))
+        }
+        let mut config = test_config();
+        config.request_timeout_secs = 1;
+        let routes_biasa = Router::new().route("/biasa", get(lambat));
+        let routes_panjang = Router::new()
+            .route("/panjang", get(lambat).layer(timeout_route_panjang(10)));
+        let router = susun_router(routes_biasa, routes_panjang, &config, test_state());
+
+        let (biasa, panjang) = tokio::join!(
+            router.clone().oneshot(
+                Request::builder().uri("/biasa").body(Body::empty()).unwrap(),
+            ),
+            router.oneshot(
+                Request::builder()
+                    .uri("/panjang")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        assert_eq!(biasa.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        let panjang = panjang.unwrap();
+        assert_eq!(panjang.status(), StatusCode::OK);
+        // Layer luar bersama tetap berlaku untuk route panjang.
+        assert!(panjang.headers().contains_key("x-request-id"));
+        assert!(panjang.headers().contains_key("x-content-type-options"));
+    }
+
+    /// Nilai timeout route panjang buku kontrak: preview paling panjang
+    /// karena antre semaphore, konversi berurutan, gabung, dan kompres;
+    /// semuanya jauh di atas timeout global default 30 detik.
+    #[test]
+    fn timeout_route_buku_kontrak_cukup_panjang() {
+        assert_eq!(TIMEOUT_BUKU_KONTRAK_PREVIEW_SECS, 600);
+        assert_eq!(TIMEOUT_BUKU_KONTRAK_SIMPAN_SECS, 300);
+        assert_eq!(TIMEOUT_BUKU_KONTRAK_KONVERSI_SECS, 300);
     }
 
     #[test]

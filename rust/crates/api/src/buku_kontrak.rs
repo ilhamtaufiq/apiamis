@@ -138,7 +138,7 @@ fn normalisasi_teks(teks: &str) -> String {
 /// jenis/nama file mengandung `spk`/`surat perjanjian`. `SPMK` dan `SPPBJ`
 /// tidak mengandung `spk` sebagai rangkaian huruf, jadi tidak ikut terhitung.
 /// Fungsi ini cerminan aturan untuk test; query daftar memakai padanan SQL-nya
-/// (`SPK_COUNT_SQL`) supaya pengecekan tidak N+1 dari frontend.
+/// (`SPK_PREDIKAT_SQL`) supaya pengecekan tidak N+1 dari frontend.
 fn adalah_berkas_spk(jenis_dokumen: &str, nama_file: Option<&str>) -> bool {
     let jenis = normalisasi_teks(jenis_dokumen);
     if jenis == "spk" {
@@ -152,21 +152,13 @@ fn adalah_berkas_spk(jenis_dokumen: &str, nama_file: Option<&str>) -> bool {
     teks.contains("spk") || teks.contains("surat perjanjian")
 }
 
-/// Jumlah berkas SPK satu kontrak `k`: berkas milik kontrak itu sendiri
-/// (`tbl_berkas.kontrak_id`, mirror satu sumber) maupun berkas pekerjaan
-/// anggotanya (pivot `kontrak_pekerjaan` dan pekerjaan utama
-/// `tbl_kontrak.id_pekerjaan`), sama seperti klausa berkas satu kontrak di
-/// modul berkas. Padanan SQL dari `adalah_berkas_spk`: nama file diambil dari
-/// media berkas (`name`/`file_name`), dan `surat perjanjian` dicocokkan
-/// dengan pemisah bukan alfanumerik apa pun (strip, garis bawah, dan
-/// sebagainya) seperti normalisasi frontend.
-const SPK_COUNT_SQL: &str = "(SELECT COUNT(*) FROM tbl_berkas b \
-     WHERE (b.kontrak_id = k.id \
-        OR b.pekerjaan_id IN (SELECT kp2.pekerjaan_id FROM kontrak_pekerjaan kp2 \
-                              WHERE kp2.kontrak_id = k.id) \
-        OR (k.id_pekerjaan IS NOT NULL AND k.id_pekerjaan <> 0 \
-            AND b.pekerjaan_id = k.id_pekerjaan)) \
-       AND (LOWER(b.jenis_dokumen) LIKE '%spk%' \
+/// Predikat SQL berkas SPK pada alias `tbl_berkas b`, padanan SQL dari
+/// `adalah_berkas_spk`: nama file diambil dari media berkas
+/// (`name`/`file_name`), dan `surat perjanjian` dicocokkan dengan pemisah
+/// bukan alfanumerik apa pun (strip, garis bawah, dan sebagainya) seperti
+/// normalisasi frontend. `SPMK`/`SPPBJ` tidak mengandung `spk`, jadi tidak
+/// ikut terhitung.
+const SPK_PREDIKAT_SQL: &str = "(LOWER(b.jenis_dokumen) LIKE '%spk%' \
         OR LOWER(b.jenis_dokumen) REGEXP 'surat[^a-z0-9]+perjanjian' \
         OR EXISTS (SELECT 1 FROM media m \
                    WHERE m.model_type = 'App\\\\Models\\\\Berkas' \
@@ -175,7 +167,40 @@ const SPK_COUNT_SQL: &str = "(SELECT COUNT(*) FROM tbl_berkas b \
                      AND (LOWER(COALESCE(m.name, '')) LIKE '%spk%' \
                        OR LOWER(COALESCE(m.file_name, '')) LIKE '%spk%' \
                        OR LOWER(COALESCE(m.name, '')) REGEXP 'surat[^a-z0-9]+perjanjian' \
-                       OR LOWER(COALESCE(m.file_name, '')) REGEXP 'surat[^a-z0-9]+perjanjian'))))";
+                       OR LOWER(COALESCE(m.file_name, '')) REGEXP 'surat[^a-z0-9]+perjanjian')))";
+
+/// Jumlah berkas SPK satu kontrak `k`: berkas milik kontrak itu sendiri
+/// (`tbl_berkas.kontrak_id`, mirror satu sumber) maupun berkas pekerjaan
+/// anggotanya (pivot `kontrak_pekerjaan` dan pekerjaan utama
+/// `tbl_kontrak.id_pekerjaan`), sama seperti klausa berkas satu kontrak di
+/// modul berkas.
+fn spk_count_kontrak_sql() -> String {
+    format!(
+        "(SELECT COUNT(*) FROM tbl_berkas b \
+         WHERE (b.kontrak_id = k.id \
+            OR b.pekerjaan_id IN (SELECT kp2.pekerjaan_id FROM kontrak_pekerjaan kp2 \
+                                  WHERE kp2.kontrak_id = k.id) \
+            OR (k.id_pekerjaan IS NOT NULL AND k.id_pekerjaan <> 0 \
+                AND b.pekerjaan_id = k.id_pekerjaan)) \
+           AND {SPK_PREDIKAT_SQL})"
+    )
+}
+
+/// Jumlah berkas SPK satu pekerjaan `p`: berkas milik pekerjaan itu sendiri
+/// maupun mirror kontraknya (berkas berkontrak dari kontrak yang memuat
+/// pekerjaan itu, utama atau pivot), sama seperti lingkup daftar berkas
+/// pekerjaan. Aturan SPK-nya sama persis dengan hitungan per kontrak.
+fn spk_count_pekerjaan_sql() -> String {
+    format!(
+        "(SELECT COUNT(*) FROM tbl_berkas b \
+         WHERE (b.pekerjaan_id = p.id \
+            OR (b.kontrak_id IS NOT NULL AND b.kontrak_id IN \
+                (SELECT id FROM tbl_kontrak WHERE id_pekerjaan = p.id \
+                 UNION SELECT kontrak_id FROM kontrak_pekerjaan \
+                       WHERE pekerjaan_id = p.id))) \
+           AND {SPK_PREDIKAT_SQL})"
+    )
+}
 
 /// Filter "hanya yang sudah ada berkas SPK": aktif secara default, mati hanya
 /// bila klien mengirim `hanya_spk=0`/`false`/`tidak`.
@@ -254,7 +279,7 @@ fn konsolidasi_clauses(
     }
     let hanya_spk = parse_hanya_spk(query.get("hanya_spk").map(String::as_str));
     if hanya_spk {
-        clauses.push(format!("{SPK_COUNT_SQL} > 0"));
+        clauses.push(format!("{} > 0", spk_count_kontrak_sql()));
     }
     let limit = parse_limit(query.get("limit").map(String::as_str));
     Ok((
@@ -300,10 +325,11 @@ pub async fn konsolidasi(
                 CAST(k.tgl_spk AS CHAR) AS tgl_spk, py.nama AS penyedia_nama, \
                 CAST((SELECT COUNT(*) FROM kontrak_pekerjaan kp \
                       WHERE kp.kontrak_id = k.id) AS SIGNED) AS jumlah_paket, \
-                CAST({SPK_COUNT_SQL} AS SIGNED) AS jumlah_berkas_spk \
+                CAST({} AS SIGNED) AS jumlah_berkas_spk \
          FROM tbl_kontrak k \
          LEFT JOIN tbl_penyedia py ON py.id = k.id_penyedia{where_sql} \
-         ORDER BY jumlah_berkas_spk DESC, k.tgl_spk DESC, k.id DESC LIMIT ?"
+         ORDER BY jumlah_berkas_spk DESC, k.tgl_spk DESC, k.id DESC LIMIT ?",
+        spk_count_kontrak_sql()
     );
     let rows = {
         let mut q = sqlx::query(&sql);
@@ -371,6 +397,110 @@ pub async fn konsolidasi(
             "total": total,
             "limit": limit,
             "hanya_spk": hanya_spk,
+            "terpotong": total > data.len() as i64,
+        },
+    }))
+    .into_response())
+}
+
+/// Klausa WHERE daftar pekerjaan picker buku kontrak beserta bind-nya:
+/// pekerjaan aktif (status NULL dihitung aktif, sama seperti daftar
+/// pekerjaan existing), filter tahun lewat kegiatan, pencarian nama paket
+/// dan kode rekening, dan filter hanya yang sudah ada berkas SPK yang
+/// disaring di server sebelum limit.
+fn pekerjaan_clauses(
+    query: &HashMap<String, String>,
+) -> Result<(String, Vec<String>, bool, u64), ApiError> {
+    let mut clauses: Vec<String> = vec!["(p.status IS NULL OR p.status != 'canceled')".into()];
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(tahun) = parse_tahun(query.get("tahun").map(String::as_str))? {
+        clauses
+            .push("p.kegiatan_id IN (SELECT id FROM tbl_kegiatan WHERE tahun_anggaran = ?)".into());
+        binds.push(tahun);
+    }
+    if let Some(term) = query
+        .get("search")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        let like = format!("%{}%", escape_like(term));
+        clauses.push("(p.nama_paket LIKE ? OR p.kode_rekening LIKE ?)".into());
+        binds.extend([like.clone(), like]);
+    }
+    let hanya_spk = parse_hanya_spk(query.get("hanya_spk").map(String::as_str));
+    if hanya_spk {
+        clauses.push(format!("{} > 0", spk_count_pekerjaan_sql()));
+    }
+    let limit = parse_limit(query.get("limit").map(String::as_str));
+    Ok((
+        format!(" WHERE {}", clauses.join(" AND ")),
+        binds,
+        hanya_spk,
+        limit,
+    ))
+}
+
+/// `GET /api/buku-kontrak/pekerjaan?tahun=&search=&hanya_spk=1&limit=`:
+/// daftar pekerjaan aktif untuk picker buku kontrak mode Pekerjaan
+/// (non-konsolidasi), beserta jumlah berkas SPK-nya, supaya ceklis "Hanya
+/// yang sudah ada berkas SPK" bekerja sama seperti mode Konsolidasi.
+/// Jumlah SPK dihitung dari berkas milik pekerjaan itu maupun mirror
+/// kontraknya, aturan yang sama dengan daftar konsolidasi; penyaringan
+/// `hanya_spk` dilakukan di server sebelum limit. Urutan sama dengan
+/// daftar pekerjaan existing (terbaru dulu). Hasil dibatasi `limit`
+/// (default 50, maks 100); `meta.terpotong` menyatakan totalnya melebihi
+/// yang dikembalikan. Hanya admin. Data existing tidak diubah.
+pub async fn pekerjaan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    require_admin(&state.pool, user.user_id).await?;
+
+    let (where_sql, binds, _hanya_spk, limit) = pekerjaan_clauses(&query)?;
+
+    let count_sql = format!("SELECT COUNT(*) FROM tbl_pekerjaan p{where_sql}");
+    let total: i64 = {
+        let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        q.fetch_one(&state.pool).await.map_err(media::internal)?
+    };
+
+    let sql = format!(
+        "SELECT CAST(p.id AS SIGNED) AS id, p.nama_paket, p.kode_rekening, \
+                CAST({} AS SIGNED) AS jumlah_berkas_spk \
+         FROM tbl_pekerjaan p{where_sql} \
+         ORDER BY p.created_at DESC, p.id DESC LIMIT ?",
+        spk_count_pekerjaan_sql()
+    );
+    let rows = {
+        let mut q = sqlx::query(&sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        q.bind(limit)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(media::internal)?
+    };
+
+    let mut data: Vec<Value> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        data.push(json!({
+            "id": r.try_get::<i64, _>("id").map_err(media::internal)?,
+            "nama_paket": r.try_get::<Option<String>, _>("nama_paket").map_err(media::internal)?,
+            "kode_rekening": r.try_get::<Option<String>, _>("kode_rekening").map_err(media::internal)?,
+            "jumlah_berkas_spk": r.try_get::<i64, _>("jumlah_berkas_spk").map_err(media::internal)?,
+        }));
+    }
+
+    Ok(Json(json!({
+        "data": data,
+        "meta": {
+            "total": total,
             "terpotong": total > data.len() as i64,
         },
     }))
@@ -611,6 +741,46 @@ mod tests {
         let query: HashMap<String, String> =
             [("hanya_spk".into(), "0".into())].into_iter().collect();
         let (where_sql, binds, hanya_spk, _) = konsolidasi_clauses(&query).unwrap();
+        assert!(!hanya_spk);
+        assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
+        assert!(binds.is_empty());
+    }
+
+    #[test]
+    fn klausa_pekerjaan_filter_spk_di_server() {
+        let query: HashMap<String, String> = [
+            ("tahun".into(), "2026".into()),
+            ("search".into(), "paket_a".into()),
+            ("hanya_spk".into(), "1".into()),
+            ("limit".into(), "9999".into()),
+        ]
+        .into_iter()
+        .collect();
+        let (where_sql, binds, hanya_spk, limit) = pekerjaan_clauses(&query).unwrap();
+        // Hanya pekerjaan aktif, status NULL dihitung aktif.
+        assert!(
+            where_sql.contains("(p.status IS NULL OR p.status != 'canceled')"),
+            "{where_sql}"
+        );
+        assert!(where_sql.contains("tahun_anggaran = ?"), "{where_sql}");
+        // Pencarian nama paket dan kode rekening, garis bawah di-escape.
+        assert!(where_sql.contains("p.nama_paket LIKE ?"), "{where_sql}");
+        assert!(where_sql.contains("p.kode_rekening LIKE ?"), "{where_sql}");
+        assert!(binds.iter().any(|b| b == "%paket\\_a%"), "{binds:?}");
+        // Filter SPK disaring di WHERE sebelum limit, hitungan dari berkas
+        // milik pekerjaan maupun mirror kontraknya.
+        assert!(hanya_spk);
+        assert!(where_sql.contains("b.pekerjaan_id = p.id"), "{where_sql}");
+        assert!(
+            where_sql.contains("b.kontrak_id IS NOT NULL"),
+            "{where_sql}"
+        );
+        assert!(where_sql.contains("> 0"), "{where_sql}");
+        assert_eq!(limit, BATAS_KONSOLIDASI_MAKS);
+
+        let query: HashMap<String, String> =
+            [("hanya_spk".into(), "0".into())].into_iter().collect();
+        let (where_sql, binds, hanya_spk, _) = pekerjaan_clauses(&query).unwrap();
         assert!(!hanya_spk);
         assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
         assert!(binds.is_empty());

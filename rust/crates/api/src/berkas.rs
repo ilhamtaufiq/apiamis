@@ -118,12 +118,42 @@ pub(crate) fn pekerjaan_mirror_clause() -> &'static str {
            UNION SELECT kontrak_id FROM kontrak_pekerjaan WHERE pekerjaan_id = ?)))"
 }
 
-/// Satu berkas beserta media pertamanya, hanya bila berkas itu milik
-/// pekerjaan yang diminta atau mirror kontraknya (klausa yang sama dengan
-/// daftar berkas pekerjaan). Dipakai gabung buku kontrak server-side supaya
-/// klien tidak bisa mencomot berkas pekerjaan lain lewat `berkas_id`.
-/// `None` berarti tidak ditemukan dalam lingkup pekerjaan itu, atau berkas
-/// tidak punya media.
+/// Subquery id kontrak yang memuat satu pekerjaan (utama atau pivot).
+/// Dua bind, keduanya id pekerjaan yang sama.
+fn kontrak_dari_pekerjaan_sql() -> &'static str {
+    "(SELECT id FROM tbl_kontrak WHERE id_pekerjaan = ? \
+      UNION SELECT kontrak_id FROM kontrak_pekerjaan WHERE pekerjaan_id = ?)"
+}
+
+/// Klausa lingkup berkas buku kontrak konsolidasi: berkas milik pekerjaan
+/// tujuan, mirror kontraknya, ATAU milik pekerjaan lain yang anggota
+/// kontrak yang sama dengan pekerjaan tujuan (utama maupun pivot), supaya
+/// susunan konsolidasi memuat berkas semua pekerjaan terkait — misalnya
+/// Gambar di berkas masing-masing pekerjaan — tidak terpisah per pekerjaan.
+/// Berkas pekerjaan di luar kontrak itu tetap di luar lingkup. Tujuh bind,
+/// semuanya id pekerjaan tujuan. Daftar berkas pekerjaan biasa tidak
+/// memakai klausa ini; lingkupnya tetap `pekerjaan_mirror_clause`.
+fn lingkup_buku_kontrak_clause() -> String {
+    let kontrak = kontrak_dari_pekerjaan_sql();
+    format!(
+        "(pekerjaan_id = ? \
+          OR (kontrak_id IS NOT NULL AND kontrak_id IN {kontrak}) \
+          OR pekerjaan_id IN ( \
+              SELECT kp.pekerjaan_id FROM kontrak_pekerjaan kp \
+              WHERE kp.kontrak_id IN {kontrak} \
+              UNION SELECT k.id_pekerjaan FROM tbl_kontrak k \
+              WHERE k.id IN {kontrak} \
+                AND k.id_pekerjaan IS NOT NULL AND k.id_pekerjaan <> 0))"
+    )
+}
+
+/// Satu berkas beserta media pertamanya, hanya bila berkas itu dalam
+/// lingkup buku kontrak pekerjaan yang diminta: milik pekerjaan itu,
+/// mirror kontraknya, atau milik pekerjaan anggota kontrak yang sama
+/// (konsolidasi). Dipakai gabung buku kontrak server-side supaya klien
+/// tidak bisa mencomot berkas pekerjaan di luar kontrak itu lewat
+/// `berkas_id`. `None` berarti tidak ditemukan dalam lingkup itu, atau
+/// berkas tidak punya media.
 pub(crate) async fn berkas_dalam_lingkup_pekerjaan(
     pool: &MySqlPool,
     pekerjaan_id: i64,
@@ -131,16 +161,13 @@ pub(crate) async fn berkas_dalam_lingkup_pekerjaan(
 ) -> Result<Option<(BerkasRow, media::MediaInfo)>, ApiError> {
     let sql = format!(
         "{SELECT_BERKAS} WHERE id = ? AND {}",
-        pekerjaan_mirror_clause()
+        lingkup_buku_kontrak_clause()
     );
-    let row = sqlx::query(&sql)
-        .bind(berkas_id)
-        .bind(pekerjaan_id)
-        .bind(pekerjaan_id)
-        .bind(pekerjaan_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(internal)?;
+    let mut query = sqlx::query(&sql).bind(berkas_id);
+    for _ in 0..7 {
+        query = query.bind(pekerjaan_id);
+    }
+    let row = query.fetch_optional(pool).await.map_err(internal)?;
     let Some(row) = row else { return Ok(None) };
     let row = map_row(&row).map_err(internal)?;
     let media = media::first_media(pool, MODEL, row.id as u64, COLLECTION)
@@ -606,7 +633,11 @@ pub(crate) async fn nested_resource(
 }
 
 /// Berkas terlihat untuk pengawas: milik sendiri, atau berjudul bersama yang aktif (sama dengan daftar).
-pub(crate) async fn visible_to_field(pool: &MySqlPool, actor: u64, row: &BerkasRow) -> Result<bool, ApiError> {
+pub(crate) async fn visible_to_field(
+    pool: &MySqlPool,
+    actor: u64,
+    row: &BerkasRow,
+) -> Result<bool, ApiError> {
     if row.uploaded_by == Some(actor as i64) {
         return Ok(true);
     }
@@ -1476,6 +1507,35 @@ mod tests {
         assert!(kontrak_clause().contains("kontrak_id = ?"));
         assert!(pekerjaan_mirror_clause().contains("pekerjaan_id = ?"));
         assert!(pekerjaan_mirror_clause().contains("kontrak_id IS NOT NULL"));
+    }
+
+    #[test]
+    fn klausa_lingkup_buku_kontrak_memuat_anggota_kontrak_sama() {
+        let clause = lingkup_buku_kontrak_clause();
+        // Tujuh bind id pekerjaan tujuan: milik sendiri, mirror kontrak
+        // (2), anggota pivot kontrak yang sama (2), pekerjaan utama
+        // kontrak yang sama (2).
+        assert_eq!(clause.matches('?').count(), 7, "{clause}");
+        assert!(clause.contains("pekerjaan_id = ?"), "{clause}");
+        assert!(clause.contains("kontrak_id IS NOT NULL"), "{clause}");
+        // Berkas pekerjaan anggota lain pada kontrak yang sama ikut,
+        // lewat pivot maupun pekerjaan utama kontrak.
+        assert!(
+            clause.contains("SELECT kp.pekerjaan_id FROM kontrak_pekerjaan kp"),
+            "{clause}"
+        );
+        assert!(
+            clause.contains("SELECT k.id_pekerjaan FROM tbl_kontrak k"),
+            "{clause}"
+        );
+        // Lingkupnya dibatasi kontrak pekerjaan tujuan, bukan semua kontrak.
+        assert_eq!(
+            clause
+                .matches("UNION SELECT kontrak_id FROM kontrak_pekerjaan")
+                .count(),
+            3,
+            "{clause}"
+        );
     }
 
     #[test]
