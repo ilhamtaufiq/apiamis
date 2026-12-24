@@ -22,7 +22,9 @@ use shared::ApiError;
 
 use crate::{
     checklist::require_full_access,
-    pekerjaan_checklist_write::{checklist_table, ChecklistTable, Konteks},
+    pekerjaan_checklist_write::{
+        checklist_table, tabel_gabungan, ChecklistTable, Konteks, KETERANGAN_GABUNGAN,
+    },
     require_auth, AppState,
 };
 
@@ -248,28 +250,84 @@ impl Page {
 }
 
 /// Lebar kolom: lebar alami (teks terpanjang, dibatasi `COL_MAX`) lalu diskalakan agar pas dengan `avail`.
-fn column_widths(headings: &[String], rows: &[Vec<String>], avail: f64) -> Vec<f64> {
+fn column_widths(headings: &[String], rows: &[Vec<String>], avail: f64, pt: f64) -> Vec<f64> {
     let natural: Vec<f64> = headings
         .iter()
         .enumerate()
         .map(|(i, h)| {
-            let head = measure(h, BODY_PT, true);
+            let head = measure(h, pt, true);
             let body = rows
                 .iter()
                 .filter_map(|r| r.get(i))
-                .map(|c| measure(c, BODY_PT, false))
+                .map(|c| measure(c, pt, false))
                 .fold(0.0_f64, f64::max);
-            (head.max(body).min(COL_MAX) + 2.0 * PAD_X).max(COL_MIN)
+            (head.max(body).min(COL_MAX) + 2.0 * PAD_X).max(COL_MIN * pt / BODY_PT)
         })
         .collect();
     let sum: f64 = natural.iter().sum();
     natural.iter().map(|w| w * avail / sum).collect()
 }
 
+/// Ukuran font isi menyesuaikan jumlah kolom: tabel gabungan yang lebar memakai font lebih kecil
+/// agar tetap satu tabel landscape yang terbaca.
+fn body_pt(columns: usize) -> f64 {
+    match columns {
+        0..=12 => BODY_PT,
+        13..=18 => 7.0,
+        _ => 6.5,
+    }
+}
+
+/// Gambar header tabel (baris kelompok bila ada, lalu judul kolom) pada `top`, kembalikan tingginya.
+fn draw_header(
+    page: &mut Page,
+    top: f64,
+    table: &ChecklistTable,
+    xs: &[f64],
+    widths: &[f64],
+    pt: f64,
+) -> f64 {
+    let mut y = top;
+    if let Some(groups) = &table.groups {
+        let spans: Vec<Span> = groups
+            .iter()
+            .map(|(label, start, span)| Span {
+                text: label,
+                x: xs[*start],
+                w: widths[*start..*start + *span].iter().sum(),
+                center: true,
+            })
+            .collect();
+        y += page.row(y, &spans, pt, true, Some(HEAD_FILL));
+    }
+    let head_spans = spans(&table.headings, xs, widths, true);
+    y += page.row(y, &head_spans, pt, true, Some(HEAD_FILL));
+    y - top
+}
+
+/// Tinggi header tabel tanpa menggambar, untuk perhitungan pindah halaman.
+fn header_height(table: &ChecklistTable, xs: &[f64], widths: &[f64], pt: f64) -> f64 {
+    let mut h = 0.0;
+    if let Some(groups) = &table.groups {
+        let spans: Vec<Span> = groups
+            .iter()
+            .map(|(label, start, span)| Span {
+                text: label,
+                x: xs[*start],
+                w: widths[*start..*start + *span].iter().sum(),
+                center: true,
+            })
+            .collect();
+        h += row_height(&spans, pt, true);
+    }
+    h + row_height(&spans(&table.headings, xs, widths, true), pt, true)
+}
+
 /// Susun halaman-halaman PDF dari judul, baris meta, dan tabel.
 fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
     let avail = PAGE_W - 2.0 * MARGIN;
-    let widths = column_widths(&table.headings, &table.rows, avail);
+    let pt = body_pt(table.headings.len());
+    let widths = column_widths(&table.headings, &table.rows, avail, pt);
     let mut xs = Vec::with_capacity(widths.len());
     let mut x = MARGIN;
     for w in &widths {
@@ -277,18 +335,27 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
         x += w;
     }
     let bottom = PAGE_H - MARGIN;
+    let head_h = header_height(table, &xs, &widths, pt);
 
     let mut pages = vec![Page::default()];
     let mut y = MARGIN;
     let page = pages.last_mut().expect("halaman pertama");
     page.text(MARGIN, y + TITLE_PT, TITLE_PT, true, title);
     y += TITLE_PT + 6.0;
-    page.text(MARGIN, y + META_PT, META_PT, false, meta);
-    y += META_PT + 8.0;
+    for line in wrap(meta, avail, META_PT, false) {
+        page.text(MARGIN, y + META_PT, META_PT, false, &line);
+        y += META_PT + 2.0;
+    }
+    y += 6.0;
 
-    let head_spans = spans(&table.headings, &xs, &widths, true);
-    let head_h = row_height(&head_spans, BODY_PT, true);
-    page.row(y, &head_spans, BODY_PT, true, Some(HEAD_FILL));
+    draw_header(
+        pages.last_mut().expect("halaman"),
+        y,
+        table,
+        &xs,
+        &widths,
+        pt,
+    );
     y += head_h;
 
     if table.rows.is_empty() {
@@ -298,27 +365,42 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
             w: avail,
             center: true,
         }];
-        let h = row_height(&span, BODY_PT, false);
+        let h = row_height(&span, pt, false);
         if y + h > bottom {
             pages.push(Page::default());
             y = MARGIN;
+            draw_header(
+                pages.last_mut().expect("halaman"),
+                y,
+                table,
+                &xs,
+                &widths,
+                pt,
+            );
+            y += head_h;
         }
         pages
             .last_mut()
             .expect("halaman")
-            .row(y, &span, BODY_PT, false, None);
+            .row(y, &span, pt, false, None);
         return pages;
     }
 
     for (i, cells) in table.rows.iter().enumerate() {
         let spans = spans(cells, &xs, &widths, false);
-        let h = row_height(&spans, BODY_PT, false);
+        let h = row_height(&spans, pt, false);
         if y + h > bottom {
             // Header berulang di tiap halaman, seperti `<thead>` pada Dompdf.
             pages.push(Page::default());
             y = MARGIN;
-            let page = pages.last_mut().expect("halaman");
-            page.row(y, &head_spans, BODY_PT, true, Some(HEAD_FILL));
+            draw_header(
+                pages.last_mut().expect("halaman"),
+                y,
+                table,
+                &xs,
+                &widths,
+                pt,
+            );
             y += head_h;
         }
         // `tr:nth-child(even)`: baris ke-2, 4, ... pada tbody.
@@ -326,7 +408,7 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable) -> Vec<Page> {
         pages
             .last_mut()
             .expect("halaman")
-            .row(y, &spans, BODY_PT, false, fill);
+            .row(y, &spans, pt, false, fill);
         y += h;
     }
     pages
@@ -414,7 +496,15 @@ pub async fn export_pdf(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    unduh_pdf(&state, &headers, &query, Konteks::Pekerjaan, "Checklist Pekerjaan", "checklist_pekerjaan").await
+    unduh_pdf(
+        &state,
+        &headers,
+        &query,
+        Konteks::Pekerjaan,
+        "Checklist Pekerjaan",
+        "checklist_pekerjaan",
+    )
+    .await
 }
 
 /// `GET /api/post-pekerjaan-checklist/export/pdf`: sama seperti ekspor pekerjaan, untuk post pekerjaan.
@@ -423,7 +513,65 @@ pub async fn export_post_pdf(
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    unduh_pdf(&state, &headers, &query, Konteks::PostPekerjaan, "Post Pekerjaan", "post_pekerjaan").await
+    unduh_pdf(
+        &state,
+        &headers,
+        &query,
+        Konteks::PostPekerjaan,
+        "Post Pekerjaan",
+        "post_pekerjaan",
+    )
+    .await
+}
+
+/// `GET /api/pekerjaan-checklist/export/gabungan/pdf`: satu tabel checklist dan post pekerjaan,
+/// header kelompok dua baris, filter dan gate sama dengan ekspor checklist.
+pub async fn export_gabungan_pdf(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    require_auth(&state, &headers).await?;
+    require_full_access(&state, &headers).await?;
+    let gabungan = tabel_gabungan(&state.pool, &query).await?;
+    let table = ChecklistTable {
+        headings: gabungan.headings(),
+        rows: gabungan.pdf_rows(),
+        groups: Some(gabungan.groups()),
+    };
+
+    let now = chrono::Utc::now();
+    let tahun = query
+        .get("tahun")
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty() && *t != "0");
+    let mut meta = String::new();
+    if let Some(t) = tahun {
+        meta.push_str(&format!("Tahun anggaran: {t} · "));
+    }
+    meta.push_str(&format!(
+        "Diekspor: {} · Total baris: {} · {}",
+        now.format("%d/%m/%Y %H:%M"),
+        table.rows.len(),
+        KETERANGAN_GABUNGAN
+    ));
+
+    let bytes = render("Checklist Pekerjaan", &meta, &table);
+    let filename = format!(
+        "checklist_pekerjaan_gabungan_{}.pdf",
+        now.format("%Y%m%d_%H%M%S")
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// Judul, baris meta, dan nama berkas mengikuti `exportPdf` di Laravel.
@@ -483,6 +631,7 @@ mod tests {
                 "Tanggal".into(),
                 "Diubah Oleh".into(),
             ],
+            groups: None,
             rows: vec![
                 vec![
                     "1".into(),
@@ -591,6 +740,7 @@ mod tests {
         let table = ChecklistTable {
             headings: vec!["No".into(), "Nama Paket".into(), "Kegiatan".into()],
             rows: vec![],
+            groups: None,
         };
         let pdf = render("Checklist Pekerjaan", "Total baris: 0", &table);
         assert!(String::from_utf8_lossy(&pdf).contains("Tidak ada data"));
@@ -604,11 +754,45 @@ mod tests {
         let table = ChecklistTable {
             headings: vec!["No".into(), "Nama Paket".into(), "Kegiatan".into()],
             rows,
+            groups: None,
         };
         let pages = layout("Checklist Pekerjaan", "Total baris: 120", &table);
         assert!(pages.len() > 1);
         for page in &pages {
             assert!(String::from_utf8_lossy(&page.ops).contains("(Nama Paket)"));
+        }
+    }
+
+    #[test]
+    fn group_header_and_percent_text_are_rendered() {
+        let table = ChecklistTable {
+            headings: vec![
+                "No".into(),
+                "Nama Paket".into(),
+                "Sub Kegiatan".into(),
+                "SPK".into(),
+                "Serah Terima".into(),
+                "% Total".into(),
+            ],
+            rows: vec![vec![
+                "1".into(),
+                "Paket A".into(),
+                "Kegiatan A".into(),
+                "Ya".into(),
+                "-".into(),
+                "50,0%".into(),
+            ]],
+            groups: Some(vec![
+                (String::new(), 0, 3),
+                ("Checklist Pekerjaan".into(), 3, 1),
+                ("Post Pekerjaan".into(), 4, 1),
+                ("Ringkasan".into(), 5, 1),
+            ]),
+        };
+        let pdf = render("Checklist Pekerjaan", "Total baris: 1", &table);
+        let text = String::from_utf8_lossy(&pdf);
+        for needle in ["(Checklist Pekerjaan)", "(Post Pekerjaan)", "(50,0%)"] {
+            assert!(text.contains(needle), "hilang: {needle}");
         }
     }
 }

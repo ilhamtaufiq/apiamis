@@ -1766,6 +1766,16 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/pekerjaan-checklist/export/gabungan/excel",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/pekerjaan-checklist/export/gabungan/pdf",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/post-pekerjaan-checklist",
         methods: &["GET", "HEAD"],
         name: None,
