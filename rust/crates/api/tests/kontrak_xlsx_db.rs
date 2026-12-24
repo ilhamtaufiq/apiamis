@@ -400,7 +400,7 @@ async fn template_import_and_export_excel() {
     // Satu header, satu kontrak, satu baris kosong, dan catatan disclaimer.
     assert_eq!(sheet.rows().count(), 4);
     assert!(
-        matches!(sheet.get_value((3, 0)), Some(Data::String(t)) if t.contains("dihasilkan oleh Arumanis")),
+        matches!(sheet.get_value((3, 0)), Some(Data::String(t)) if t.contains("dihasilkan oleh arumanis")),
         "catatan disclaimer tidak ada di bawah tabel"
     );
     assert_eq!(sheet.get_value((1, 0)), Some(&Data::String(PAKET.into())));

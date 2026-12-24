@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS `tbl_kanban_cards` (
 
 -- Seed papan dan kolom dari migrasi, hanya bila belum ada.
 INSERT INTO `tbl_kanban_boards` (`slug`, `title`, `description`, `created_at`, `updated_at`)
-SELECT 'organisasi', 'Kanban Organisasi', 'Papan kerja bersama organisasi ARUMANIS', NOW(), NOW()
+SELECT 'organisasi', 'Kanban Organisasi', 'Papan kerja bersama organisasi arumanis', NOW(), NOW()
 FROM DUAL
 WHERE NOT EXISTS (SELECT 1 FROM `tbl_kanban_boards` WHERE `slug` = 'organisasi');
 

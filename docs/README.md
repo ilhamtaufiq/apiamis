@@ -1,8 +1,8 @@
-# 📚 Dokumentasi ARUMANIS
+# 📚 Dokumentasi arumanis
 
 **Aplikasi Satu Data Air Minum dan Sanitasi**
 
-Dokumentasi lengkap untuk sistem ARUMANIS yang terdiri dari backend API (APIAMIS) dan frontend aplikasi (ARUMANIS).
+Dokumentasi lengkap untuk sistem arumanis yang terdiri dari backend API (APIAMIS) dan frontend aplikasi (arumanis).
 
 ---
 
@@ -14,7 +14,7 @@ Dokumentasi lengkap untuk sistem ARUMANIS yang terdiri dari backend API (APIAMIS
 | [API Reference](./backend/API_REFERENCE.md) | Dokumentasi lengkap API endpoints |
 | [Database](./backend/DATABASE.md) | Skema database dan relasi tabel |
 
-### Frontend (ARUMANIS)
+### Frontend (arumanis)
 | Dokumen | Deskripsi |
 |---------|-----------|
 | [Arsitektur](./frontend/ARCHITECTURE.md) | Struktur dan arsitektur frontend React |
@@ -28,7 +28,7 @@ Dokumentasi lengkap untuk sistem ARUMANIS yang terdiri dari backend API (APIAMIS
 
 ```mermaid
 graph TB
-    subgraph Frontend["Frontend (ARUMANIS)"]
+    subgraph Frontend["Frontend (arumanis)"]
         R[React 19 + TypeScript]
         V[Vite 7]
         T[TailwindCSS 4]
@@ -79,7 +79,7 @@ bun run dev
 | Komponen | Versi |
 |----------|-------|
 | Backend (APIAMIS) | Laravel 12 |
-| Frontend (ARUMANIS) | React 19 |
+| Frontend (arumanis) | React 19 |
 | PHP | ^8.2 |
 | Node.js/Bun | ^18.0 |
 

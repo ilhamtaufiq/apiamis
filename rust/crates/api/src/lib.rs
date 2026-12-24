@@ -1509,7 +1509,7 @@ async fn up() -> Json<Value> {
 
 /// `GET /`: pengganti `routes/web.php` Laravel (layanan dan tautan API, tanpa data sensitif).
 async fn root() -> Json<Value> {
-    let name = std::env::var("APP_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "Arumanis API".to_string());
+    let name = std::env::var("APP_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "arumanis API".to_string());
     Json(json!({ "service": name, "status": "ok", "health": "/up", "api": "/api" }))
 }
 

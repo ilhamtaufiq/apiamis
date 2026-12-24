@@ -1,4 +1,4 @@
-//! Pesan WhatsApp masuk dari open-wa dijawab oleh Asisten ARUMANIS, dengan data dan hak akses user yang sama
+//! Pesan WhatsApp masuk dari open-wa dijawab oleh Asisten arumanis, dengan data dan hak akses user yang sama
 //! seperti di aplikasi. Alurnya: webhook `message.received` -> cari user lewat nomor -> `ai_memory::giliran`
 //! -> balasan lewat `wa_gateway`.
 //!
@@ -100,7 +100,7 @@ fn sniff_dokumen(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// Perintah "catat" dari pesan yang menyebut bot. Hanya dikenali bila kalimatnya pendek, supaya
-/// pertanyaan yang kebetulan memuat kata "catat" tetap dijawab oleh Asisten ARUMANIS.
+/// pertanyaan yang kebetulan memuat kata "catat" tetap dijawab oleh Asisten arumanis.
 pub(crate) fn perintah_catat(teks: &str) -> bool {
     let kata: Vec<String> = teks.split_whitespace().map(|k| k.to_lowercase()).collect();
     kata.len() <= 5 && kata.iter().any(|k| k.starts_with("catat"))
@@ -236,10 +236,10 @@ async fn balas(cfg: &WaConfig, chat_id: &str, teks: &str) {
 /// Nama tampil bot di WhatsApp. Dipakai untuk mengenali mention "@arumanis" di grup.
 const NAMA_BOT: &str = "arumanis";
 
-const PESAN_GAGAL: &str = "Maaf, Asisten ARUMANIS sedang tidak bisa diakses. Coba lagi beberapa saat.";
-const PESAN_JAWABAN_KOSONG: &str = "Maaf, Asisten ARUMANIS tidak mendapat jawaban. Coba ulangi pertanyaannya.";
+const PESAN_GAGAL: &str = "Maaf, Asisten arumanis sedang tidak bisa diakses. Coba lagi beberapa saat.";
+const PESAN_JAWABAN_KOSONG: &str = "Maaf, Asisten arumanis tidak mendapat jawaban. Coba ulangi pertanyaannya.";
 
-const PESAN_BELUM_TERDAFTAR: &str = "Nomor ini belum terdaftar di Arumanis. Tambahkan nomor WhatsApp Anda di menu Profil (arumanis.cianjur.space) agar bisa memakai Asisten ARUMANIS.";
+const PESAN_BELUM_TERDAFTAR: &str = "Nomor ini belum terdaftar di arumanis. Tambahkan nomor WhatsApp Anda di menu Profil (arumanis.cianjur.space) agar bisa memakai Asisten arumanis.";
 
 /// Mengunduh media dari pesan yang dibalas. `None` bila pesan itu bukan media atau gagal diunduh
 /// (misalnya pesan teks). Jenis berkas diambil dari isinya bila MIME dari WhatsApp tidak lengkap.
@@ -318,12 +318,12 @@ async fn proses(state: AppState, cfg: WaConfig, pesan: PesanMasuk) {
             (kutipan, Some((upload, mime))) => {
                 let isi = kutipan.as_deref().unwrap_or("Lampiran dari WhatsApp");
                 match catatan::simpan_dari_wa_media(&state.pool, user_id, isi, &pesan.chat_id, &upload, &mime).await {
-                    Ok(_) => "Catatan dan lampiran tersimpan. Lihat di menu Catatan Arumanis.".to_string(),
+                    Ok(_) => "Catatan dan lampiran tersimpan. Lihat di menu Catatan arumanis.".to_string(),
                     Err(e) => e.message,
                 }
             }
             (Some(isi), None) => match catatan::simpan_dari_wa(&state.pool, user_id, isi, &pesan.chat_id).await {
-                Ok(_) => "Catatan tersimpan. Lihat di menu Catatan Arumanis.".to_string(),
+                Ok(_) => "Catatan tersimpan. Lihat di menu Catatan arumanis.".to_string(),
                 Err(e) => e.message,
             },
         };
@@ -335,7 +335,7 @@ async fn proses(state: AppState, cfg: WaConfig, pesan: PesanMasuk) {
         let balasan = match jadwal_wa::parse(&pesan.teks, pesan.kutipan.as_deref(), jadwal_wa::hari_ini_wib()) {
             Ok(j) => match jadwal_wa::simpan(&state.pool, user_id, &j).await {
                 Ok(_) => format!(
-                    "Jadwal dibuat: {} pada {}{}. Lihat di kalender Arumanis.",
+                    "Jadwal dibuat: {} pada {}{}. Lihat di kalender arumanis.",
                     j.judul,
                     j.mulai.format("%d/%m/%Y %H:%M"),
                     j.lokasi.as_ref().map(|l| format!(" di {l}")).unwrap_or_default()
@@ -388,7 +388,7 @@ async fn proses(state: AppState, cfg: WaConfig, pesan: PesanMasuk) {
         }
         Err(e) => {
             eprintln!("[WA] asisten gagal menjawab: {}", e.message);
-            balas(&cfg, &tujuan, &format!("Maaf, Asisten ARUMANIS belum bisa menjawab: {}", e.message)).await;
+            balas(&cfg, &tujuan, &format!("Maaf, Asisten arumanis belum bisa menjawab: {}", e.message)).await;
         }
     }
 

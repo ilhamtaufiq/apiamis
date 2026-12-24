@@ -257,7 +257,7 @@ async fn pekerjaan_checklist_pdf_matches_excel_rows() {
     let body_rows: Vec<&Vec<String>> = body_rows
         .iter()
         .filter(|r| r.iter().any(|c| !c.is_empty()))
-        .filter(|r| !r[0].contains("dihasilkan oleh Arumanis"))
+        .filter(|r| !r[0].contains("dihasilkan oleh arumanis"))
         .collect();
     assert!(
         headings.iter().any(|h| h == ITEM_NAME),

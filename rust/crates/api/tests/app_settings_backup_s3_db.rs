@@ -521,7 +521,7 @@ fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
 /// Dump kecil untuk tabel `uji_s3b_items` (dua baris, satu NULL).
 fn small_dump() -> String {
     format!(
-        "-- Arumanis backup\n-- Database: apiamis\nSET FOREIGN_KEY_CHECKS=0;\n{MARKER}\
+        "-- arumanis backup\n-- Database: apiamis\nSET FOREIGN_KEY_CHECKS=0;\n{MARKER}\
 DROP TABLE IF EXISTS `uji_s3b_items`;\n{MARKER}\
 CREATE TABLE `uji_s3b_items` (`id` int NOT NULL, `nama` varchar(50) NULL, PRIMARY KEY (`id`));\n{MARKER}\
 INSERT INTO `uji_s3b_items` (`id`, `nama`) VALUES\n(1, 'satu'),\n(2, NULL);\n{MARKER}\

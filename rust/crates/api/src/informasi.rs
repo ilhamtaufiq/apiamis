@@ -1,4 +1,4 @@
-//! Informasi Arumanis: pengumuman dan informasi untuk pengguna, seperti fitur baru dan pemeliharaan sistem.
+//! Informasi arumanis: pengumuman dan informasi untuk pengguna, seperti fitur baru dan pemeliharaan sistem.
 //! Tabel `informasi` (lihat migrasi 0006).
 //!
 //! Rute:

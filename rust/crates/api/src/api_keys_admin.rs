@@ -1,4 +1,4 @@
-//! Manajemen kunci API layanan untuk admin (dipakai halaman "API Keys" di frontend Arumanis).
+//! Manajemen kunci API layanan untuk admin (dipakai halaman "API Keys" di frontend arumanis).
 //! Logika ada di `public_key`; modul ini hanya autentikasi admin dan bentuk JSON.
 //!
 //! - `GET    /api/admin/api-keys`             daftar (tanpa nilai kunci)

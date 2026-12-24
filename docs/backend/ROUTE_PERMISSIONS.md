@@ -1,6 +1,6 @@
 # Route Permissions
 
-Dokumentasi tentang sistem route permission di APIAMIS dan ARUMANIS.
+Dokumentasi tentang sistem route permission di APIAMIS dan arumanis.
 
 ## Overview
 

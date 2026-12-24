@@ -1,7 +1,7 @@
 //! Penilaian penyedia oleh PPK (`GET /api/penilaian-penyedia`).
 //!
 //! Data diambil dari dashboard publik INAPROC "Rincian Penilaian Penyedia oleh Instansi" (Metabase).
-//! Server mengambil data itu paling sering sekali per jam lalu menyimpannya di memori. Paket Arumanis dicocokkan
+//! Server mengambil data itu paling sering sekali per jam lalu menyimpannya di memori. Paket arumanis dicocokkan
 //! hanya lewat kode paket: kode paket dari kontrak harus sama dengan kode paket INAPROC.
 
 use std::collections::{HashMap, HashSet};
@@ -213,7 +213,7 @@ async fn baris_inaproc(tahun: &str, paksa: bool) -> Result<Simpanan, ApiError> {
     }
 }
 
-/// `GET /api/penilaian-penyedia?tahun=&status=&refresh=`. Membandingkan paket Arumanis dengan data INAPROC.
+/// `GET /api/penilaian-penyedia?tahun=&status=&refresh=`. Membandingkan paket arumanis dengan data INAPROC.
 pub async fn index(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -317,7 +317,7 @@ pub async fn index(
         }));
     }
 
-    // Baris INAPROC yang kode paketnya tidak dimiliki paket Arumanis mana pun.
+    // Baris INAPROC yang kode paketnya tidak dimiliki paket arumanis mana pun.
     let hanya_inaproc = simpanan
         .baris
         .iter()

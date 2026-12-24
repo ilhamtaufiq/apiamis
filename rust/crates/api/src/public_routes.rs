@@ -834,7 +834,7 @@ pub async fn contact(
     let Some(recipient) = resolve_recipient(&state.pool).await? else {
         return Ok(contact_error(CONTACT_NO_RECIPIENT));
     };
-    let app_name = mail_layout::get_setting_str(&state.pool, "app_name", "Arumanis").await?;
+    let app_name = mail_layout::get_setting_str(&state.pool, "app_name", "arumanis").await?;
 
     let url = format!("{}/api/public/contact", state.app_url.trim_end_matches('/'));
     let ctx = WriteCtx {

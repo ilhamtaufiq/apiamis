@@ -288,7 +288,7 @@ pub(crate) async fn catat(
 /// Daftar tool yang boleh dipilih model: (nama, deskripsi untuk prompt, parameter, hanya admin).
 /// Nama dan parameter harus sama dengan dispatch di `jalankan_tool`.
 /// Konteks domain untuk semua prompt AI: Bidang Air Minum dan Sanitasi, Dinas Perumahan dan Kawasan Permukiman Kabupaten Cianjur.
-pub(crate) const GLOSARIUM: &str = "Konteks: aplikasi Arumanis dipakai Bidang Air Minum dan Sanitasi, Dinas Perumahan dan Kawasan Permukiman Kabupaten Cianjur. \
+pub(crate) const GLOSARIUM: &str = "Konteks: aplikasi arumanis dipakai Bidang Air Minum dan Sanitasi, Dinas Perumahan dan Kawasan Permukiman Kabupaten Cianjur. \
 Istilah: SPAM perdesaan = sistem penyediaan air minum desa (unit SPAM; SR = sambungan rumah; BJP sebagaimana tercatat di data SPAM). \
 Sanitasi air limbah: MCK (individu dan komunal), IPAL, SPALD-S (setempat), SPALD-T (terpusat). Di data: mck_individu, mck_komunal, iplt (instalasi pengolahan lumpur tinja), spalds, spaldt. \
 Gunakan istilah ini dengan benar; SPAM dan sanitasi bukan jalan atau gedung.";

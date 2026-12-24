@@ -193,7 +193,7 @@ pub(crate) async fn mail_settings(
             .await?
             .unwrap_or_default(),
     };
-    let app_name = get_setting(pool, "app_name", Some("Arumanis")).await?;
+    let app_name = get_setting(pool, "app_name", Some("arumanis")).await?;
     let from_name = match ov.get("mail_from_name") {
         Some(v) => v.clone(),
         None => get_setting(pool, "mail_from_name", app_name.as_deref())
@@ -213,7 +213,7 @@ pub(crate) async fn mail_settings(
         from_address
     };
     let from_name = if from_name.trim().is_empty() {
-        "Arumanis".to_string()
+        "arumanis".to_string()
     } else {
         from_name
     };

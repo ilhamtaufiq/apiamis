@@ -763,7 +763,7 @@ async fn dump_database(
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     write!(
         out,
-        "-- Arumanis backup\n-- Database: {db_name}\nSET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n{SQL_MARKER}"
+        "-- arumanis backup\n-- Database: {db_name}\nSET FOREIGN_KEY_CHECKS=0;\nSET SQL_MODE='NO_AUTO_VALUE_ON_ZERO';\n{SQL_MARKER}"
     )?;
 
     for table_row in &tables {

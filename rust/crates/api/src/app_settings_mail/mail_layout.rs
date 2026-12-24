@@ -86,7 +86,7 @@ pub struct Brand {
 
 /// `MailLayoutService::branding()`.
 pub async fn brand(pool: &MySqlPool, app_url: &str, ctx: &WriteCtx<'_>) -> Result<Brand, ApiError> {
-    let app_name = get_setting_str(pool, "app_name", "Arumanis").await?;
+    let app_name = get_setting_str(pool, "app_name", "arumanis").await?;
     let logo_url = logo_url(pool, app_url).await?;
     let palette = brand_color::palette(pool, ctx).await?;
     let frontend_url = frontend_base(pool, app_url).await?;
