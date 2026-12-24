@@ -1041,6 +1041,11 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/buku-kontrak/konsolidasi",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/buku-kontrak/konversi",
         methods: &["POST"],
         name: None,
@@ -2645,6 +2650,13 @@ mod tests {
         assert!(ROUTES
             .iter()
             .any(|r| r.uri == "api/desa/{desa}/peta" && r.methods.contains(&"GET")));
+    }
+
+    #[test]
+    fn table_contains_buku_kontrak_konsolidasi_route() {
+        assert!(ROUTES
+            .iter()
+            .any(|r| r.uri == "api/buku-kontrak/konsolidasi" && r.methods.contains(&"GET")));
     }
 
     #[test]

@@ -1,19 +1,22 @@
-//! Buku kontrak: konversi dokumen non-PDF ke PDF untuk digabung di browser, dan
-//! simpan hasil gabungannya sebagai berkas pekerjaan. Hanya admin.
+//! Buku kontrak: daftar kontrak konsolidasi untuk picker, konversi dokumen
+//! non-PDF ke PDF untuk digabung di browser, dan simpan hasil gabungannya
+//! sebagai berkas pekerjaan. Hanya admin.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use axum::{
-    extract::{Multipart, State},
+    extract::{Multipart, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use shared::ApiError;
+use sqlx::Row;
 use tokio::sync::Semaphore;
 
 use crate::{berkas, media, notifications::require_admin, onlyoffice, require_auth, AppState};
@@ -105,6 +108,272 @@ async fn kompres_untuk_simpan(isi: Vec<u8>) -> Vec<u8> {
         "kompres buku kontrak selesai"
     );
     terpilih
+}
+
+/// Batas hasil daftar konsolidasi sekali muat. Picker mempersempit lewat
+/// pencarian; respons menyatakan `terpotong` bila totalnya melebihi batas.
+const BATAS_KONSOLIDASI: u64 = 50;
+const BATAS_KONSOLIDASI_MAKS: u64 = 100;
+
+/// Normalisasi teks seperti susun otomatis di frontend: huruf kecil, tanda
+/// baca jadi spasi, spasi diringkas.
+fn normalisasi_teks(teks: &str) -> String {
+    let mut hasil = String::with_capacity(teks.len());
+    let mut spasi_terakhir = true;
+    for c in teks.chars() {
+        if c.is_ascii_alphanumeric() {
+            hasil.push(c.to_ascii_lowercase());
+            spasi_terakhir = false;
+        } else if !spasi_terakhir {
+            hasil.push(' ');
+            spasi_terakhir = true;
+        }
+    }
+    hasil.trim_end().to_string()
+}
+
+/// Berkas ini berkas SPK, dengan aturan yang sama seperti kategori SPK pada
+/// susun otomatis buku kontrak di frontend: jenis dokumen persis `spk`, atau
+/// jenis/nama file mengandung `spk`/`surat perjanjian`. `SPMK` dan `SPPBJ`
+/// tidak mengandung `spk` sebagai rangkaian huruf, jadi tidak ikut terhitung.
+/// Fungsi ini cerminan aturan untuk test; query daftar memakai padanan SQL-nya
+/// (`SPK_COUNT_SQL`) supaya pengecekan tidak N+1 dari frontend.
+fn adalah_berkas_spk(jenis_dokumen: &str, nama_file: Option<&str>) -> bool {
+    let jenis = normalisasi_teks(jenis_dokumen);
+    if jenis == "spk" {
+        return true;
+    }
+    let teks = normalisasi_teks(&format!(
+        "{} {}",
+        jenis_dokumen,
+        nama_file.unwrap_or_default()
+    ));
+    teks.contains("spk") || teks.contains("surat perjanjian")
+}
+
+/// Jumlah berkas SPK satu kontrak `k`: berkas milik kontrak itu sendiri
+/// (`tbl_berkas.kontrak_id`, mirror satu sumber) maupun berkas pekerjaan
+/// anggotanya (pivot `kontrak_pekerjaan` dan pekerjaan utama
+/// `tbl_kontrak.id_pekerjaan`), sama seperti klausa berkas satu kontrak di
+/// modul berkas. Padanan SQL dari `adalah_berkas_spk`: nama file diambil dari
+/// media berkas (`name`/`file_name`), dan `surat perjanjian` dicocokkan
+/// dengan pemisah bukan alfanumerik apa pun (strip, garis bawah, dan
+/// sebagainya) seperti normalisasi frontend.
+const SPK_COUNT_SQL: &str = "(SELECT COUNT(*) FROM tbl_berkas b \
+     WHERE (b.kontrak_id = k.id \
+        OR b.pekerjaan_id IN (SELECT kp2.pekerjaan_id FROM kontrak_pekerjaan kp2 \
+                              WHERE kp2.kontrak_id = k.id) \
+        OR (k.id_pekerjaan IS NOT NULL AND k.id_pekerjaan <> 0 \
+            AND b.pekerjaan_id = k.id_pekerjaan)) \
+       AND (LOWER(b.jenis_dokumen) LIKE '%spk%' \
+        OR LOWER(b.jenis_dokumen) REGEXP 'surat[^a-z0-9]+perjanjian' \
+        OR EXISTS (SELECT 1 FROM media m \
+                   WHERE m.model_type = 'App\\\\Models\\\\Berkas' \
+                     AND m.model_id = b.id \
+                     AND m.collection_name = 'berkas/dokumen' \
+                     AND (LOWER(COALESCE(m.name, '')) LIKE '%spk%' \
+                       OR LOWER(COALESCE(m.file_name, '')) LIKE '%spk%' \
+                       OR LOWER(COALESCE(m.name, '')) REGEXP 'surat[^a-z0-9]+perjanjian' \
+                       OR LOWER(COALESCE(m.file_name, '')) REGEXP 'surat[^a-z0-9]+perjanjian'))))";
+
+/// Filter "hanya yang sudah ada berkas SPK": aktif secara default, mati hanya
+/// bila klien mengirim `hanya_spk=0`/`false`/`tidak`.
+fn parse_hanya_spk(nilai: Option<&str>) -> bool {
+    !matches!(
+        nilai.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "tidak")
+    )
+}
+
+/// Batas hasil dari query, dijepit ke rentang wajar.
+fn parse_limit(nilai: Option<&str>) -> u64 {
+    nilai
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 1)
+        .map(|v| v.min(BATAS_KONSOLIDASI_MAKS))
+        .unwrap_or(BATAS_KONSOLIDASI)
+}
+
+/// Tahun anggaran dari query: kosong/`0` berarti tanpa filter tahun (sama
+/// seperti daftar kontrak), selain itu harus tahun yang masuk akal.
+fn parse_tahun(nilai: Option<&str>) -> Result<Option<String>, ApiError> {
+    match nilai.map(str::trim).filter(|v| !v.is_empty() && *v != "0") {
+        None => Ok(None),
+        Some(v) => match v.parse::<i64>() {
+            Ok(tahun) if (2000..=2100).contains(&tahun) => Ok(Some(tahun.to_string())),
+            _ => Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Tahun anggaran tidak valid.",
+            )),
+        },
+    }
+}
+
+/// Escape karakter khusus LIKE pada kata pencarian pengguna.
+fn escape_like(term: &str) -> String {
+    term.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+/// Klausa WHERE daftar konsolidasi beserta bind-nya. Konsolidasi berarti
+/// kontrak memuat lebih dari satu pekerjaan pada pivot `kontrak_pekerjaan`,
+/// sama seperti `pekerjaans` pada detail kontrak. Filter tahun mengikuti
+/// daftar kontrak existing: lewat `tbl_kegiatan.tahun_anggaran` dari
+/// `k.id_kegiatan`. Pencarian mencakup nomor SPK, kode paket/RUP, nama paket
+/// pekerjaan anggota, dan nama penyedia.
+fn konsolidasi_clauses(
+    query: &HashMap<String, String>,
+) -> Result<(String, Vec<String>, bool, u64), ApiError> {
+    let mut clauses: Vec<String> =
+        vec!["(SELECT COUNT(*) FROM kontrak_pekerjaan kp WHERE kp.kontrak_id = k.id) > 1".into()];
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(tahun) = parse_tahun(query.get("tahun").map(String::as_str))? {
+        clauses.push(
+            "k.id_kegiatan IN (SELECT kg.id FROM tbl_kegiatan kg WHERE kg.tahun_anggaran = ?)"
+                .into(),
+        );
+        binds.push(tahun);
+    }
+    if let Some(term) = query
+        .get("search")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        let like = format!("%{}%", escape_like(term));
+        clauses.push(
+            "(k.spk LIKE ? OR k.kode_paket LIKE ? OR k.kode_rup LIKE ? \
+             OR k.id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp \
+                         JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+                         WHERE p.nama_paket LIKE ?) \
+             OR k.id_penyedia IN (SELECT py.id FROM tbl_penyedia py WHERE py.nama LIKE ?))"
+                .into(),
+        );
+        binds.extend([like.clone(), like.clone(), like.clone(), like.clone(), like]);
+    }
+    let hanya_spk = parse_hanya_spk(query.get("hanya_spk").map(String::as_str));
+    if hanya_spk {
+        clauses.push(format!("{SPK_COUNT_SQL} > 0"));
+    }
+    let limit = parse_limit(query.get("limit").map(String::as_str));
+    Ok((
+        format!(" WHERE {}", clauses.join(" AND ")),
+        binds,
+        hanya_spk,
+        limit,
+    ))
+}
+
+/// `GET /api/buku-kontrak/konsolidasi?tahun=&search=&hanya_spk=1&limit=`:
+/// kontrak konsolidasi (lebih dari satu paket anggota) untuk picker buku
+/// kontrak, beserta pekerjaan anggotanya dan jumlah berkas SPK-nya, dalam
+/// tiga query (total, daftar, anggota) — bukan satu query per kontrak.
+///
+/// Default hanya kontrak yang sudah ada berkas SPK yang ditampilkan
+/// (`hanya_spk` aktif); kirim `hanya_spk=0` untuk melihat semua konsolidasi,
+/// yang belum ada SPK ditandai `ada_berkas_spk=false`. Hasil dibatasi
+/// `limit` (default 50, maks 100); `meta.terpotong` menyatakan totalnya
+/// melebihi yang dikembalikan. Hanya admin, sama seperti endpoint buku
+/// kontrak lain. Data existing tidak diubah.
+pub async fn konsolidasi(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    require_admin(&state.pool, user.user_id).await?;
+
+    let (where_sql, binds, hanya_spk, limit) = konsolidasi_clauses(&query)?;
+
+    let count_sql = format!("SELECT COUNT(*) FROM tbl_kontrak k{where_sql}");
+    let total: i64 = {
+        let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        q.fetch_one(&state.pool).await.map_err(media::internal)?
+    };
+
+    let sql = format!(
+        "SELECT CAST(k.id AS SIGNED) AS id, k.kode_paket, k.kode_rup, k.spk, \
+                CAST(k.tgl_spk AS CHAR) AS tgl_spk, py.nama AS penyedia_nama, \
+                CAST((SELECT COUNT(*) FROM kontrak_pekerjaan kp \
+                      WHERE kp.kontrak_id = k.id) AS SIGNED) AS jumlah_paket, \
+                CAST({SPK_COUNT_SQL} AS SIGNED) AS jumlah_berkas_spk \
+         FROM tbl_kontrak k \
+         LEFT JOIN tbl_penyedia py ON py.id = k.id_penyedia{where_sql} \
+         ORDER BY jumlah_berkas_spk DESC, k.tgl_spk DESC, k.id DESC LIMIT ?"
+    );
+    let rows = {
+        let mut q = sqlx::query(&sql);
+        for b in &binds {
+            q = q.bind(b);
+        }
+        q.bind(limit)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(media::internal)?
+    };
+
+    let mut ids: Vec<i64> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        ids.push(r.try_get("id").map_err(media::internal)?);
+    }
+
+    // Pekerjaan anggota semua kontrak hasil dalam satu query.
+    let mut anggota: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+    if !ids.is_empty() {
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql_anggota = format!(
+            "SELECT CAST(kp.kontrak_id AS SIGNED) AS kontrak_id, \
+                    CAST(p.id AS SIGNED) AS id, p.nama_paket, p.kode_rekening \
+             FROM kontrak_pekerjaan kp \
+             JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+             WHERE kp.kontrak_id IN ({placeholders}) \
+             ORDER BY kp.kontrak_id, p.id"
+        );
+        let mut q = sqlx::query(&sql_anggota);
+        for id in &ids {
+            q = q.bind(id);
+        }
+        for r in q.fetch_all(&state.pool).await.map_err(media::internal)? {
+            let kontrak_id: i64 = r.try_get("kontrak_id").map_err(media::internal)?;
+            anggota.entry(kontrak_id).or_default().push(json!({
+                "id": r.try_get::<i64, _>("id").map_err(media::internal)?,
+                "nama_paket": r.try_get::<Option<String>, _>("nama_paket").map_err(media::internal)?,
+                "kode_rekening": r.try_get::<Option<String>, _>("kode_rekening").map_err(media::internal)?,
+            }));
+        }
+    }
+
+    let mut data: Vec<Value> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let id: i64 = r.try_get("id").map_err(media::internal)?;
+        let jumlah_berkas_spk: i64 = r.try_get("jumlah_berkas_spk").map_err(media::internal)?;
+        data.push(json!({
+            "id": id,
+            "kode_paket": r.try_get::<Option<String>, _>("kode_paket").map_err(media::internal)?,
+            "kode_rup": r.try_get::<Option<String>, _>("kode_rup").map_err(media::internal)?,
+            "spk": r.try_get::<Option<String>, _>("spk").map_err(media::internal)?,
+            "tgl_spk": r.try_get::<Option<String>, _>("tgl_spk").map_err(media::internal)?,
+            "penyedia_nama": r.try_get::<Option<String>, _>("penyedia_nama").map_err(media::internal)?,
+            "jumlah_paket": r.try_get::<i64, _>("jumlah_paket").map_err(media::internal)?,
+            "jumlah_berkas_spk": jumlah_berkas_spk,
+            "ada_berkas_spk": jumlah_berkas_spk > 0,
+            "pekerjaans": anggota.remove(&id).unwrap_or_default(),
+        }));
+    }
+
+    Ok(Json(json!({
+        "data": data,
+        "meta": {
+            "total": total,
+            "limit": limit,
+            "hanya_spk": hanya_spk,
+            "terpotong": total > data.len() as i64,
+        },
+    }))
+    .into_response())
 }
 
 /// `POST /api/buku-kontrak/konversi` (multipart `file`): kembalikan PDF.
@@ -270,6 +539,80 @@ mod tests {
         assert!(!adalah_pdf(b"PK\x03\x04 dokumen zip"));
         assert!(!adalah_pdf(b""));
         assert!(!adalah_pdf(b"%PDF"));
+    }
+
+    #[test]
+    fn berkas_spk_dikenali_seperti_susun_otomatis() {
+        assert!(adalah_berkas_spk("SPK", None));
+        assert!(adalah_berkas_spk("spk", Some("scan.pdf")));
+        assert!(adalah_berkas_spk("Lainnya", Some("SPK Paket A.pdf")));
+        assert!(adalah_berkas_spk(
+            "Surat Perjanjian",
+            Some("perjanjian.pdf")
+        ));
+        assert!(adalah_berkas_spk(
+            "Lainnya",
+            Some("Surat-Perjanjian_Kerja.pdf")
+        ));
+        // SPMK/SPPBJ bukan SPK dan tidak boleh ikut terhitung.
+        assert!(!adalah_berkas_spk("SPMK", Some("SPMK.pdf")));
+        assert!(!adalah_berkas_spk("SPPBJ", Some("sppbj.pdf")));
+        assert!(!adalah_berkas_spk("Penawaran", Some("penawaran.pdf")));
+        assert!(!adalah_berkas_spk("Buku Kontrak", Some("buku-kontrak.pdf")));
+    }
+
+    #[test]
+    fn filter_hanya_spk_aktif_secara_default() {
+        assert!(parse_hanya_spk(None));
+        assert!(parse_hanya_spk(Some("1")));
+        assert!(parse_hanya_spk(Some("true")));
+        assert!(!parse_hanya_spk(Some("0")));
+        assert!(!parse_hanya_spk(Some(" false ")));
+        assert!(!parse_hanya_spk(Some("tidak")));
+    }
+
+    #[test]
+    fn limit_dan_tahun_konsolidasi_divalidasi() {
+        assert_eq!(parse_limit(None), BATAS_KONSOLIDASI);
+        assert_eq!(parse_limit(Some("10")), 10);
+        assert_eq!(parse_limit(Some("9999")), BATAS_KONSOLIDASI_MAKS);
+        assert_eq!(parse_limit(Some("0")), BATAS_KONSOLIDASI);
+        assert_eq!(parse_limit(Some("abc")), BATAS_KONSOLIDASI);
+        assert_eq!(parse_tahun(None).unwrap(), None);
+        assert_eq!(parse_tahun(Some("0")).unwrap(), None);
+        assert_eq!(parse_tahun(Some("2026")).unwrap(), Some("2026".into()));
+        assert!(parse_tahun(Some("26")).is_err());
+        assert!(parse_tahun(Some("tahun")).is_err());
+    }
+
+    #[test]
+    fn klausa_konsolidasi_hanya_kontrak_multi_paket() {
+        let query: HashMap<String, String> = [
+            ("tahun".into(), "2026".into()),
+            ("search".into(), "paket_a".into()),
+        ]
+        .into_iter()
+        .collect();
+        let (where_sql, binds, hanya_spk, limit) = konsolidasi_clauses(&query).unwrap();
+        // Konsolidasi: lebih dari satu pekerjaan pada pivot.
+        assert!(where_sql.contains("kontrak_pekerjaan kp"), "{where_sql}");
+        assert!(where_sql.contains("> 1"), "{where_sql}");
+        // Tahun lewat kegiatan, sama seperti daftar kontrak existing.
+        assert!(where_sql.contains("tahun_anggaran = ?"), "{where_sql}");
+        // Default hanya yang sudah ada berkas SPK.
+        assert!(hanya_spk);
+        assert!(where_sql.contains("tbl_berkas b"), "{where_sql}");
+        assert_eq!(limit, BATAS_KONSOLIDASI);
+        // Garis bawah pada pencarian di-escape agar bukan wildcard LIKE.
+        assert!(binds.iter().any(|b| b == "%paket\\_a%"), "{binds:?}");
+        assert_eq!(binds[0], "2026");
+
+        let query: HashMap<String, String> =
+            [("hanya_spk".into(), "0".into())].into_iter().collect();
+        let (where_sql, binds, hanya_spk, _) = konsolidasi_clauses(&query).unwrap();
+        assert!(!hanya_spk);
+        assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
+        assert!(binds.is_empty());
     }
 
     #[test]

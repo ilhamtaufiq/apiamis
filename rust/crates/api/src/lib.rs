@@ -1175,6 +1175,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/nphd-data", get(nphd_data::index))
         .route(
+            "/api/buku-kontrak/konsolidasi",
+            get(buku_kontrak::konsolidasi),
+        )
+        .route(
             "/api/buku-kontrak/konversi",
             post(buku_kontrak::konversi).layer(DefaultBodyLimit::max(foto::BODY_LIMIT)),
         )
@@ -1686,6 +1690,13 @@ mod tests {
     /// post pekerjaan yang sudah ada.
     #[tokio::test]
     async fn checklist_gabungan_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute konsolidasi buku kontrak: router produksi harus
+    /// berhasil dibangun dengan rute GET baru di samping konversi/simpan.
+    #[tokio::test]
+    async fn buku_kontrak_konsolidasi_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 
