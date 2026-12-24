@@ -525,31 +525,57 @@ pub async fn export(
     }
 }
 
-/// `POST /api/kontrak/{id}/cover`: buat cover sesuai sub bidang, lalu simpan sebagai berkas `Cover Kontrak`
-/// di setiap pekerjaan kontrak. Respons berupa berkas .docx untuk diunduh.
-pub async fn store_cover(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    let user = require_auth(&state, &headers).await?;
-    let kontrak = find_kontrak(&state.pool, parse_id(&id)?).await?;
+/// Hasil generate cover satu kontrak beserta status simpan ke berkas pekerjaannya.
+struct CoverKontrakHasil {
+    nama: String,
+    bytes: Vec<u8>,
+    name: String,
+    pekerjaan_total: usize,
+    tersimpan: usize,
+    simpan_error: Option<String>,
+}
+
+/// Render cover satu kontrak lalu simpan sebagai berkas `Cover Kontrak` di setiap
+/// pekerjaan kontrak, menimpa cover lama per pekerjaan. Kegagalan render dikembalikan
+/// sebagai error beserta nama paket/kode kontrak untuk laporan; kegagalan simpan tidak
+/// menggagalkan render, melainkan dilaporkan lewat `simpan_error` dan jumlah `tersimpan`
+/// (termasuk tersimpan sebagian). Dipakai bersama cover per kontrak dan cover semua kontrak.
+async fn generate_dan_simpan_cover(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: u64,
+    kontrak: KontrakRow,
+    pekerjaan_ids: &[i64],
+) -> Result<CoverKontrakHasil, (String, ApiError)> {
     let kontrak_id = kontrak.id;
-    let pekerjaan_ids = pekerjaan_ids_kontrak(&state.pool, kontrak_id).await?;
-    let ctx = load_ctx(&state.pool, kontrak).await?;
-    let key = cover_key(&ctx.sub_bidang())?;
-    let (bytes, name) = render_docx(&state.pool, &ctx, key, &Overrides::default()).await?;
-    // Salinan di berkas pekerjaan hanya pelengkap. Bila folder storage tidak bisa ditulis,
-    // cover tetap diunduh dan kegagalannya dicatat di log. Status simpan dilaporkan lewat
-    // header supaya frontend bisa membedakan tersimpan penuh, sebagian, atau tidak sama sekali.
-    let (tersimpan, gagal) = if pekerjaan_ids.is_empty() {
-        (0, false)
+    let nama_cadangan = kontrak
+        .kode_paket
+        .clone()
+        .unwrap_or_else(|| format!("kontrak_{kontrak_id}"));
+    let ctx = load_ctx(&state.pool, kontrak)
+        .await
+        .map_err(|e| (nama_cadangan.clone(), e))?;
+    let nama = ctx
+        .pekerjaan
+        .as_ref()
+        .and_then(|p| p.nama_paket.clone())
+        .unwrap_or(nama_cadangan);
+    let key = cover_key(&ctx.sub_bidang()).map_err(|e| (nama.clone(), e))?;
+    let (bytes, name) = render_docx(&state.pool, &ctx, key, &Overrides::default())
+        .await
+        .map_err(|e| (nama.clone(), e))?;
+    // Salinan di berkas pekerjaan hanya pelengkap untuk unduhan per kontrak. Bila folder
+    // storage tidak bisa ditulis, cover tetap diunduh dan kegagalannya dicatat di log.
+    // Status simpan dilaporkan supaya pemanggil bisa membedakan tersimpan penuh,
+    // sebagian, atau tidak sama sekali.
+    let (tersimpan, simpan_error) = if pekerjaan_ids.is_empty() {
+        (0, None)
     } else {
         let (tersimpan, error) = berkas::simpan_cover_kontrak(
-            &state,
-            &headers,
-            user.user_id,
-            &pekerjaan_ids,
+            state,
+            headers,
+            user_id,
+            pekerjaan_ids,
             &name,
             bytes.clone(),
         )
@@ -562,13 +588,207 @@ pub async fn store_cover(
                 "cover kontrak tidak tersimpan penuh ke berkas pekerjaan"
             );
         }
-        (tersimpan, error.is_some())
+        (tersimpan, error.map(|e| e.message))
     };
-    let mut response = file_response(bytes, &name, DOCX_MIME);
-    for (nama, nilai) in cover_status_headers(tersimpan, gagal) {
+    Ok(CoverKontrakHasil {
+        nama,
+        bytes,
+        name,
+        pekerjaan_total: pekerjaan_ids.len(),
+        tersimpan,
+        simpan_error,
+    })
+}
+
+/// `POST /api/kontrak/{id}/cover`: buat cover sesuai sub bidang, lalu simpan sebagai berkas `Cover Kontrak`
+/// di setiap pekerjaan kontrak. Respons berupa berkas .docx untuk diunduh.
+pub async fn store_cover(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    let kontrak = find_kontrak(&state.pool, parse_id(&id)?).await?;
+    let pekerjaan_ids = pekerjaan_ids_kontrak(&state.pool, kontrak.id).await?;
+    let hasil = generate_dan_simpan_cover(&state, &headers, user.user_id, kontrak, &pekerjaan_ids)
+        .await
+        .map_err(|(_, e)| e)?;
+    let mut response = file_response(hasil.bytes, &hasil.name, DOCX_MIME);
+    for (nama, nilai) in cover_status_headers(hasil.tersimpan, hasil.simpan_error.is_some()) {
         response.headers_mut().insert(nama, nilai);
     }
     Ok(response)
+}
+
+/// Batas entri error yang dikembalikan ringkasan cover semua kontrak; sisanya dihitung
+/// di `errors_dipotong` supaya respons tidak membengkak pada tahun anggaran besar.
+const COVER_SEMUA_ERROR_MAKS: usize = 50;
+
+/// Agregasi hasil generate cover semua kontrak untuk respons ringkasan.
+#[derive(Default)]
+struct RingkasanCoverSemua {
+    total_kontrak: usize,
+    berhasil: usize,
+    sebagian: usize,
+    gagal: usize,
+    dilewati_tanpa_pekerjaan: usize,
+    total_pekerjaan_tersimpan: usize,
+    errors: Vec<Value>,
+    errors_total: usize,
+}
+
+impl RingkasanCoverSemua {
+    fn catat_error(&mut self, nama: &str, pesan: &str) {
+        self.errors_total += 1;
+        if self.errors.len() < COVER_SEMUA_ERROR_MAKS {
+            self.errors.push(json!({ "nama": nama, "pesan": pesan }));
+        }
+    }
+
+    fn catat_gagal(&mut self, nama: &str, pesan: &str) {
+        self.gagal += 1;
+        self.catat_error(nama, pesan);
+    }
+
+    fn catat_dilewati(&mut self) {
+        self.dilewati_tanpa_pekerjaan += 1;
+    }
+
+    /// Klasifikasi satu kontrak yang cover-nya berhasil dirender: tersimpan penuh ke
+    /// semua pekerjaan = berhasil; tersimpan sebagian = sebagian; tidak ada yang
+    /// tersimpan padahal ada pekerjaan = gagal.
+    fn catat_hasil(&mut self, hasil: &CoverKontrakHasil) {
+        self.total_pekerjaan_tersimpan += hasil.tersimpan;
+        if hasil.simpan_error.is_none() && hasil.tersimpan == hasil.pekerjaan_total {
+            self.berhasil += 1;
+        } else if hasil.tersimpan > 0 {
+            self.sebagian += 1;
+            let pesan = hasil
+                .simpan_error
+                .as_deref()
+                .unwrap_or("Cover hanya tersimpan ke sebagian pekerjaan kontrak.");
+            self.catat_error(&hasil.nama, pesan);
+        } else {
+            let pesan = hasil
+                .simpan_error
+                .as_deref()
+                .unwrap_or("Cover tidak tersimpan ke berkas pekerjaan.");
+            self.catat_gagal(&hasil.nama, pesan);
+        }
+    }
+
+    fn to_json(&self, tahun: Option<i64>) -> Value {
+        json!({
+            "tahun": tahun,
+            "total_kontrak": self.total_kontrak,
+            "berhasil": self.berhasil,
+            "sebagian": self.sebagian,
+            "gagal": self.gagal,
+            "dilewati_tanpa_pekerjaan": self.dilewati_tanpa_pekerjaan,
+            "total_pekerjaan_tersimpan": self.total_pekerjaan_tersimpan,
+            "errors": self.errors,
+            "errors_dipotong": self.errors_total - self.errors.len(),
+        })
+    }
+}
+
+/// Parameter `tahun` opsional pada ekspor cover: kosong berarti semua tahun anggaran,
+/// terisi harus 2000-2100.
+fn parse_tahun_cover(query: &HashMap<String, String>) -> Result<Option<i64>, ApiError> {
+    match query
+        .get("tahun")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        None => Ok(None),
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(t) if (2000..=2100).contains(&t) => Ok(Some(t)),
+            _ => {
+                let mut errors = BTreeMap::new();
+                errors.insert(
+                    "tahun".to_string(),
+                    vec!["The tahun field must be between 2000 and 2100.".to_string()],
+                );
+                Err(ApiError::validation(
+                    "The tahun field must be between 2000 and 2100.",
+                    errors,
+                ))
+            }
+        },
+    }
+}
+
+/// Id semua kontrak, dibatasi tahun anggaran kegiatan bila `tahun` terisi.
+async fn kontrak_ids_tahun(pool: &MySqlPool, tahun: Option<i64>) -> Result<Vec<i64>, ApiError> {
+    match tahun {
+        Some(t) => sqlx::query_scalar(
+            "SELECT CAST(id AS SIGNED) FROM tbl_kontrak \
+             WHERE id_kegiatan IN (SELECT id FROM tbl_kegiatan WHERE tahun_anggaran = ?) ORDER BY id",
+        )
+        .bind(t)
+        .fetch_all(pool)
+        .await
+        .map_err(internal),
+        None => sqlx::query_scalar("SELECT CAST(id AS SIGNED) FROM tbl_kontrak ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .map_err(internal),
+    }
+}
+
+/// `POST /api/kontrak/cover/semua?tahun=`: generate cover semua kontrak tahun anggaran
+/// tersebut (semua tahun bila kosong) dan simpan ke berkas setiap pekerjaan kontrak,
+/// menimpa cover lama. Tanpa unduhan; respons ringkasan JSON. Kegagalan satu kontrak
+/// tidak menghentikan kontrak lain, kontrak tanpa pekerjaan dilewati.
+pub async fn store_cover_semua(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    let tahun = parse_tahun_cover(&query)?;
+    let ids = kontrak_ids_tahun(&state.pool, tahun).await?;
+
+    let mut ringkasan = RingkasanCoverSemua {
+        total_kontrak: ids.len(),
+        ..Default::default()
+    };
+    for id in ids {
+        let kontrak = match kontrak::find_row(&state.pool, id).await {
+            Ok(Some(kontrak)) => kontrak,
+            Ok(None) => {
+                ringkasan.catat_gagal(&format!("kontrak_{id}"), "Kontrak tidak ditemukan.");
+                continue;
+            }
+            Err(e) => {
+                ringkasan.catat_gagal(&format!("kontrak_{id}"), &e.to_string());
+                continue;
+            }
+        };
+        let nama_cadangan = kontrak
+            .kode_paket
+            .clone()
+            .unwrap_or_else(|| format!("kontrak_{id}"));
+        let pekerjaan_ids = match pekerjaan_ids_kontrak(&state.pool, id).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                ringkasan.catat_gagal(&nama_cadangan, &e.message);
+                continue;
+            }
+        };
+        if pekerjaan_ids.is_empty() {
+            ringkasan.catat_dilewati();
+            continue;
+        }
+        match generate_dan_simpan_cover(&state, &headers, user.user_id, kontrak, &pekerjaan_ids)
+            .await
+        {
+            Ok(hasil) => ringkasan.catat_hasil(&hasil),
+            Err((nama, e)) => ringkasan.catat_gagal(&nama, &e.message),
+        }
+    }
+
+    Ok(Json(json!({ "data": ringkasan.to_json(tahun) })).into_response())
 }
 
 /// Header status simpan cover ke berkas pekerjaan pada respons unduhan cover.
@@ -623,42 +843,8 @@ pub async fn export_all_covers(
 ) -> Result<Response, ApiError> {
     require_auth(&state, &headers).await?;
     let pool = &state.pool;
-    let tahun: Option<i64> = match query
-        .get("tahun")
-        .map(|v| v.trim())
-        .filter(|v| !v.is_empty())
-    {
-        None => None,
-        Some(raw) => match raw.parse::<i64>() {
-            Ok(t) if (2000..=2100).contains(&t) => Some(t),
-            _ => {
-                let mut errors = BTreeMap::new();
-                errors.insert(
-                    "tahun".to_string(),
-                    vec!["The tahun field must be between 2000 and 2100.".to_string()],
-                );
-                return Err(ApiError::validation(
-                    "The tahun field must be between 2000 and 2100.",
-                    errors,
-                ));
-            }
-        },
-    };
-
-    let ids: Vec<i64> = match tahun {
-        Some(t) => sqlx::query_scalar(
-            "SELECT CAST(id AS SIGNED) FROM tbl_kontrak \
-             WHERE id_kegiatan IN (SELECT id FROM tbl_kegiatan WHERE tahun_anggaran = ?) ORDER BY id",
-        )
-        .bind(t)
-        .fetch_all(pool)
-        .await
-        .map_err(internal)?,
-        None => sqlx::query_scalar("SELECT CAST(id AS SIGNED) FROM tbl_kontrak ORDER BY id")
-            .fetch_all(pool)
-            .await
-            .map_err(internal)?,
-    };
+    let tahun = parse_tahun_cover(&query)?;
+    let ids = kontrak_ids_tahun(pool, tahun).await?;
     if ids.is_empty() {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -1166,6 +1352,67 @@ mod tests {
         let kosong = cover_status_headers(0, false);
         assert_eq!(kosong.len(), 1);
         assert_eq!(kosong[0].1.to_str().unwrap(), "0");
+    }
+
+    fn hasil_cover(tersimpan: usize, total: usize, error: Option<&str>) -> CoverKontrakHasil {
+        CoverKontrakHasil {
+            nama: "Paket Contoh".to_string(),
+            bytes: Vec::new(),
+            name: "cover.docx".to_string(),
+            pekerjaan_total: total,
+            tersimpan,
+            simpan_error: error.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn ringkasan_cover_semua_mengklasifikasi_hasil() {
+        let mut r = RingkasanCoverSemua {
+            total_kontrak: 5,
+            ..Default::default()
+        };
+        r.catat_hasil(&hasil_cover(2, 2, None));
+        r.catat_hasil(&hasil_cover(1, 3, Some("storage penuh")));
+        r.catat_hasil(&hasil_cover(0, 1, Some("storage tidak bisa ditulis")));
+        r.catat_gagal("Paket Tanpa Sub Bidang", "Template cover belum tersedia.");
+        r.catat_dilewati();
+
+        assert_eq!(r.berhasil, 1);
+        assert_eq!(r.sebagian, 1);
+        assert_eq!(r.gagal, 2);
+        assert_eq!(r.dilewati_tanpa_pekerjaan, 1);
+        assert_eq!(r.total_pekerjaan_tersimpan, 3);
+        assert_eq!(r.errors.len(), 3);
+
+        let json = r.to_json(Some(2026));
+        assert_eq!(json["tahun"], 2026);
+        assert_eq!(json["total_kontrak"], 5);
+        assert_eq!(json["errors_dipotong"], 0);
+        assert_eq!(json["errors"][0]["nama"], "Paket Contoh");
+    }
+
+    #[test]
+    fn ringkasan_cover_semua_membatasi_entri_error() {
+        let mut r = RingkasanCoverSemua::default();
+        for i in 0..(COVER_SEMUA_ERROR_MAKS + 5) {
+            r.catat_gagal(&format!("Paket {i}"), "gagal");
+        }
+        assert_eq!(r.gagal, COVER_SEMUA_ERROR_MAKS + 5);
+        assert_eq!(r.errors.len(), COVER_SEMUA_ERROR_MAKS);
+        assert_eq!(r.to_json(None)["errors_dipotong"], 5);
+        assert_eq!(r.to_json(None)["tahun"], Value::Null);
+    }
+
+    #[test]
+    fn parse_tahun_cover_memvalidasi_rentang() {
+        let kosong = HashMap::new();
+        assert_eq!(parse_tahun_cover(&kosong).unwrap(), None);
+        let terisi = HashMap::from([("tahun".to_string(), " 2026 ".to_string())]);
+        assert_eq!(parse_tahun_cover(&terisi).unwrap(), Some(2026));
+        let di_luar = HashMap::from([("tahun".to_string(), "1999".to_string())]);
+        assert!(parse_tahun_cover(&di_luar).is_err());
+        let bukan_angka = HashMap::from([("tahun".to_string(), "abc".to_string())]);
+        assert!(parse_tahun_cover(&bukan_angka).is_err());
     }
 
     #[test]

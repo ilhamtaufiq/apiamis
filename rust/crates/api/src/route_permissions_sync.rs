@@ -1001,6 +1001,11 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/kontrak/cover/semua",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/kontrak/pekerjaan/{pekerjaanId}",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2635,6 +2640,13 @@ mod tests {
         assert!(ROUTES
             .iter()
             .any(|r| r.uri == "api/desa/{desa}/peta" && r.methods.contains(&"GET")));
+    }
+
+    #[test]
+    fn table_contains_cover_semua_route() {
+        assert!(ROUTES
+            .iter()
+            .any(|r| r.uri == "api/kontrak/cover/semua" && r.methods.contains(&"POST")));
     }
 
     #[test]

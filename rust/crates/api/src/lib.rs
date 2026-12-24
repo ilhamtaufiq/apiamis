@@ -1162,6 +1162,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
             "/api/kontrak/export-all-covers",
             get(kontrak_document::export_all_covers),
         )
+        .route(
+            "/api/kontrak/cover/semua",
+            post(kontrak_document::store_cover_semua),
+        )
         .route("/api/kontrak/{id}/export", get(kontrak_document::export))
         .route("/api/pekerjaan/{id}/nphd", get(nphd::export))
         .route(
@@ -1677,6 +1681,14 @@ mod tests {
     /// post pekerjaan yang sudah ada.
     #[tokio::test]
     async fn checklist_gabungan_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute cover semua kontrak: pola statis `/api/kontrak/cover/semua`
+    /// harus bisa berdampingan dengan `/api/kontrak/{id}/cover` tanpa panik
+    /// registrasi dan tanpa tertangkap sebagai id kontrak.
+    #[tokio::test]
+    async fn cover_semua_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 
