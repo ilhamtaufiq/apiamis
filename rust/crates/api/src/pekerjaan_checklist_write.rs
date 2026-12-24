@@ -541,16 +541,42 @@ pub async fn export_post_excel(
 
 // ── Laporan gabungan checklist + post pekerjaan ─────────────────────────────
 
-/// Keterangan yang menyertai laporan gabungan (Excel dan PDF).
+/// Keterangan yang menyertai laporan gabungan Excel.
 pub(crate) const KETERANGAN_GABUNGAN: &str =
     "Kolom Post Pekerjaan hanya berlaku untuk pekerjaan yang sudah berkontrak; \
      pekerjaan yang belum berkontrak ditandai strip dan persen totalnya dihitung dari checklist pekerjaan saja.";
+
+/// Keterangan yang menyertai laporan gabungan PDF. Berbeda dari Excel: PDF hanya
+/// memuat paket berkontrak yang tidak batal, tanpa ringkasan persen dan tanpa
+/// kolom pembaruan terakhir, diganti kolom Keterangan Lengkap.
+pub(crate) const KETERANGAN_GABUNGAN_PDF: &str =
+    "Hanya paket berkontrak yang tidak batal yang ditampilkan. Keterangan Lengkap \
+     bernilai Ya bila semua item checklist pekerjaan dan post pekerjaan sudah Ya.";
+
+/// Catatan tercetak di bawah tabel PDF gabungan, sebelum footer disclaimer.
+pub(crate) const CATATAN_UJI_KUALITAS_PDF: &str =
+    "Catatan: Untuk sub bidang Sanitasi, uji kualitas air tidak diperlukan. \
+     Untuk sub bidang Air Minum, periksa kembali RAB terkait uji kualitas air.";
+
+/// Item uji kualitas air. Nama item checklist diatur di database
+/// (`tbl_checklist_items.name`), jadi dikenali dari namanya: mengandung
+/// "uji" dan "kualitas" (misalnya "Uji Kualitas" atau "Uji Kualitas Air"),
+/// di konteks checklist pekerjaan maupun post pekerjaan.
+fn item_uji_kualitas(nama: &str) -> bool {
+    let lower = nama.to_lowercase();
+    lower.contains("uji") && lower.contains("kualitas")
+}
 
 /// Satu baris mentah laporan gabungan, sebelum persen dihitung.
 pub(crate) struct BarisGabunganMentah {
     pub nama_paket: String,
     pub kegiatan: String,
     pub berkontrak: bool,
+    /// Paket batal: `tbl_pekerjaan.status = 'canceled'` (status NULL dihitung aktif,
+    /// sama dengan filter `active` pada daftar pekerjaan).
+    pub batal: bool,
+    /// `tbl_kegiatan.sub_bidang` kegiatan paket, misalnya "Air Minum" atau "Sanitasi".
+    pub sub_bidang: Option<String>,
     pub checklist: Vec<SelChecklist>,
     pub post: Vec<SelChecklist>,
     pub tanggal_update: String,
@@ -561,6 +587,14 @@ pub(crate) struct BarisGabunganMentah {
 pub(crate) struct BarisGabungan {
     pub nama_paket: String,
     pub kegiatan: String,
+    pub berkontrak: bool,
+    pub batal: bool,
+    /// Sub bidang Sanitasi: item uji kualitas air tidak diperlukan, jadi
+    /// dikecualikan dari Keterangan Lengkap dan selnya "Tidak perlu" di PDF.
+    pub sanitasi: bool,
+    /// Semua item checklist dan post sudah Ya. Hanya dipakai kolom
+    /// Keterangan Lengkap pada PDF; Excel tetap memakai persen.
+    pub lengkap: bool,
     pub sel_checklist: Vec<String>,
     pub sel_post: Vec<String>,
     pub persen_checklist: Option<f64>,
@@ -607,14 +641,40 @@ impl TabelGabungan {
         .collect()
     }
 
-    /// Baris teks untuk PDF: persen satu desimal dengan koma, strip bila tidak berlaku.
+    /// Judul kolom PDF: tanpa Ringkasan dan Pembaruan Terakhir, ditutup kolom
+    /// Keterangan Lengkap. Judul Excel (`headings`) tidak berubah.
+    pub(crate) fn pdf_headings(&self) -> Vec<String> {
+        let mut headings: Vec<String> =
+            vec!["No".into(), "Nama Paket".into(), "Sub Kegiatan".into()];
+        headings.extend(self.item_checklist.iter().cloned());
+        headings.extend(self.item_post.iter().cloned());
+        headings.push("Keterangan Lengkap".into());
+        headings
+    }
+
+    /// Kelompok kolom header dua baris untuk PDF.
+    pub(crate) fn pdf_groups(&self) -> Vec<(String, usize, usize)> {
+        let n_check = self.item_checklist.len();
+        let n_post = self.item_post.len();
+        vec![
+            (String::new(), 0, 3),
+            ("Checklist Pekerjaan".into(), 3, n_check),
+            ("Post Pekerjaan".into(), 3 + n_check, n_post),
+            (String::new(), 3 + n_check + n_post, 1),
+        ]
+        .into_iter()
+        .filter(|(_, _, span)| *span > 0)
+        .collect()
+    }
+
+    /// Baris teks untuk PDF: hanya paket berkontrak yang tidak batal, ditutup
+    /// Keterangan Lengkap Ya/Tidak. Penomoran mengikuti baris yang tampil.
+    /// Excel memakai `rows` apa adanya, jadi baris batal dan belum berkontrak
+    /// tetap tampil di Excel seperti sebelumnya.
     pub(crate) fn pdf_rows(&self) -> Vec<Vec<String>> {
-        let persen = |p: Option<f64>| match p {
-            Some(p) => format!("{:.1}%", p * 100.0).replace('.', ","),
-            None => "-".into(),
-        };
         self.rows
             .iter()
+            .filter(|r| r.berkontrak && !r.batal)
             .enumerate()
             .map(|(i, r)| {
                 let mut row = vec![
@@ -622,13 +682,24 @@ impl TabelGabungan {
                     r.nama_paket.clone(),
                     r.kegiatan.clone(),
                 ];
-                row.extend(r.sel_checklist.iter().cloned());
-                row.extend(r.sel_post.iter().cloned());
-                row.push(persen(r.persen_checklist));
-                row.push(persen(r.persen_post));
-                row.push(persen(r.persen_total));
-                row.push(r.tanggal_update.clone());
-                row.push(r.diubah_oleh.clone());
+                // Khusus PDF: sel uji kualitas air paket sanitasi ditandai
+                // tidak perlu. Sel Excel (`sel_checklist`/`sel_post`) utuh.
+                let sel = |items: &[String], cells: &[String]| {
+                    items
+                        .iter()
+                        .zip(cells)
+                        .map(|(nama, teks)| {
+                            if r.sanitasi && item_uji_kualitas(nama) {
+                                "Tidak perlu".to_string()
+                            } else {
+                                teks.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                };
+                row.extend(sel(&self.item_checklist, &r.sel_checklist));
+                row.extend(sel(&self.item_post, &r.sel_post));
+                row.push(if r.lengkap { "Ya" } else { "Tidak" }.into());
                 row
             })
             .collect()
@@ -651,6 +722,28 @@ pub(crate) fn susun_tabel_gabungan(
         .map(|m| {
             let check_tercentang = m.checklist.iter().filter(|s| s.tercentang).count();
             let persen_checklist = persen(check_tercentang, m.checklist.len());
+            // Sub bidang dari kegiatan: "Sanitasi" berarti uji kualitas air
+            // tidak diperlukan. Air Minum tidak ada pengecualian otomatis.
+            let sanitasi = m
+                .sub_bidang
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("sanitasi"));
+            let dikecualikan = |nama: &String| sanitasi && item_uji_kualitas(nama);
+            // Lengkap hanya bila ada item yang berlaku dan semuanya
+            // tercentang, di kedua konteks. Paket belum berkontrak tidak
+            // pernah lengkap karena item post-nya belum berlaku.
+            let ada_item_berlaku = item_checklist.iter().any(|n| !dikecualikan(n))
+                || item_post.iter().any(|n| !dikecualikan(n));
+            let lengkap = m.berkontrak
+                && ada_item_berlaku
+                && m.checklist
+                    .iter()
+                    .zip(item_checklist.iter())
+                    .all(|(s, nama)| dikecualikan(nama) || s.tercentang)
+                && m.post
+                    .iter()
+                    .zip(item_post.iter())
+                    .all(|(s, nama)| dikecualikan(nama) || s.tercentang);
             let (sel_post, persen_post, persen_total) = if m.berkontrak {
                 let post_tercentang = m.post.iter().filter(|s| s.tercentang).count();
                 (
@@ -671,6 +764,10 @@ pub(crate) fn susun_tabel_gabungan(
             BarisGabungan {
                 nama_paket: m.nama_paket,
                 kegiatan: m.kegiatan,
+                berkontrak: m.berkontrak,
+                batal: m.batal,
+                sanitasi,
+                lengkap,
                 sel_checklist: m.checklist.into_iter().map(|s| s.teks).collect(),
                 sel_post,
                 persen_checklist,
@@ -703,7 +800,7 @@ pub(crate) async fn tabel_gabungan(
 
     let filter = PekerjaanFilter::from_query(query);
     let mut qb = QueryBuilder::<MySql>::new(
-        "SELECT p.id, p.nama_paket, k.nama_sub_kegiatan, \
+        "SELECT p.id, p.nama_paket, p.status, k.nama_sub_kegiatan, k.sub_bidang, \
          EXISTS (SELECT 1 FROM kontrak_pekerjaan kp WHERE kp.pekerjaan_id = p.id) AS berkontrak \
          FROM tbl_pekerjaan p LEFT JOIN tbl_kegiatan k ON k.id = p.kegiatan_id WHERE 1=1",
     );
@@ -735,6 +832,15 @@ pub(crate) async fn tabel_gabungan(
                 .map_err(internal)?
                 .unwrap_or_else(|| "-".into()),
             berkontrak: r.try_get::<bool, _>("berkontrak").map_err(internal)?,
+            // Paket batal: status 'canceled'; NULL dihitung aktif.
+            batal: r
+                .try_get::<Option<String>, _>("status")
+                .map_err(internal)?
+                .as_deref()
+                == Some("canceled"),
+            sub_bidang: r
+                .try_get::<Option<String>, _>("sub_bidang")
+                .map_err(internal)?,
             checklist: sel_checklist(pool, &checks, &item_checklist).await?,
             post: sel_checklist(pool, &checks, &item_post).await?,
             tanggal_update,
@@ -891,6 +997,37 @@ mod tests {
         }
     }
 
+    fn mentah(
+        nama_paket: &str,
+        berkontrak: bool,
+        batal: bool,
+        checklist: Vec<bool>,
+        post: Vec<bool>,
+    ) -> BarisGabunganMentah {
+        mentah_sub_bidang(nama_paket, berkontrak, batal, "Air Minum", checklist, post)
+    }
+
+    fn mentah_sub_bidang(
+        nama_paket: &str,
+        berkontrak: bool,
+        batal: bool,
+        sub_bidang: &str,
+        checklist: Vec<bool>,
+        post: Vec<bool>,
+    ) -> BarisGabunganMentah {
+        BarisGabunganMentah {
+            nama_paket: nama_paket.into(),
+            kegiatan: "Kegiatan A".into(),
+            berkontrak,
+            batal,
+            sub_bidang: Some(sub_bidang.into()),
+            checklist: checklist.into_iter().map(sel).collect(),
+            post: post.into_iter().map(sel).collect(),
+            tanggal_update: "01/02/2026 10:00".into(),
+            diubah_oleh: "Budi".into(),
+        }
+    }
+
     fn contoh() -> TabelGabungan {
         susun_tabel_gabungan(
             vec!["SPK".into(), "BAST".into()],
@@ -900,6 +1037,8 @@ mod tests {
                     nama_paket: "Paket berkontrak".into(),
                     kegiatan: "Kegiatan A".into(),
                     berkontrak: true,
+                    batal: false,
+                    sub_bidang: Some("Air Minum".into()),
                     checklist: vec![sel(true), sel(true)],
                     post: vec![sel(true), sel(false)],
                     tanggal_update: "01/02/2026 10:00".into(),
@@ -909,6 +1048,8 @@ mod tests {
                     nama_paket: "Paket belum berkontrak".into(),
                     kegiatan: "Kegiatan A".into(),
                     berkontrak: false,
+                    batal: false,
+                    sub_bidang: Some("Air Minum".into()),
                     checklist: vec![sel(true), sel(false)],
                     post: vec![sel(false), sel(false)],
                     tanggal_update: "-".into(),
@@ -943,6 +1084,8 @@ mod tests {
                 nama_paket: "Paket".into(),
                 kegiatan: "-".into(),
                 berkontrak: true,
+                batal: false,
+                sub_bidang: Some("Air Minum".into()),
                 checklist: vec![],
                 post: vec![],
                 tanggal_update: "-".into(),
@@ -997,11 +1140,138 @@ mod tests {
                 ("Pembaruan Terakhir".to_string(), 10, 2),
             ]
         );
+    }
+
+    #[test]
+    fn gabungan_pdf_tanpa_ringkasan_dan_pembaruan_terakhir() {
+        let t = susun_tabel_gabungan(
+            vec!["SPK".into(), "BAST".into()],
+            vec!["Serah Terima".into(), "Pemeliharaan".into()],
+            vec![
+                // Berkontrak aktif, semua item Ya: tampil, Lengkap Ya.
+                mentah(
+                    "Paket lengkap",
+                    true,
+                    false,
+                    vec![true, true],
+                    vec![true, true],
+                ),
+                // Berkontrak aktif, satu item post belum: tampil, Lengkap Tidak.
+                mentah(
+                    "Paket belum lengkap",
+                    true,
+                    false,
+                    vec![true, true],
+                    vec![true, false],
+                ),
+                // Berkontrak tetapi batal: tidak tampil di PDF.
+                mentah(
+                    "Paket batal",
+                    true,
+                    true,
+                    vec![true, true],
+                    vec![true, true],
+                ),
+                // Belum berkontrak: tidak tampil di PDF.
+                mentah(
+                    "Paket belum berkontrak",
+                    false,
+                    false,
+                    vec![true, true],
+                    vec![false, false],
+                ),
+            ],
+        );
+
+        assert_eq!(
+            t.pdf_headings(),
+            vec![
+                "No",
+                "Nama Paket",
+                "Sub Kegiatan",
+                "SPK",
+                "BAST",
+                "Serah Terima",
+                "Pemeliharaan",
+                "Keterangan Lengkap",
+            ]
+        );
+        assert_eq!(
+            t.pdf_groups(),
+            vec![
+                (String::new(), 0, 3),
+                ("Checklist Pekerjaan".to_string(), 3, 2),
+                ("Post Pekerjaan".to_string(), 5, 2),
+                (String::new(), 7, 1),
+            ]
+        );
+
         let pdf = t.pdf_rows();
-        assert_eq!(pdf[0][7], "100,0%");
-        assert_eq!(pdf[0][8], "50,0%");
-        assert_eq!(pdf[1][8], "-");
-        assert_eq!(pdf[1][9], "50,0%");
+        assert_eq!(pdf.len(), 2, "batal dan belum berkontrak harus keluar");
+        assert_eq!(pdf[0][0], "1");
+        assert_eq!(pdf[0][1], "Paket lengkap");
+        assert_eq!(pdf[0][7], "Ya");
+        assert_eq!(pdf[1][0], "2");
+        assert_eq!(pdf[1][1], "Paket belum lengkap");
+        assert_eq!(pdf[1][7], "Tidak");
+        assert!(
+            pdf.iter().all(|r| r.len() == 8),
+            "tidak ada kolom persen atau pembaruan terakhir di PDF"
+        );
+
+        // Excel tidak berubah: semua baris tetap ada, judul dan kelompok
+        // Ringkasan serta Pembaruan Terakhir tetap seperti sebelumnya.
+        assert_eq!(t.rows.len(), 4);
+        assert_eq!(t.rows[2].nama_paket, "Paket batal");
+        assert_eq!(t.rows[3].nama_paket, "Paket belum berkontrak");
+        assert_eq!(t.rows[3].sel_post, vec!["-".to_string(), "-".to_string()]);
+        assert!(t.headings().iter().any(|h| h == "% Total"));
+        assert!(t.headings().iter().any(|h| h == "Tanggal Update Terakhir"));
+        assert!(t.groups().iter().any(|(g, _, _)| g == "Ringkasan"));
+        assert!(t.groups().iter().any(|(g, _, _)| g == "Pembaruan Terakhir"));
+        let bytes = excel_bytes_gabungan(&t).expect("excel gabungan");
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+    }
+
+    #[test]
+    fn gabungan_pdf_uji_kualitas_sanitasi_dikecualikan_air_minum_tidak() {
+        let t = susun_tabel_gabungan(
+            vec!["SPK".into()],
+            vec!["Serah Terima".into(), "UJI KUALITAS AIR".into()],
+            vec![
+                // Sanitasi: semua item lain Ya, uji kualitas Tidak.
+                mentah_sub_bidang(
+                    "Paket sanitasi",
+                    true,
+                    false,
+                    "Sanitasi",
+                    vec![true],
+                    vec![true, false],
+                ),
+                // Air Minum: uji kualitas Tidak tetap membuat belum lengkap.
+                mentah_sub_bidang(
+                    "Paket air minum",
+                    true,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![true, false],
+                ),
+            ],
+        );
+
+        let pdf = t.pdf_rows();
+        assert_eq!(pdf.len(), 2);
+        // Sel uji kualitas sanitasi ditandai tidak perlu, Lengkap Ya.
+        assert_eq!(pdf[0][5], "Tidak perlu");
+        assert_eq!(pdf[0][6], "Ya");
+        // Air minum apa adanya, Lengkap Tidak.
+        assert_eq!(pdf[1][5], "Tidak");
+        assert_eq!(pdf[1][6], "Tidak");
+
+        // Excel tidak berubah: sel uji kualitas sanitasi tetap "Tidak".
+        assert_eq!(t.rows[0].sel_post[1], "Tidak");
+        assert_eq!(t.rows[1].sel_post[1], "Tidak");
     }
 
     #[test]
@@ -1015,23 +1285,80 @@ mod tests {
     #[test]
     #[ignore]
     fn contoh_file_gabungan() {
-        let t = contoh();
+        // Data contoh saja untuk pemeriksaan visual PDF dan Excel.
+        let t = susun_tabel_gabungan(
+            vec![
+                "Dokumen Persiapan".into(),
+                "SPK".into(),
+                "Berita Acara".into(),
+            ],
+            // Nama item kapital semua dari data contoh: tampil Title Case di PDF.
+            vec![
+                "SERAH TERIMA".into(),
+                "UJI KUALITAS AIR".into(),
+                "Pemeliharaan".into(),
+            ],
+            vec![
+                mentah(
+                    "PAKET CONTOH LENGKAP",
+                    true,
+                    false,
+                    vec![true, true, true],
+                    vec![true, true, true],
+                ),
+                mentah(
+                    "Paket Contoh Belum Lengkap",
+                    true,
+                    false,
+                    vec![true, true, false],
+                    vec![true, false, false],
+                ),
+                // Sanitasi: uji kualitas tidak perlu, tetap Lengkap Ya.
+                mentah_sub_bidang(
+                    "Paket Contoh Sanitasi",
+                    true,
+                    false,
+                    "Sanitasi",
+                    vec![true, true, true],
+                    vec![true, false, true],
+                ),
+                mentah(
+                    "Paket Contoh Batal",
+                    true,
+                    true,
+                    vec![true, true, true],
+                    vec![true, true, true],
+                ),
+                mentah(
+                    "Paket Contoh Belum Berkontrak",
+                    false,
+                    false,
+                    vec![true, false, false],
+                    vec![false, false, false],
+                ),
+            ],
+        );
         std::fs::write(
             "/tmp/checklist-gabungan-contoh.xlsx",
             excel_bytes_gabungan(&t).expect("excel contoh"),
         )
         .expect("tulis xlsx contoh");
         let pdf_table = ChecklistTable {
-            headings: t.headings(),
+            headings: t.pdf_headings(),
             rows: t.pdf_rows(),
-            groups: Some(t.groups()),
+            groups: Some(t.pdf_groups()),
         };
         std::fs::write(
             "/tmp/checklist-gabungan-contoh.pdf",
-            crate::pekerjaan_checklist_pdf::render(
+            crate::pekerjaan_checklist_pdf::render_dengan_catatan(
                 "Checklist Pekerjaan",
-                KETERANGAN_GABUNGAN,
+                &format!(
+                    "Tahun anggaran: 2026 · Diekspor: 24/12/2026 22:42 · Total baris: {} · {}",
+                    pdf_table.rows.len(),
+                    KETERANGAN_GABUNGAN_PDF
+                ),
                 &pdf_table,
+                Some(CATATAN_UJI_KUALITAS_PDF),
             ),
         )
         .expect("tulis pdf contoh");
