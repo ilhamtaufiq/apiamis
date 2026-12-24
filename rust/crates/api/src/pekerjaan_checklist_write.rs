@@ -13,13 +13,16 @@ use axum::{
     Json,
 };
 use chrono::NaiveDateTime;
-use rust_xlsxwriter::{Format, Workbook};
+use rust_xlsxwriter::{Format, FormatAlign, Workbook};
 use serde_json::{json, Map, Value};
 use shared::ApiError;
 use sqlx::{MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::{
-    checklist::{checks_for, items_in_context, pekerjaan_page, require_full_access, user_name, PekerjaanFilter},
+    checklist::{
+        checks_for, items_in_context, pekerjaan_page, require_full_access, user_name, CheckRow,
+        ItemRow, PekerjaanFilter,
+    },
     require_auth,
     validation::Errors,
     AppState,
@@ -58,7 +61,10 @@ fn boolean(v: &Value) -> Option<bool> {
 
 /// `exists:tabel,id` untuk id bilangan bulat. `false` bila tidak ada atau bukan angka.
 async fn exists(pool: &MySqlPool, table: &str, id: &Value) -> Result<bool, ApiError> {
-    let Some(id) = id.as_i64().or_else(|| id.as_str().and_then(|s| s.trim().parse().ok())) else {
+    let Some(id) = id
+        .as_i64()
+        .or_else(|| id.as_str().and_then(|s| s.trim().parse().ok()))
+    else {
         return Ok(false);
     };
     // Nama tabel hanya berasal dari konstanta di modul ini.
@@ -88,7 +94,8 @@ pub async fn toggle(
         }
         Some(v) => {
             if exists(&state.pool, "tbl_pekerjaan", v).await? {
-                v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
             } else {
                 e.add("pekerjaan_id", "The selected pekerjaan id is invalid.");
                 None
@@ -97,14 +104,21 @@ pub async fn toggle(
     };
     let item = match input.get("checklist_item_id") {
         None | Some(Value::Null) => {
-            e.add("checklist_item_id", "The checklist item id field is required.");
+            e.add(
+                "checklist_item_id",
+                "The checklist item id field is required.",
+            );
             None
         }
         Some(v) => {
             if exists(&state.pool, "tbl_checklist_items", v).await? {
-                v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
             } else {
-                e.add("checklist_item_id", "The selected checklist item id is invalid.");
+                e.add(
+                    "checklist_item_id",
+                    "The selected checklist item id is invalid.",
+                );
                 None
             }
         }
@@ -155,7 +169,11 @@ pub async fn toggle(
     match existing {
         Some((row_id, prev_checked_at)) => {
             // `checked_at` ikut waktu centang terakhir: diganti hanya saat dicentang.
-            let checked_at = if checked { Some(now.clone()) } else { prev_checked_at };
+            let checked_at = if checked {
+                Some(now.clone())
+            } else {
+                prev_checked_at
+            };
             sqlx::query(
                 "UPDATE pekerjaan_checklist SET is_checked = ?, checked_at = ?, checked_by = ?, notes = ?, updated_at = ? \
                  WHERE id = ?",
@@ -204,7 +222,9 @@ pub async fn toggle(
     .await
     .map_err(internal)?;
 
-    let name = user_name(&state.pool, user.user_id).await.map_err(internal)?;
+    let name = user_name(&state.pool, user.user_id)
+        .await
+        .map_err(internal)?;
     Ok(Json(json!({
         "message": "Checklist updated",
         "is_checked": checked,
@@ -227,6 +247,8 @@ fn fmt_dt(raw: &str) -> String {
 pub(crate) struct ChecklistTable {
     pub headings: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// Header kelompok di atas `headings`: (label, kolom awal, jumlah kolom). Hanya laporan gabungan.
+    pub groups: Option<Vec<(String, usize, usize)>>,
 }
 
 /// Konteks checklist: pekerjaan biasa, atau post pekerjaan (hanya pekerjaan yang sudah berkontrak).
@@ -318,13 +340,15 @@ async fn pekerjaan_rows(
             .await
             .map_err(internal)?;
         let got = rows.len() as u64;
-        hasil.extend(rows.into_iter().map(|p| BarisEkspor {
-            id: p.id,
-            nama_paket: p.nama_paket.unwrap_or_default(),
-            kegiatan: p
-                .kegiatan
-                .and_then(|(_, n)| n)
-                .unwrap_or_else(|| "-".into()),
+        hasil.extend(rows.into_iter().map(|p| {
+            BarisEkspor {
+                id: p.id,
+                nama_paket: p.nama_paket.unwrap_or_default(),
+                kegiatan: p
+                    .kegiatan
+                    .and_then(|(_, n)| n)
+                    .unwrap_or_else(|| "-".into()),
+            }
         }));
         if got == 0 || hasil.len() as u64 >= total {
             break;
@@ -334,13 +358,80 @@ async fn pekerjaan_rows(
     Ok(hasil)
 }
 
+/// Satu sel checklist pada tabel ekspor: status centang dan teksnya (`Ya (tanggal · pengubah)` / `Tidak`).
+pub(crate) struct SelChecklist {
+    pub tercentang: bool,
+    pub teks: String,
+}
+
+/// Sel untuk tiap item, teks sama persis dengan ekspor checklist yang sudah ada.
+async fn sel_checklist(
+    pool: &MySqlPool,
+    checks: &[CheckRow],
+    columns: &[ItemRow],
+) -> Result<Vec<SelChecklist>, ApiError> {
+    let mut hasil = Vec::with_capacity(columns.len());
+    for item in columns {
+        let data = checks.iter().find(|c| c.item_id == item.id);
+        let (tercentang, teks) = match data {
+            Some(d) if d.is_checked => {
+                let at = d.updated_at.clone().or_else(|| d.checked_at.clone());
+                let by = match d.checked_by {
+                    Some(uid) => user_name(pool, uid)
+                        .await
+                        .map_err(internal)?
+                        .unwrap_or_else(|| "-".into()),
+                    None => "-".into(),
+                };
+                let teks = match at {
+                    Some(at) => {
+                        let suffix = if by != "-" {
+                            format!(" · {by}")
+                        } else {
+                            String::new()
+                        };
+                        format!("Ya ({}{suffix})", fmt_dt(&at))
+                    }
+                    None => "Ya".into(),
+                };
+                (true, teks)
+            }
+            _ => (false, "Tidak".into()),
+        };
+        hasil.push(SelChecklist { tercentang, teks });
+    }
+    Ok(hasil)
+}
+
+/// Tanggal dan pengubah pembaruan terakhir dari semua baris checklist satu pekerjaan.
+async fn pembaruan_terakhir(
+    pool: &MySqlPool,
+    checks: &[CheckRow],
+) -> Result<(String, String), ApiError> {
+    let latest = checks
+        .iter()
+        .max_by_key(|c| c.updated_at.clone().or_else(|| c.checked_at.clone()));
+    let at = latest.and_then(|c| c.updated_at.clone().or_else(|| c.checked_at.clone()));
+    let tanggal = at.as_deref().map(fmt_dt).unwrap_or_else(|| "-".into());
+    let diubah = match latest.and_then(|c| c.checked_by) {
+        Some(uid) => user_name(pool, uid)
+            .await
+            .map_err(internal)?
+            .unwrap_or_else(|| "-".into()),
+        None => "-".into(),
+    };
+    Ok((tanggal, diubah))
+}
+
 /// Susun tabel checklist dengan filter sama dengan daftar (`tahun`, `kegiatan_id`, `search`).
 pub(crate) async fn checklist_table(
     pool: &MySqlPool,
     query: &HashMap<String, String>,
     konteks: Konteks,
 ) -> Result<ChecklistTable, ApiError> {
-    let columns = items_in_context(pool, konteks.nama()).await.map_err(internal)?;
+    let columns = items_in_context(pool, konteks.nama())
+        .await
+        .map_err(internal)?;
     let baris = match konteks {
         Konteks::Pekerjaan => pekerjaan_rows(pool, query).await?,
         Konteks::PostPekerjaan => post_pekerjaan_rows(pool, query).await?,
@@ -354,49 +445,27 @@ pub(crate) async fn checklist_table(
     let mut rows = Vec::with_capacity(baris.len());
     for (i, p) in baris.iter().enumerate() {
         let checks = checks_for(pool, p.id).await.map_err(internal)?;
-        // Baris terbaru: `sortByDesc(updated_at ?? checked_at)->first()`.
-        let latest = checks
-            .iter()
-            .max_by_key(|c| c.updated_at.clone().or_else(|| c.checked_at.clone()));
         let mut row = vec![
             (i + 1).to_string(),
             p.nama_paket.clone(),
             p.kegiatan.clone(),
         ];
 
-        for item in &columns {
-            let data = checks.iter().find(|c| c.item_id == item.id);
-            let text = match data {
-                Some(d) if d.is_checked => {
-                    let at = d.updated_at.clone().or_else(|| d.checked_at.clone());
-                    let by = match d.checked_by {
-                        Some(uid) => user_name(pool, uid).await.map_err(internal)?.unwrap_or_else(|| "-".into()),
-                        None => "-".into(),
-                    };
-                    match at {
-                        Some(at) => {
-                            let suffix = if by != "-" { format!(" · {by}") } else { String::new() };
-                            format!("Ya ({}{suffix})", fmt_dt(&at))
-                        }
-                        None => "Ya".into(),
-                    }
-                }
-                _ => "Tidak".into(),
-            };
-            row.push(text);
+        for sel in sel_checklist(pool, &checks, &columns).await? {
+            row.push(sel.teks);
         }
 
-        let at = latest.and_then(|c| c.updated_at.clone().or_else(|| c.checked_at.clone()));
-        row.push(at.as_deref().map(fmt_dt).unwrap_or_else(|| "-".into()));
-        let diubah = match latest.and_then(|c| c.checked_by) {
-            Some(uid) => user_name(pool, uid).await.map_err(internal)?.unwrap_or_else(|| "-".into()),
-            None => "-".into(),
-        };
+        let (tanggal, diubah) = pembaruan_terakhir(pool, &checks).await?;
+        row.push(tanggal);
         row.push(diubah);
         rows.push(row);
     }
 
-    Ok(ChecklistTable { headings, rows })
+    Ok(ChecklistTable {
+        headings,
+        rows,
+        groups: None,
+    })
 }
 
 /// Berkas Excel dari tabel checklist: baris judul di baris pertama, lalu data.
@@ -414,7 +483,8 @@ pub(crate) fn excel_bytes(table: &ChecklistTable) -> Result<Vec<u8>, ApiError> {
             if col == 0 {
                 ws.write_number(r, 0, (i + 1) as f64).map_err(internal)?;
             } else {
-                ws.write_string(r, col as u16, cell.as_str()).map_err(internal)?;
+                ws.write_string(r, col as u16, cell.as_str())
+                    .map_err(internal)?;
             }
         }
     }
@@ -423,11 +493,17 @@ pub(crate) fn excel_bytes(table: &ChecklistTable) -> Result<Vec<u8>, ApiError> {
 
 /// Respons unduhan Excel dengan nama berkas `{prefix}_{waktu}.xlsx`.
 fn lampiran_excel(prefix: &str, bytes: Vec<u8>) -> Response {
-    let filename = format!("{prefix}_{}.xlsx", chrono::Utc::now().format("%Y%m%d_%H%M%S"));
+    let filename = format!(
+        "{prefix}_{}.xlsx",
+        chrono::Utc::now().format("%Y%m%d_%H%M%S")
+    );
     (
         [
             (header::CONTENT_TYPE, XLSX_MIME.to_string()),
-            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
         ],
         bytes,
     )
@@ -456,4 +532,499 @@ pub async fn export_post_excel(
     require_full_access(&state, &headers).await?;
     let table = checklist_table(&state.pool, &query, Konteks::PostPekerjaan).await?;
     Ok(lampiran_excel("post_pekerjaan", excel_bytes(&table)?))
+}
+
+// ── Laporan gabungan checklist + post pekerjaan ─────────────────────────────
+
+/// Keterangan yang menyertai laporan gabungan (Excel dan PDF).
+pub(crate) const KETERANGAN_GABUNGAN: &str =
+    "Kolom Post Pekerjaan hanya berlaku untuk pekerjaan yang sudah berkontrak; \
+     pekerjaan yang belum berkontrak ditandai strip dan persen totalnya dihitung dari checklist pekerjaan saja.";
+
+/// Satu baris mentah laporan gabungan, sebelum persen dihitung.
+pub(crate) struct BarisGabunganMentah {
+    pub nama_paket: String,
+    pub kegiatan: String,
+    pub berkontrak: bool,
+    pub checklist: Vec<SelChecklist>,
+    pub post: Vec<SelChecklist>,
+    pub tanggal_update: String,
+    pub diubah_oleh: String,
+}
+
+/// Satu baris laporan gabungan: sel kedua konteks dan persen ringkasannya (pecahan 0..=1).
+pub(crate) struct BarisGabungan {
+    pub nama_paket: String,
+    pub kegiatan: String,
+    pub sel_checklist: Vec<String>,
+    pub sel_post: Vec<String>,
+    pub persen_checklist: Option<f64>,
+    pub persen_post: Option<f64>,
+    pub persen_total: Option<f64>,
+    pub tanggal_update: String,
+    pub diubah_oleh: String,
+}
+
+/// Tabel laporan gabungan: satu baris per pekerjaan, kolom item kedua konteks berdampingan.
+pub(crate) struct TabelGabungan {
+    pub item_checklist: Vec<String>,
+    pub item_post: Vec<String>,
+    pub rows: Vec<BarisGabungan>,
+}
+
+impl TabelGabungan {
+    pub(crate) fn headings(&self) -> Vec<String> {
+        let mut headings: Vec<String> =
+            vec!["No".into(), "Nama Paket".into(), "Sub Kegiatan".into()];
+        headings.extend(self.item_checklist.iter().cloned());
+        headings.extend(self.item_post.iter().cloned());
+        headings.push("% Checklist".into());
+        headings.push("% Post".into());
+        headings.push("% Total".into());
+        headings.push("Tanggal Update Terakhir".into());
+        headings.push("Diubah Oleh".into());
+        headings
+    }
+
+    /// Kelompok kolom untuk header dua baris: (label, kolom awal, jumlah kolom).
+    pub(crate) fn groups(&self) -> Vec<(String, usize, usize)> {
+        let n_check = self.item_checklist.len();
+        let n_post = self.item_post.len();
+        vec![
+            (String::new(), 0, 3),
+            ("Checklist Pekerjaan".into(), 3, n_check),
+            ("Post Pekerjaan".into(), 3 + n_check, n_post),
+            ("Ringkasan".into(), 3 + n_check + n_post, 3),
+            ("Pembaruan Terakhir".into(), 6 + n_check + n_post, 2),
+        ]
+        .into_iter()
+        .filter(|(_, _, span)| *span > 0)
+        .collect()
+    }
+
+    /// Baris teks untuk PDF: persen satu desimal dengan koma, strip bila tidak berlaku.
+    pub(crate) fn pdf_rows(&self) -> Vec<Vec<String>> {
+        let persen = |p: Option<f64>| match p {
+            Some(p) => format!("{:.1}%", p * 100.0).replace('.', ","),
+            None => "-".into(),
+        };
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let mut row = vec![
+                    (i + 1).to_string(),
+                    r.nama_paket.clone(),
+                    r.kegiatan.clone(),
+                ];
+                row.extend(r.sel_checklist.iter().cloned());
+                row.extend(r.sel_post.iter().cloned());
+                row.push(persen(r.persen_checklist));
+                row.push(persen(r.persen_post));
+                row.push(persen(r.persen_total));
+                row.push(r.tanggal_update.clone());
+                row.push(r.diubah_oleh.clone());
+                row
+            })
+            .collect()
+    }
+}
+
+fn persen(tercentang: usize, total: usize) -> Option<f64> {
+    (total > 0).then(|| tercentang as f64 / total as f64)
+}
+
+/// Gabungkan baris mentah menjadi tabel laporan. Pekerjaan yang belum berkontrak: sel post
+/// strip, persen post kosong, dan persen total hanya dari item checklist pekerjaan.
+pub(crate) fn susun_tabel_gabungan(
+    item_checklist: Vec<String>,
+    item_post: Vec<String>,
+    mentah: Vec<BarisGabunganMentah>,
+) -> TabelGabungan {
+    let rows = mentah
+        .into_iter()
+        .map(|m| {
+            let check_tercentang = m.checklist.iter().filter(|s| s.tercentang).count();
+            let persen_checklist = persen(check_tercentang, m.checklist.len());
+            let (sel_post, persen_post, persen_total) = if m.berkontrak {
+                let post_tercentang = m.post.iter().filter(|s| s.tercentang).count();
+                (
+                    m.post.into_iter().map(|s| s.teks).collect(),
+                    persen(post_tercentang, item_post.len()),
+                    persen(
+                        check_tercentang + post_tercentang,
+                        m.checklist.len() + item_post.len(),
+                    ),
+                )
+            } else {
+                (
+                    vec!["-".to_string(); item_post.len()],
+                    None,
+                    persen_checklist,
+                )
+            };
+            BarisGabungan {
+                nama_paket: m.nama_paket,
+                kegiatan: m.kegiatan,
+                sel_checklist: m.checklist.into_iter().map(|s| s.teks).collect(),
+                sel_post,
+                persen_checklist,
+                persen_post,
+                persen_total,
+                tanggal_update: m.tanggal_update,
+                diubah_oleh: m.diubah_oleh,
+            }
+        })
+        .collect();
+    TabelGabungan {
+        item_checklist,
+        item_post,
+        rows,
+    }
+}
+
+/// Baca tabel laporan gabungan: semua pekerjaan sesuai filter checklist pekerjaan
+/// (`tahun`, `kegiatan_id`, `search`), urut `id`, dengan penanda sudah berkontrak.
+pub(crate) async fn tabel_gabungan(
+    pool: &MySqlPool,
+    query: &HashMap<String, String>,
+) -> Result<TabelGabungan, ApiError> {
+    let item_checklist = items_in_context(pool, Konteks::Pekerjaan.nama())
+        .await
+        .map_err(internal)?;
+    let item_post = items_in_context(pool, Konteks::PostPekerjaan.nama())
+        .await
+        .map_err(internal)?;
+
+    let filter = PekerjaanFilter::from_query(query);
+    let mut qb = QueryBuilder::<MySql>::new(
+        "SELECT p.id, p.nama_paket, k.nama_sub_kegiatan, \
+         EXISTS (SELECT 1 FROM kontrak_pekerjaan kp WHERE kp.pekerjaan_id = p.id) AS berkontrak \
+         FROM tbl_pekerjaan p LEFT JOIN tbl_kegiatan k ON k.id = p.kegiatan_id WHERE 1=1",
+    );
+    if let Some(t) = &filter.tahun {
+        qb.push(" AND k.tahun_anggaran = ").push_bind(t.clone());
+    }
+    if let Some(g) = &filter.kegiatan_id {
+        qb.push(" AND p.kegiatan_id = ").push_bind(g.clone());
+    }
+    if let Some(s) = &filter.search {
+        qb.push(" AND p.nama_paket LIKE ")
+            .push_bind(format!("%{s}%"));
+    }
+    qb.push(" ORDER BY p.id");
+    let rows = qb.build().fetch_all(pool).await.map_err(internal)?;
+
+    let mut mentah = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let pid: u64 = r.try_get("id").map_err(internal)?;
+        let checks = checks_for(pool, pid).await.map_err(internal)?;
+        let (tanggal_update, diubah_oleh) = pembaruan_terakhir(pool, &checks).await?;
+        mentah.push(BarisGabunganMentah {
+            nama_paket: r
+                .try_get::<Option<String>, _>("nama_paket")
+                .map_err(internal)?
+                .unwrap_or_default(),
+            kegiatan: r
+                .try_get::<Option<String>, _>("nama_sub_kegiatan")
+                .map_err(internal)?
+                .unwrap_or_else(|| "-".into()),
+            berkontrak: r.try_get::<bool, _>("berkontrak").map_err(internal)?,
+            checklist: sel_checklist(pool, &checks, &item_checklist).await?,
+            post: sel_checklist(pool, &checks, &item_post).await?,
+            tanggal_update,
+            diubah_oleh,
+        });
+    }
+
+    Ok(susun_tabel_gabungan(
+        item_checklist.into_iter().map(|i| i.name).collect(),
+        item_post.into_iter().map(|i| i.name).collect(),
+        mentah,
+    ))
+}
+
+/// Berkas Excel laporan gabungan: satu sheet, header kelompok dua baris (merge cell),
+/// persen sebagai angka asli berformat persen, freeze pane, dan filter pada baris judul item.
+pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, ApiError> {
+    let headings = table.headings();
+    let last_col = (headings.len() - 1) as u16;
+    let header_format = Format::new()
+        .set_bold()
+        .set_align(FormatAlign::Center)
+        .set_align(FormatAlign::VerticalCenter)
+        .set_text_wrap();
+    let persen_format = Format::new().set_num_format("0.0%");
+    let tengah = Format::new().set_align(FormatAlign::Center);
+
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.set_name("Checklist Pekerjaan").map_err(internal)?;
+
+    // Baris 0: header kelompok; baris 1: judul tiap kolom.
+    for (label, start, span) in table.groups() {
+        if label.is_empty() {
+            continue;
+        }
+        let first = start as u16;
+        let last = (start + span - 1) as u16;
+        if span > 1 {
+            ws.merge_range(0, first, 0, last, &label, &header_format)
+                .map_err(internal)?;
+        } else {
+            ws.write_string_with_format(0, first, &label, &header_format)
+                .map_err(internal)?;
+        }
+    }
+    for (col, h) in headings.iter().enumerate() {
+        ws.write_string_with_format(1, col as u16, h.as_str(), &header_format)
+            .map_err(internal)?;
+    }
+
+    let n_check = table.item_checklist.len();
+    let n_post = table.item_post.len();
+    let persen_col = 3 + n_check + n_post;
+    for (i, row) in table.rows.iter().enumerate() {
+        let r = (i + 2) as u32;
+        ws.write_number(r, 0, (i + 1) as f64).map_err(internal)?;
+        ws.write_string(r, 1, &row.nama_paket).map_err(internal)?;
+        ws.write_string(r, 2, &row.kegiatan).map_err(internal)?;
+        for (j, sel) in row
+            .sel_checklist
+            .iter()
+            .chain(row.sel_post.iter())
+            .enumerate()
+        {
+            ws.write_string(r, (3 + j) as u16, sel).map_err(internal)?;
+        }
+        for (j, p) in [row.persen_checklist, row.persen_post, row.persen_total]
+            .iter()
+            .enumerate()
+        {
+            let col = (persen_col + j) as u16;
+            match p {
+                Some(p) => ws
+                    .write_number_with_format(r, col, *p, &persen_format)
+                    .map_err(internal)?,
+                None => ws
+                    .write_string_with_format(r, col, "-", &tengah)
+                    .map_err(internal)?,
+            };
+        }
+        ws.write_string(r, (persen_col + 3) as u16, &row.tanggal_update)
+            .map_err(internal)?;
+        ws.write_string(r, (persen_col + 4) as u16, &row.diubah_oleh)
+            .map_err(internal)?;
+    }
+
+    // Keterangan di bawah tabel.
+    let note_row = (table.rows.len() + 3) as u32;
+    ws.merge_range(
+        note_row,
+        0,
+        note_row,
+        last_col,
+        KETERANGAN_GABUNGAN,
+        &Format::new().set_text_wrap(),
+    )
+    .map_err(internal)?;
+
+    ws.set_column_width(0, 6).map_err(internal)?;
+    ws.set_column_width(1, 48).map_err(internal)?;
+    ws.set_column_width(2, 32).map_err(internal)?;
+    for col in 3..(3 + n_check + n_post) {
+        ws.set_column_width(col as u16, 22).map_err(internal)?;
+    }
+    for col in persen_col..(persen_col + 3) {
+        ws.set_column_width(col as u16, 13).map_err(internal)?;
+    }
+    ws.set_column_width((persen_col + 3) as u16, 22)
+        .map_err(internal)?;
+    ws.set_column_width((persen_col + 4) as u16, 20)
+        .map_err(internal)?;
+
+    ws.set_freeze_panes(2, 3).map_err(internal)?;
+    if !table.rows.is_empty() {
+        ws.autofilter(1, 0, (table.rows.len() + 1) as u32, last_col)
+            .map_err(internal)?;
+    }
+    wb.save_to_buffer().map_err(internal)
+}
+
+/// `GET /api/pekerjaan-checklist/export/gabungan/excel`: laporan gabungan checklist dan post
+/// pekerjaan, filter dan gate sama dengan ekspor checklist.
+pub async fn export_gabungan_excel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    require_auth(&state, &headers).await?;
+    require_full_access(&state, &headers).await?;
+    let table = tabel_gabungan(&state.pool, &query).await?;
+    Ok(lampiran_excel(
+        "checklist_pekerjaan_gabungan",
+        excel_bytes_gabungan(&table)?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sel(tercentang: bool) -> SelChecklist {
+        SelChecklist {
+            tercentang,
+            teks: if tercentang {
+                "Ya".into()
+            } else {
+                "Tidak".into()
+            },
+        }
+    }
+
+    fn contoh() -> TabelGabungan {
+        susun_tabel_gabungan(
+            vec!["SPK".into(), "BAST".into()],
+            vec!["Serah Terima".into(), "Pemeliharaan".into()],
+            vec![
+                BarisGabunganMentah {
+                    nama_paket: "Paket berkontrak".into(),
+                    kegiatan: "Kegiatan A".into(),
+                    berkontrak: true,
+                    checklist: vec![sel(true), sel(true)],
+                    post: vec![sel(true), sel(false)],
+                    tanggal_update: "01/02/2026 10:00".into(),
+                    diubah_oleh: "Budi".into(),
+                },
+                BarisGabunganMentah {
+                    nama_paket: "Paket belum berkontrak".into(),
+                    kegiatan: "Kegiatan A".into(),
+                    berkontrak: false,
+                    checklist: vec![sel(true), sel(false)],
+                    post: vec![sel(false), sel(false)],
+                    tanggal_update: "-".into(),
+                    diubah_oleh: "-".into(),
+                },
+            ],
+        )
+    }
+
+    #[test]
+    fn gabungan_persen_berkontrak_dan_belum() {
+        let t = contoh();
+        let berkontrak = &t.rows[0];
+        assert_eq!(berkontrak.persen_checklist, Some(1.0));
+        assert_eq!(berkontrak.persen_post, Some(0.5));
+        assert_eq!(berkontrak.persen_total, Some(0.75));
+
+        let belum = &t.rows[1];
+        assert_eq!(belum.sel_post, vec!["-".to_string(), "-".to_string()]);
+        assert_eq!(belum.persen_post, None);
+        // Total tidak dihukum kolom post: sama dengan persen checklist.
+        assert_eq!(belum.persen_checklist, Some(0.5));
+        assert_eq!(belum.persen_total, Some(0.5));
+    }
+
+    #[test]
+    fn gabungan_item_kosong_persen_kosong() {
+        let t = susun_tabel_gabungan(
+            vec![],
+            vec![],
+            vec![BarisGabunganMentah {
+                nama_paket: "Paket".into(),
+                kegiatan: "-".into(),
+                berkontrak: true,
+                checklist: vec![],
+                post: vec![],
+                tanggal_update: "-".into(),
+                diubah_oleh: "-".into(),
+            }],
+        );
+        assert_eq!(t.rows[0].persen_checklist, None);
+        assert_eq!(t.rows[0].persen_post, None);
+        assert_eq!(t.rows[0].persen_total, None);
+        assert_eq!(
+            t.headings(),
+            vec![
+                "No",
+                "Nama Paket",
+                "Sub Kegiatan",
+                "% Checklist",
+                "% Post",
+                "% Total",
+                "Tanggal Update Terakhir",
+                "Diubah Oleh"
+            ]
+        );
+    }
+
+    #[test]
+    fn gabungan_headings_dan_groups() {
+        let t = contoh();
+        assert_eq!(
+            t.headings(),
+            vec![
+                "No",
+                "Nama Paket",
+                "Sub Kegiatan",
+                "SPK",
+                "BAST",
+                "Serah Terima",
+                "Pemeliharaan",
+                "% Checklist",
+                "% Post",
+                "% Total",
+                "Tanggal Update Terakhir",
+                "Diubah Oleh"
+            ]
+        );
+        assert_eq!(
+            t.groups(),
+            vec![
+                (String::new(), 0, 3),
+                ("Checklist Pekerjaan".to_string(), 3, 2),
+                ("Post Pekerjaan".to_string(), 5, 2),
+                ("Ringkasan".to_string(), 7, 3),
+                ("Pembaruan Terakhir".to_string(), 10, 2),
+            ]
+        );
+        let pdf = t.pdf_rows();
+        assert_eq!(pdf[0][7], "100,0%");
+        assert_eq!(pdf[0][8], "50,0%");
+        assert_eq!(pdf[1][8], "-");
+        assert_eq!(pdf[1][9], "50,0%");
+    }
+
+    #[test]
+    fn gabungan_excel_bytes_adalah_xlsx() {
+        let bytes = excel_bytes_gabungan(&contoh()).expect("excel gabungan");
+        assert!(bytes.starts_with(b"PK\x03\x04"));
+        assert!(bytes.len() > 1000);
+    }
+
+    /// Tulis contoh berkas gabungan ke /tmp untuk pemeriksaan manual: `cargo test -- --ignored contoh_file_gabungan`.
+    #[test]
+    #[ignore]
+    fn contoh_file_gabungan() {
+        let t = contoh();
+        std::fs::write(
+            "/tmp/checklist-gabungan-contoh.xlsx",
+            excel_bytes_gabungan(&t).expect("excel contoh"),
+        )
+        .expect("tulis xlsx contoh");
+        let pdf_table = ChecklistTable {
+            headings: t.headings(),
+            rows: t.pdf_rows(),
+            groups: Some(t.groups()),
+        };
+        std::fs::write(
+            "/tmp/checklist-gabungan-contoh.pdf",
+            crate::pekerjaan_checklist_pdf::render(
+                "Checklist Pekerjaan",
+                KETERANGAN_GABUNGAN,
+                &pdf_table,
+            ),
+        )
+        .expect("tulis pdf contoh");
+    }
 }

@@ -1048,6 +1048,14 @@ pub fn app(config: &Config, state: AppState) -> Router {
             get(pekerjaan_checklist_write::export_excel),
         )
         .route(
+            "/api/pekerjaan-checklist/export/gabungan/excel",
+            get(pekerjaan_checklist_write::export_gabungan_excel),
+        )
+        .route(
+            "/api/pekerjaan-checklist/export/gabungan/pdf",
+            get(pekerjaan_checklist_pdf::export_gabungan_pdf),
+        )
+        .route(
             "/api/pekerjaan-checklist/history",
             get(checklist::history_index),
         )
@@ -1661,6 +1669,14 @@ mod tests {
     /// membaca database untuk semua rute /api.
     #[tokio::test]
     async fn desa_peta_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute ekspor gabungan checklist: router produksi harus
+    /// berhasil dibangun dengan rute baru di samping ekspor checklist dan
+    /// post pekerjaan yang sudah ada.
+    #[tokio::test]
+    async fn checklist_gabungan_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 
