@@ -6,10 +6,13 @@
 # Versi Rust di-pin agar rilis Rust baru tidak menghanguskan cache dependensi
 # dan mengubah hasil build tanpa disadari; naikkan versi ini secara manual.
 FROM rust:1.100-bookworm AS rust-build
-# mold mempercepat link akhir binary. cmake/clang tidak lagi diperlukan karena
-# provider TLS disatukan ke ring (aws-lc-sys, satu-satunya pemakai cmake, hilang);
-# gcc bawaan image rust cukup untuk ring dan zstd-sys.
-RUN apt-get update && apt-get install -y --no-install-recommends mold \
+# mold mempercepat link akhir binary. clang/libclang/g++ diperlukan crate
+# compress-pdf (kompres buku kontrak): bindgen untuk HarfBuzz terbundel
+# (hb-subset) dan compiler C/C++ untuk mozjpeg + HarfBuzz. Semuanya hanya
+# di stage build; mozjpeg/HarfBuzz ter-link statis, tetapi binary tetap
+# membutuhkan libstdc++ saat runtime (lihat stage 2).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        mold clang libclang-dev g++ \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/rust
 COPY rust/ ./
@@ -20,8 +23,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 # Stage 2: runtime tanpa PHP
 FROM debian:bookworm-slim
+# libstdc++6: dibutuhkan binary Rust sejak compress-pdf menarik HarfBuzz (C++).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        apache2 ca-certificates libssl3 curl util-linux \
+        apache2 ca-certificates libssl3 curl util-linux libstdc++6 \
     && a2enmod proxy proxy_http headers alias \
     && rm -rf /var/lib/apt/lists/*
 
