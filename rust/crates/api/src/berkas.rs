@@ -967,6 +967,9 @@ pub(crate) const JENIS_COVER_KONTRAK: &str = "Cover Kontrak";
 
 /// Simpan cover kontrak sebagai berkas di setiap pekerjaan kontrak. Cover `Cover Kontrak` sebelumnya di
 /// pekerjaan yang sama diganti, sehingga tab Berkas hanya memuat versi terakhir.
+///
+/// Mengembalikan jumlah pekerjaan yang berhasil disimpan beserta galat bila ada. Kegagalan di tengah
+/// tidak membatalkan pekerjaan yang sudah commit, jadi hitungan parsial tetap dilaporkan apa adanya.
 pub(crate) async fn simpan_cover_kontrak(
     state: &AppState,
     headers: &HeaderMap,
@@ -974,69 +977,90 @@ pub(crate) async fn simpan_cover_kontrak(
     pekerjaan_ids: &[i64],
     nama_berkas: &str,
     bytes: Vec<u8>,
-) -> Result<(), ApiError> {
+) -> (usize, Option<ApiError>) {
     for &pekerjaan_id in pekerjaan_ids {
-        ensure_scope(state, actor, pekerjaan_id).await?;
+        if let Err(e) = ensure_scope(state, actor, pekerjaan_id).await {
+            return (0, Some(e));
+        }
     }
+    let mut tersimpan = 0;
+    for &pekerjaan_id in pekerjaan_ids {
+        match simpan_cover_satu_pekerjaan(state, headers, actor, pekerjaan_id, nama_berkas, &bytes)
+            .await
+        {
+            Ok(()) => tersimpan += 1,
+            Err(e) => return (tersimpan, Some(e)),
+        }
+    }
+    (tersimpan, None)
+}
+
+/// Simpan cover ke satu pekerjaan: hapus cover lama dan buat yang baru dalam satu transaksi.
+async fn simpan_cover_satu_pekerjaan(
+    state: &AppState,
+    headers: &HeaderMap,
+    actor: u64,
+    pekerjaan_id: i64,
+    nama_berkas: &str,
+    bytes: &[u8],
+) -> Result<(), ApiError> {
     let mime = media::mime_for_name(nama_berkas);
     let url = format!("{}/api/kontrak/cover", state.app_url.trim_end_matches('/'));
-    for &pekerjaan_id in pekerjaan_ids {
-        let lama: Vec<i64> = sqlx::query_scalar(
-            "SELECT CAST(id AS SIGNED) FROM tbl_berkas WHERE pekerjaan_id = ? AND jenis_dokumen = ?",
-        )
-        .bind(pekerjaan_id)
-        .bind(JENIS_COVER_KONTRAK)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(internal)?;
+    let lama: Vec<i64> = sqlx::query_scalar(
+        "SELECT CAST(id AS SIGNED) FROM tbl_berkas WHERE pekerjaan_id = ? AND jenis_dokumen = ?",
+    )
+    .bind(pekerjaan_id)
+    .bind(JENIS_COVER_KONTRAK)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
 
-        let mut tx = state.pool.begin().await.map_err(internal)?;
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        for id in lama {
-            let row = find_row(&mut *tx, id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(ApiError::not_found)?;
-            dirs.extend(delete_in_tx(&mut tx, headers, actor, &row, &url).await?);
-        }
-        let id = sqlx::query(
-            "INSERT INTO tbl_berkas (pekerjaan_id, jenis_dokumen, uploaded_by, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
-        )
-        .bind(pekerjaan_id)
-        .bind(JENIS_COVER_KONTRAK)
-        .bind(actor)
-        .execute(&mut *tx)
-        .await
-        .map_err(internal)?
-        .last_insert_id() as i64;
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for id in lama {
         let row = find_row(&mut *tx, id)
             .await
             .map_err(internal)?
-            .ok_or_else(|| internal("berkas baru tidak terbaca"))?;
-        changes::log(
-            &mut tx,
-            headers,
-            actor,
-            &changes::BERKAS,
-            "created",
-            id,
-            None,
-            Some(attributes(&row)),
-            Some(pekerjaan_id),
-            &url,
-        )
-        .await?;
-        let upload = media::Upload {
-            original_name: nama_berkas.to_string(),
-            bytes: bytes.clone(),
-        };
-        let stored = media::attach(&mut tx, MODEL, id as u64, COLLECTION, &upload, mime, false).await?;
-        if let Err(e) = tx.commit().await {
-            media::remove_dirs(&[stored.dir]).await;
-            return Err(internal(e));
-        }
-        media::remove_dirs(&dirs).await;
+            .ok_or_else(ApiError::not_found)?;
+        dirs.extend(delete_in_tx(&mut tx, headers, actor, &row, &url).await?);
     }
+    let id = sqlx::query(
+        "INSERT INTO tbl_berkas (pekerjaan_id, jenis_dokumen, uploaded_by, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
+    )
+    .bind(pekerjaan_id)
+    .bind(JENIS_COVER_KONTRAK)
+    .bind(actor)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?
+    .last_insert_id() as i64;
+    let row = find_row(&mut *tx, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| internal("berkas baru tidak terbaca"))?;
+    changes::log(
+        &mut tx,
+        headers,
+        actor,
+        &changes::BERKAS,
+        "created",
+        id,
+        None,
+        Some(attributes(&row)),
+        Some(pekerjaan_id),
+        &url,
+    )
+    .await?;
+    let upload = media::Upload {
+        original_name: nama_berkas.to_string(),
+        bytes: bytes.to_vec(),
+    };
+    let stored = media::attach(&mut tx, MODEL, id as u64, COLLECTION, &upload, mime, false).await?;
+    if let Err(e) = tx.commit().await {
+        media::remove_dirs(&[stored.dir]).await;
+        return Err(internal(e));
+    }
+    media::remove_dirs(&dirs).await;
     Ok(())
 }
 

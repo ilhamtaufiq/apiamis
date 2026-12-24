@@ -1461,6 +1461,8 @@ fn cors_layer() -> CorsLayer {
         .expose_headers([
             header::HeaderName::from_static("x-request-id"),
             header::HeaderName::from_static("x-export-truncated"),
+            header::HeaderName::from_static("x-cover-berkas-tersimpan"),
+            header::HeaderName::from_static("x-cover-berkas-gagal"),
             header::CONTENT_DISPOSITION,
         ])
         .allow_methods(AllowMethods::list([
