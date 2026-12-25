@@ -358,6 +358,19 @@ struct KelengkapanKontrak {
 }
 
 impl KelengkapanKontrak {
+    /// Jumlah berkas kategori SPK kelengkapan. Inilah angka badge
+    /// "Ada SPK" dan filter `hanya_spk` daftar kontrak, supaya keduanya
+    /// selalu sama dengan kotak kategori SPK di tabel: berkas kategori
+    /// lain (SPSE/Penawaran/Cover/dll) yang nama filenya mengandung
+    /// "spk" dan berkas Buku Kontrak bernama SPK tidak terhitung.
+    fn jumlah_spk(&self) -> i64 {
+        let indeks = KATEGORI_KELENGKAPAN
+            .iter()
+            .position(|k| k.kunci == "spk")
+            .expect("kategori spk ada");
+        self.jumlah[indeks]
+    }
+
     /// Jumlah kategori yang ada berkasnya, dari 9.
     fn skor(&self) -> i64 {
         self.jumlah.iter().filter(|j| **j > 0).count() as i64
@@ -439,17 +452,23 @@ fn hitung_kelengkapan(
     hasil
 }
 
-/// Kontrak lolos filter kelengkapan: `hanya_kumplit` berarti skor 9/9,
-/// `hanya_belum_buku` berarti belum ada buku kontrak shared. Kontrak
-/// tanpa berkas sama sekali skornya 0 dan belum ada buku kontraknya.
+/// Kontrak lolos filter kelengkapan: `hanya_spk` berarti kategori SPK
+/// kelengkapan ada berkasnya (aturan yang sama dengan badge, bukan
+/// hitungan longgar nama mengandung "spk"), `hanya_kumplit` berarti
+/// skor 9/9, `hanya_belum_buku` berarti belum ada buku kontrak shared.
+/// Kontrak tanpa berkas sama sekali skornya 0 dan belum ada buku
+/// kontraknya.
 fn lolos_filter_kelengkapan(
     kelengkapan: Option<&KelengkapanKontrak>,
+    hanya_spk: bool,
     hanya_kumplit: bool,
     hanya_belum_buku: bool,
 ) -> bool {
     let skor = kelengkapan.map_or(0, KelengkapanKontrak::skor);
+    let jumlah_spk = kelengkapan.map_or(0, KelengkapanKontrak::jumlah_spk);
     let ada_buku = kelengkapan.is_some_and(|k| k.buku_kontrak.is_some());
-    (!hanya_kumplit || skor == KATEGORI_KELENGKAPAN.len() as i64)
+    (!hanya_spk || jumlah_spk > 0)
+        && (!hanya_kumplit || skor == KATEGORI_KELENGKAPAN.len() as i64)
         && (!hanya_belum_buku || !ada_buku)
 }
 
@@ -695,6 +714,11 @@ fn kontrak_clauses(
     }
     let hanya_spk = parse_hanya_spk(query.get("hanya_spk").map(String::as_str));
     if hanya_spk {
+        // Pra-saring longgar saja: berkas kategori SPK selalu mengandung
+        // "spk"/"surat perjanjian" di jenis atau nama file, jadi lolos
+        // predikat SQL ini; keputusan akhir filter `hanya_spk` diambil
+        // dari kategori SPK kelengkapan di `daftar_kontrak`, supaya
+        // berkas kategori lain bernama SPK tidak ikut lolos.
         clauses.push(format!("{} > 0", spk_count_kontrak_sql()));
     }
     let limit = parse_limit(query.get("limit").map(String::as_str));
@@ -744,8 +768,12 @@ pub async fn kontrak(
 /// Default hanya kontrak yang sudah ada berkas SPK yang ditampilkan
 /// (`hanya_spk` aktif); kirim `hanya_spk=0` untuk melihat semua kontrak,
 /// yang belum ada SPK ditandai `ada_berkas_spk=false`. Jumlah berkas SPK
-/// dari berkas kontrak itu sendiri, berkas pekerjaan anggotanya, maupun
-/// mirror-nya; `SPMK`/`SPPBJ` bukan SPK. Hasil dibatasi `limit`
+/// adalah jumlah kategori SPK kelengkapan (satu berkas satu kategori,
+/// jenis menang atas nama file), sama persis dengan kotak kategori SPK
+/// di tabel: berkas SPSE/Penawaran/Cover/dll yang nama filenya
+/// mengandung "spk" dan berkas Buku Kontrak bernama SPK tidak
+/// terhitung, dan filter `hanya_spk` memakai angka yang sama.
+/// `SPMK`/`SPPBJ` bukan SPK. Hasil dibatasi `limit`
 /// (default 50, maks 100); `meta.terpotong` menyatakan totalnya melebihi
 /// yang dikembalikan. Hanya admin, sama seperti endpoint buku kontrak
 /// lain. Data existing tidak diubah.
@@ -785,7 +813,11 @@ async fn daftar_kontrak(
         && parse_filter_aktif(query.get("hanya_kumplit").map(String::as_str));
     let hanya_belum_buku = mode == ModeDaftarKontrak::Semua
         && parse_filter_aktif(query.get("hanya_belum_buku").map(String::as_str));
-    let saring_kelengkapan = hanya_kumplit || hanya_belum_buku;
+    // Filter SPK disaring eksak dari kategori kelengkapan, jadi sama
+    // seperti filter kelengkapan lain ia butuh hitungan semua kandidat
+    // sebelum paginasi/total. Klausa SQL di `kontrak_clauses` hanya
+    // pra-saring longgar (superset kategori SPK).
+    let saring_kelengkapan = hanya_spk || hanya_kumplit || hanya_belum_buku;
 
     // Total sesudah filter kelengkapan baru diketahui setelah hitungan
     // batch-nya, jadi query total dilewati bila filter itu aktif.
@@ -841,18 +873,17 @@ async fn daftar_kontrak(
         ids.push(r.try_get("id").map_err(media::internal)?);
     }
 
-    // Kelengkapan dan status buku kontrak mode semua, satu query batch
-    // untuk kandidat/halaman hasil (bukan per kontrak).
-    let kelengkapan = if mode == ModeDaftarKontrak::Semua {
-        kelengkapan_kontrak(&state.pool, &ids).await?
-    } else {
-        HashMap::new()
-    };
+    // Kelengkapan dan status buku kontrak, satu query batch untuk
+    // kandidat/halaman hasil (bukan per kontrak). Mode konsolidasi ikut
+    // dihitung supaya badge dan filter SPK-nya sama dengan kategori,
+    // walaupun field kelengkapannya tidak ditampilkan.
+    let kelengkapan = kelengkapan_kontrak(&state.pool, &ids).await?;
     if saring_kelengkapan {
         let mut lolos: Vec<bool> = Vec::with_capacity(rows.len());
         for id in &ids {
             lolos.push(lolos_filter_kelengkapan(
                 kelengkapan.get(id),
+                hanya_spk,
                 hanya_kumplit,
                 hanya_belum_buku,
             ));
@@ -864,6 +895,20 @@ async fn daftar_kontrak(
             keep
         });
         total = rows.len() as i64;
+        // Urutan sama seperti ORDER BY query, tetapi jumlah SPK-nya
+        // kategori kelengkapan (bukan hitungan longgar SQL), lalu
+        // tanggal SPK dan id menurun sebagai penentu stabil.
+        rows.sort_by(|a, b| {
+            let kunci = |r: &sqlx::mysql::MySqlRow| {
+                let id: i64 = r.try_get("id").unwrap_or_default();
+                let jumlah_spk = kelengkapan
+                    .get(&id)
+                    .map_or(0, KelengkapanKontrak::jumlah_spk);
+                let tgl_spk: Option<String> = r.try_get("tgl_spk").unwrap_or_default();
+                (jumlah_spk, tgl_spk, id)
+            };
+            kunci(b).cmp(&kunci(a))
+        });
         rows = rows
             .into_iter()
             .skip(offset as usize)
@@ -934,7 +979,11 @@ async fn daftar_kontrak(
     let mut data: Vec<Value> = Vec::with_capacity(rows.len());
     for r in &rows {
         let id: i64 = r.try_get("id").map_err(media::internal)?;
-        let jumlah_berkas_spk: i64 = r.try_get("jumlah_berkas_spk").map_err(media::internal)?;
+        // Badge SPK dari kategori kelengkapan, bukan kolom hitungan
+        // longgar SQL (kolom itu hanya untuk pra-saring/urutan awal).
+        let jumlah_berkas_spk = kelengkapan
+            .get(&id)
+            .map_or(0, KelengkapanKontrak::jumlah_spk);
         let mut item = json!({
             "id": id,
             "kode_paket": r.try_get::<Option<String>, _>("kode_paket").map_err(media::internal)?,
@@ -1625,6 +1674,57 @@ mod tests {
     }
 
     #[test]
+    fn badge_dan_filter_spk_sama_kategori_kelengkapan() {
+        // Kasus screenshot: berkas kategori lain yang nama filenya
+        // mengandung "spk" tidak boleh membuat badge "Ada SPK" sementara
+        // kategori SPK kosong.
+        let hasil = hitung_kelengkapan([
+            (
+                1,
+                berkas_contoh(1, "SPSE", Some("SPK 000.3.2-1005-2026.pdf"), None),
+            ),
+            (
+                1,
+                berkas_contoh(2, "Penawaran", Some("penawaran spk.pdf"), None),
+            ),
+            (
+                1,
+                berkas_contoh(3, "Cover Kontrak", Some("cover-spk.pdf"), None),
+            ),
+            (
+                1,
+                berkas_contoh(
+                    4,
+                    "Buku Kontrak",
+                    Some("Buku Kontrak - SPK 000.3.2.pdf"),
+                    Some(1),
+                ),
+            ),
+            // Kontrak 2: SPK sungguhan dari jenis dan dari nama surat
+            // perjanjian tanpa jenis kategori lain.
+            (2, berkas_contoh(5, "SPK", Some("scan.pdf"), None)),
+            (
+                2,
+                berkas_contoh(6, "Lainnya", Some("Surat Perjanjian Kerja.pdf"), None),
+            ),
+        ]);
+        assert_eq!(hasil[&1].jumlah_spk(), 0);
+        assert!(!lolos_filter_kelengkapan(
+            Some(&hasil[&1]),
+            true,
+            false,
+            false
+        ));
+        assert_eq!(hasil[&2].jumlah_spk(), 2);
+        assert!(lolos_filter_kelengkapan(
+            Some(&hasil[&2]),
+            true,
+            false,
+            false
+        ));
+    }
+
+    #[test]
     fn kelengkapan_json_sembilan_kategori_berurutan() {
         let baris: Vec<(i64, BerkasKelengkapan)> = [
             "Cover Kontrak",
@@ -1692,17 +1792,17 @@ mod tests {
             jumlah: [1; 9],
             buku_kontrak: None,
         };
-        assert!(lolos_filter_kelengkapan(Some(&kumplit), true, false));
-        assert!(lolos_filter_kelengkapan(Some(&kumplit), true, true));
+        assert!(lolos_filter_kelengkapan(Some(&kumplit), false, true, false));
+        assert!(lolos_filter_kelengkapan(Some(&kumplit), true, true, true));
         let kurang = KelengkapanKontrak {
             jumlah: [1, 1, 1, 1, 1, 1, 1, 1, 0],
             buku_kontrak: Some((5, None, Some(10))),
         };
-        assert!(!lolos_filter_kelengkapan(Some(&kurang), true, false));
-        assert!(!lolos_filter_kelengkapan(Some(&kurang), false, true));
-        assert!(lolos_filter_kelengkapan(Some(&kurang), false, false));
-        assert!(!lolos_filter_kelengkapan(None, true, false));
-        assert!(lolos_filter_kelengkapan(None, false, true));
+        assert!(!lolos_filter_kelengkapan(Some(&kurang), false, true, false));
+        assert!(!lolos_filter_kelengkapan(Some(&kurang), false, false, true));
+        assert!(lolos_filter_kelengkapan(Some(&kurang), true, false, false));
+        assert!(!lolos_filter_kelengkapan(None, true, false, false));
+        assert!(lolos_filter_kelengkapan(None, false, false, true));
     }
 
     #[test]
