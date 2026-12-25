@@ -158,7 +158,6 @@ pub mod skp_pptx;
 pub mod spam_import;
 pub mod spam_terbangun_staging;
 pub mod spam_tender_referensi;
-pub mod lapangan_post;
 pub mod lounge;
 pub mod spam_integration;
 pub mod spam_kelembagaan;
@@ -597,12 +596,6 @@ pub fn app(config: &Config, state: AppState) -> Router {
             post(spam_tender_referensi::import).layer(DefaultBodyLimit::max(spam_tender_referensi::BODY_LIMIT)),
         )
         .route("/api/spam-units/{id}/tender-referensi", get(spam_tender_referensi::index_unit))
-        // Posting lapangan (terpisah dari foto pekerjaan).
-        .route(
-            "/api/lapangan-post",
-            get(lapangan_post::index).post(lapangan_post::store).layer(DefaultBodyLimit::max(lapangan_post::BODY_LIMIT)),
-        )
-        .route("/api/lapangan-post/{id}", axum::routing::delete(lapangan_post::destroy))
         // Lounge: story bebas, like, dan komentar. Tanpa rate limit khusus.
         .route(
             "/api/lounge/story",
@@ -1809,6 +1802,13 @@ mod tests {
     /// dan pola token tanpa panik registrasi.
     #[tokio::test]
     async fn buku_kontrak_preview_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Penghapusan fitur posting lapangan: router produksi harus tetap
+    /// berhasil dibangun tanpa rute tersebut (sudah digantikan Lounge).
+    #[tokio::test]
+    async fn router_tanpa_posting_lapangan_builds() {
         let _router = app(&test_config(), test_state());
     }
 

@@ -1,7 +1,6 @@
 //! Lounge (`/api/lounge/*`): story bebas semua pengguna, utas komentar bersarang,
 //! like hati, reaksi, resolved, edit, hapus lunak/pulihkan, mention, dan kanal event.
-//! Terpisah dari posting lapangan (`/api/lapangan-post`), yang wajib terikat paket pekerjaan
-//! dan ter-filter ruang lingkup akses. Story Lounge bebas konteks dan terlihat semua pengguna.
+//! Story Lounge bebas konteks dan terlihat semua pengguna.
 //!
 //! - Story: `GET` (feed, sort/filter server, komentar tiap cerita ikut disertakan agar
 //!   klien tidak N+1), `POST` (multipart, teks dan/atau satu lampiran gambar/dokumen,
