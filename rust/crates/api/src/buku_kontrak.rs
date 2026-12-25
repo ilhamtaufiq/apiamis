@@ -538,6 +538,46 @@ fn parse_limit(nilai: Option<&str>) -> u64 {
         .unwrap_or(BATAS_KONSOLIDASI)
 }
 
+/// Paginasi daftar kontrak berbasis kontrak: `page` bawaan 1,
+/// `per_page` bawaan 20 dan dijepit 1..=100. Nilai tidak valid kembali
+/// ke bawaan. `limit` lama diterima sebagai alias `per_page` bila
+/// `per_page` tidak dikirim, supaya klien lama tidak berubah perilakunya.
+fn parse_paginasi(query: &HashMap<String, String>) -> (u64, u64) {
+    let page = query
+        .get("page")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v >= 1)
+        .map(|v| v.min(1_000_000))
+        .unwrap_or(1);
+    let per_page = match query.get("per_page") {
+        Some(v) => v
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v >= 1)
+            .map(|v| v.min(BATAS_KONSOLIDASI_MAKS))
+            .unwrap_or(20),
+        None => match query.get("limit") {
+            Some(v) => parse_limit(Some(v)),
+            None => 20,
+        },
+    };
+    (page, per_page)
+}
+
+/// Total halaman dan offset SQL untuk satu halaman. Total 0 berarti
+/// total_pages 0; halaman di luar rentang offset-nya melewati total
+/// sehingga hasilnya kosong tetapi total/total_pages tetap benar.
+fn rentang_halaman(total: i64, page: u64, per_page: u64) -> (u64, u64) {
+    let total = total.max(0) as u64;
+    let total_pages = if total == 0 {
+        0
+    } else {
+        total.div_ceil(per_page.max(1))
+    };
+    ((page.saturating_sub(1)) * per_page, total_pages)
+}
+
 /// Tahun anggaran dari query: kosong/`0` berarti tanpa filter tahun (sama
 /// seperti daftar kontrak), selain itu harus tahun yang masuk akal.
 fn parse_tahun(nilai: Option<&str>) -> Result<Option<String>, ApiError> {
@@ -678,7 +718,7 @@ pub async fn konsolidasi(
     daftar_kontrak(state, headers, query, ModeDaftarKontrak::Konsolidasi).await
 }
 
-/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&hanya_kumplit=&hanya_belum_buku=&limit=`:
+/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&hanya_kumplit=&hanya_belum_buku=&page=&per_page=`:
 /// semua kontrak yang punya minimal satu pekerjaan anggota (utama
 /// `tbl_kontrak.id_pekerjaan` atau pivot `kontrak_pekerjaan`), termasuk
 /// kontrak satu pekerjaan, untuk picker/tabel buku kontrak berbasis
@@ -729,7 +769,16 @@ async fn daftar_kontrak(
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
 
-    let (where_sql, binds, hanya_spk, limit) = kontrak_clauses(&query, mode)?;
+    let (where_sql, binds, hanya_spk, limit_lama) = kontrak_clauses(&query, mode)?;
+    // Paginasi hanya daftar berbasis kontrak; konsolidasi lama tetap
+    // memakai limit seperti sebelumnya (page 1, per_page = limit).
+    let (page, per_page) = if mode == ModeDaftarKontrak::Semua {
+        parse_paginasi(&query)
+    } else {
+        (1, limit_lama)
+    };
+    let limit = per_page;
+    let offset = (page.saturating_sub(1)) * per_page;
     // Filter kelengkapan hanya untuk daftar berbasis kontrak; daftar
     // konsolidasi lama dipertahankan apa adanya.
     let hanya_kumplit = mode == ModeDaftarKontrak::Semua
@@ -761,7 +810,11 @@ async fn daftar_kontrak(
     };
     // Filter kelengkapan disaring sebelum limit, jadi kandidatnya diambil
     // tanpa LIMIT dulu (urutan sama) lalu dipotong sesudah penyaringan.
-    let batas_sql = if saring_kelengkapan { "" } else { " LIMIT ?" };
+    let batas_sql = if saring_kelengkapan {
+        ""
+    } else {
+        " LIMIT ? OFFSET ?"
+    };
     let sql = format!(
         "SELECT CAST(k.id AS SIGNED) AS id, k.kode_paket, k.kode_rup, k.spk, \
                 CAST(k.tgl_spk AS CHAR) AS tgl_spk, py.nama AS penyedia_nama, \
@@ -778,7 +831,7 @@ async fn daftar_kontrak(
             q = q.bind(b);
         }
         if !saring_kelengkapan {
-            q = q.bind(limit);
+            q = q.bind(limit).bind(offset);
         }
         q.fetch_all(&state.pool).await.map_err(media::internal)?
     };
@@ -811,7 +864,11 @@ async fn daftar_kontrak(
             keep
         });
         total = rows.len() as i64;
-        rows.truncate(limit as usize);
+        rows = rows
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect();
         ids = rows
             .iter()
             .map(|r| r.try_get("id").map_err(media::internal))
@@ -898,15 +955,23 @@ async fn daftar_kontrak(
         data.push(item);
     }
 
+    let (_, total_pages) = rentang_halaman(total, page, per_page);
     Ok(Json(json!({
         "data": data,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
         "meta": {
             "total": total,
             "limit": limit,
+            "page": page,
+            "per_page": per_page,
+            "total_pages": total_pages,
             "hanya_spk": hanya_spk,
             "hanya_kumplit": hanya_kumplit,
             "hanya_belum_buku": hanya_belum_buku,
-            "terpotong": total > data.len() as i64,
+            "terpotong": total > offset as i64 + data.len() as i64,
         },
     }))
     .into_response())
@@ -1247,6 +1312,35 @@ mod tests {
         assert!(!parse_hanya_spk(Some("0")));
         assert!(!parse_hanya_spk(Some(" false ")));
         assert!(!parse_hanya_spk(Some("tidak")));
+    }
+
+    #[test]
+    fn paginasi_dijepit_dan_total_halaman_benar() {
+        let q = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(parse_paginasi(&q(&[])), (1, 20));
+        assert_eq!(
+            parse_paginasi(&q(&[("page", "3"), ("per_page", "50")])),
+            (3, 50)
+        );
+        assert_eq!(
+            parse_paginasi(&q(&[("page", "0"), ("per_page", "9999")])),
+            (1, 100)
+        );
+        assert_eq!(
+            parse_paginasi(&q(&[("page", "abc"), ("per_page", "0")])),
+            (1, 20)
+        );
+        // limit lama tetap diterima sebagai alias per_page.
+        assert_eq!(parse_paginasi(&q(&[("limit", "10")])), (1, 10));
+        assert_eq!(rentang_halaman(0, 1, 20), (0, 0));
+        assert_eq!(rentang_halaman(41, 3, 20), (40, 3));
+        // Halaman di luar rentang: offset melewati total, total_pages tetap.
+        assert_eq!(rentang_halaman(41, 9, 20), (160, 3));
     }
 
     #[test]
