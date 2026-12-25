@@ -525,6 +525,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
             post(ocr::ekstrak).layer(DefaultBodyLimit::max(ocr::BODY_LIMIT)),
         )
         .route(
+            "/api/ocr/tesseract",
+            post(ocr::tesseract).layer(DefaultBodyLimit::max(ocr::TESSERACT_BODY_LIMIT)),
+        )
+        .route(
             "/api/survey-lokasi/{id}/foto",
             post(survey_lokasi::upload_foto).layer(DefaultBodyLimit::max(foto::BODY_LIMIT)),
         )
