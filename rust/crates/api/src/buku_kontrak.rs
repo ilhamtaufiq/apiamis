@@ -7,7 +7,7 @@
 //! server-side ada di `buku_kontrak_preview`. Hanya admin.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -23,7 +23,12 @@ use shared::ApiError;
 use sqlx::Row;
 use tokio::sync::Semaphore;
 
-use crate::{berkas, media, notifications::require_admin, onlyoffice, require_auth, AppState};
+use chrono::{DateTime, Utc};
+
+use crate::{
+    berkas, format::iso8601_utc, media, notifications::require_admin, onlyoffice, require_auth,
+    AppState,
+};
 
 /// Jenis dokumen hasil buku kontrak. Ditetapkan server, tidak diambil dari klien.
 pub(crate) const JENIS_BUKU_KONTRAK: &str = "Buku Kontrak";
@@ -214,6 +219,316 @@ fn parse_hanya_spk(nilai: Option<&str>) -> bool {
     )
 }
 
+/// Satu kategori kelengkapan buku kontrak: kunci dan label untuk respons,
+/// jenis dokumen persis (tahap A) dan kata mengandung di jenis/nama file
+/// (tahap B), keduanya sudah ternormalisasi.
+struct KategoriKelengkapan {
+    kunci: &'static str,
+    label: &'static str,
+    jenis: &'static [&'static str],
+    mengandung: &'static [&'static str],
+}
+
+/// Sembilan kategori buku kontrak, urutan dan aturan pencocokannya sama
+/// persis dengan susun otomatis di frontend (`susun-otomatis.ts`):
+/// pencocokan dua tahap agar `jenis_dokumen` menang atas nama file, SPSE
+/// dan Penawaran hanya dari jenis (tanpa tahap B), sehingga berkas jenis
+/// SPSE bernama "Berita Acara Negosiasi" tetap SPSE, bukan Nego. NPHD,
+/// Suket Desa, dan Uji Kualitas tidak punya jenis persis; ketiganya
+/// dicari dari kata yang terkandung di jenis atau nama file.
+const KATEGORI_KELENGKAPAN: [KategoriKelengkapan; 9] = [
+    KategoriKelengkapan {
+        kunci: "cover",
+        label: "Cover",
+        jenis: &["cover kontrak", "cover"],
+        mengandung: &["cover"],
+    },
+    KategoriKelengkapan {
+        kunci: "spk",
+        label: "SPK",
+        jenis: &["spk"],
+        mengandung: &["spk", "surat perjanjian"],
+    },
+    KategoriKelengkapan {
+        kunci: "nego",
+        label: "Nego",
+        jenis: &["nego", "hasil negosiasi"],
+        mengandung: &["nego"],
+    },
+    KategoriKelengkapan {
+        kunci: "spse",
+        label: "SPSE",
+        jenis: &["spse"],
+        mengandung: &[],
+    },
+    KategoriKelengkapan {
+        kunci: "penawaran",
+        label: "Penawaran",
+        jenis: &["penawaran"],
+        mengandung: &[],
+    },
+    KategoriKelengkapan {
+        kunci: "gambar",
+        label: "Gambar",
+        jenis: &["gambar"],
+        mengandung: &["gambar"],
+    },
+    KategoriKelengkapan {
+        kunci: "nphd",
+        label: "NPHD",
+        jenis: &[],
+        mengandung: &["nphd", "naskah perjanjian hibah"],
+    },
+    KategoriKelengkapan {
+        kunci: "suket_desa",
+        label: "Suket Desa",
+        jenis: &[],
+        mengandung: &["suket", "keterangan desa"],
+    },
+    KategoriKelengkapan {
+        kunci: "uji_kualitas",
+        label: "Uji Kualitas",
+        jenis: &[],
+        mengandung: &["uji kualitas", "uji mutu"],
+    },
+];
+
+/// Indeks kategori satu berkas menurut susun otomatis frontend, atau
+/// `None` bila tidak masuk kategori mana pun. Berkas hasil gabungan
+/// (jenis ternormalisasi `buku kontrak`, shared maupun lama menempel
+/// pekerjaan) tidak pernah jadi kategori. Tahap A: jenis persis salah
+/// satu kategori. Tahap B: kata terkandung di gabungan jenis, nama asli,
+/// dan nama file tersimpan, prioritas urutan kategori.
+fn kategori_berkas(
+    jenis_dokumen: &str,
+    original_name: Option<&str>,
+    file_name: Option<&str>,
+) -> Option<usize> {
+    let jenis = normalisasi_teks(jenis_dokumen);
+    if jenis == normalisasi_teks(JENIS_BUKU_KONTRAK) {
+        return None;
+    }
+    if let Some(i) = KATEGORI_KELENGKAPAN
+        .iter()
+        .position(|k| k.jenis.contains(&jenis.as_str()))
+    {
+        return Some(i);
+    }
+    let teks = normalisasi_teks(&format!(
+        "{} {} {}",
+        jenis_dokumen,
+        original_name.unwrap_or_default(),
+        file_name.unwrap_or_default()
+    ));
+    KATEGORI_KELENGKAPAN
+        .iter()
+        .position(|k| k.mengandung.iter().any(|kata| teks.contains(kata)))
+}
+
+/// Filter kelengkapan (`hanya_kumplit`/`hanya_belum_buku`): mati secara
+/// default, aktif hanya bila klien mengirim `1`/`true`/`ya`/`on`.
+fn parse_filter_aktif(nilai: Option<&str>) -> bool {
+    matches!(
+        nilai.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "ya" | "on")
+    )
+}
+
+/// Satu berkas dalam lingkup satu kontrak, untuk hitungan kelengkapan dan
+/// status buku kontrak. `kontrak_id` adalah pemilik shared berkas itu
+/// (`tbl_berkas.kontrak_id`); `None` berarti berkas pekerjaan biasa,
+/// termasuk buku kontrak lama yang menempel pekerjaan.
+struct BerkasKelengkapan {
+    id: i64,
+    jenis_dokumen: String,
+    original_name: Option<String>,
+    file_name: Option<String>,
+    kontrak_id: Option<i64>,
+    tanggal: Option<DateTime<Utc>>,
+    ukuran_byte: Option<i64>,
+}
+
+/// Kelengkapan satu kontrak: jumlah berkas per kategori (urutan
+/// `KATEGORI_KELENGKAPAN`) dan buku kontrak shared-nya bila ada
+/// (id berkas, tanggal, ukuran byte).
+#[derive(Default)]
+struct KelengkapanKontrak {
+    jumlah: [i64; 9],
+    buku_kontrak: Option<(i64, Option<DateTime<Utc>>, Option<i64>)>,
+}
+
+impl KelengkapanKontrak {
+    /// Jumlah kategori yang ada berkasnya, dari 9.
+    fn skor(&self) -> i64 {
+        self.jumlah.iter().filter(|j| **j > 0).count() as i64
+    }
+
+    fn kelengkapan_json(&self) -> Value {
+        json!({
+            "skor": self.skor(),
+            "total": KATEGORI_KELENGKAPAN.len(),
+            "kategori": KATEGORI_KELENGKAPAN.iter().zip(self.jumlah).map(|(k, jumlah)| json!({
+                "kunci": k.kunci,
+                "label": k.label,
+                "jumlah": jumlah,
+                "ada": jumlah > 0,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn buku_kontrak_json(&self) -> Value {
+        match &self.buku_kontrak {
+            Some((berkas_id, tanggal, ukuran_byte)) => json!({
+                "ada": true,
+                "berkas_id": berkas_id,
+                "tanggal": iso8601_utc(*tanggal),
+                "ukuran_byte": ukuran_byte,
+            }),
+            None => json!({
+                "ada": false,
+                "berkas_id": null,
+                "tanggal": null,
+                "ukuran_byte": null,
+            }),
+        }
+    }
+}
+
+/// Hitung kelengkapan per kontrak dari baris `(kontrak tujuan, berkas)`
+/// lingkup kontrak itu (berkas shared kontraknya dan berkas semua
+/// pekerjaan anggotanya). Satu berkas hanya dihitung sekali per kontrak
+/// tujuan (dedupe per id berkas, mirror tidak dobel) dan hanya masuk
+/// satu kategori. Status buku kontrak hanya dari berkas shared kontrak
+/// tujuan itu sendiri (`kontrak_id` sama dengan tujuan, jenis Buku
+/// Kontrak); buku kontrak lama menempel pekerjaan (`kontrak_id` kosong)
+/// dan shared kontrak lain yang ikut lewat pekerjaan anggota tidak
+/// dihitung ada. Bila shared-nya lebih dari satu (buat ulang menimpa,
+/// jadi seharusnya satu), yang terbaru yang dilaporkan.
+fn hitung_kelengkapan(
+    baris: impl IntoIterator<Item = (i64, BerkasKelengkapan)>,
+) -> HashMap<i64, KelengkapanKontrak> {
+    let mut hasil: HashMap<i64, KelengkapanKontrak> = HashMap::new();
+    let mut terlihat: HashSet<(i64, i64)> = HashSet::new();
+    for (kontrak_id, berkas) in baris {
+        if !terlihat.insert((kontrak_id, berkas.id)) {
+            continue;
+        }
+        let entri = hasil.entry(kontrak_id).or_default();
+        if berkas.kontrak_id == Some(kontrak_id)
+            && normalisasi_teks(&berkas.jenis_dokumen) == normalisasi_teks(JENIS_BUKU_KONTRAK)
+        {
+            let lebih_baru = match &entri.buku_kontrak {
+                None => true,
+                Some((id_lama, tanggal_lama, _)) => {
+                    (berkas.tanggal, berkas.id) > (*tanggal_lama, *id_lama)
+                }
+            };
+            if lebih_baru {
+                entri.buku_kontrak = Some((berkas.id, berkas.tanggal, berkas.ukuran_byte));
+            }
+            continue;
+        }
+        if let Some(i) = kategori_berkas(
+            &berkas.jenis_dokumen,
+            berkas.original_name.as_deref(),
+            berkas.file_name.as_deref(),
+        ) {
+            entri.jumlah[i] += 1;
+        }
+    }
+    hasil
+}
+
+/// Kontrak lolos filter kelengkapan: `hanya_kumplit` berarti skor 9/9,
+/// `hanya_belum_buku` berarti belum ada buku kontrak shared. Kontrak
+/// tanpa berkas sama sekali skornya 0 dan belum ada buku kontraknya.
+fn lolos_filter_kelengkapan(
+    kelengkapan: Option<&KelengkapanKontrak>,
+    hanya_kumplit: bool,
+    hanya_belum_buku: bool,
+) -> bool {
+    let skor = kelengkapan.map_or(0, KelengkapanKontrak::skor);
+    let ada_buku = kelengkapan.is_some_and(|k| k.buku_kontrak.is_some());
+    (!hanya_kumplit || skor == KATEGORI_KELENGKAPAN.len() as i64)
+        && (!hanya_belum_buku || !ada_buku)
+}
+
+/// Kelengkapan dan status buku kontrak untuk sekumpulan kontrak dalam
+/// query batch (dipotong per 200 kontrak), bukan satu query per kontrak.
+/// Lingkup berkas satu kontrak sama dengan daftar berkas kontrak
+/// (`kontrak_clause` di modul berkas): berkas shared kontrak itu
+/// (`tbl_berkas.kontrak_id`) atau berkas pekerjaan anggotanya (utama
+/// `id_pekerjaan` dan pivot `kontrak_pekerjaan`). Nama dan ukuran dari
+/// media pertama koleksi berkas, sama seperti resource berkas; baris
+/// diurutkan media pertama dulu dan dedupe di `hitung_kelengkapan`
+/// mengambil yang pertama per berkas.
+async fn kelengkapan_kontrak(
+    pool: &sqlx::MySqlPool,
+    kontrak_ids: &[i64],
+) -> Result<HashMap<i64, KelengkapanKontrak>, ApiError> {
+    let mut baris: Vec<(i64, BerkasKelengkapan)> = Vec::new();
+    for potong in kontrak_ids.chunks(200) {
+        let placeholders = potong.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT CAST(lingkup.kontrak_id AS SIGNED) AS kontrak_tujuan, \
+                    CAST(lingkup.id AS SIGNED) AS id, lingkup.jenis_dokumen, \
+                    CAST(lingkup.pemilik_kontrak_id AS SIGNED) AS pemilik_kontrak_id, \
+                    lingkup.tanggal, m.name AS original_name, m.file_name, \
+                    CAST(m.size AS SIGNED) AS ukuran_byte \
+             FROM ( \
+                 SELECT b.kontrak_id AS kontrak_id, b.id AS id, \
+                        b.jenis_dokumen AS jenis_dokumen, \
+                        b.kontrak_id AS pemilik_kontrak_id, \
+                        COALESCE(b.updated_at, b.created_at) AS tanggal, \
+                        b.pekerjaan_id AS pekerjaan_id \
+                 FROM tbl_berkas b WHERE b.kontrak_id IN ({placeholders}) \
+                 UNION ALL \
+                 SELECT anggota.kontrak_id AS kontrak_id, b.id AS id, \
+                        b.jenis_dokumen AS jenis_dokumen, \
+                        b.kontrak_id AS pemilik_kontrak_id, \
+                        COALESCE(b.updated_at, b.created_at) AS tanggal, \
+                        b.pekerjaan_id AS pekerjaan_id \
+                 FROM tbl_berkas b \
+                 JOIN ( \
+                     SELECT kp.kontrak_id AS kontrak_id, kp.pekerjaan_id AS pekerjaan_id \
+                     FROM kontrak_pekerjaan kp WHERE kp.kontrak_id IN ({placeholders}) \
+                     UNION \
+                     SELECT k.id AS kontrak_id, k.id_pekerjaan AS pekerjaan_id \
+                     FROM tbl_kontrak k WHERE k.id IN ({placeholders}) \
+                       AND k.id_pekerjaan IS NOT NULL AND k.id_pekerjaan <> 0 \
+                 ) anggota ON anggota.pekerjaan_id = b.pekerjaan_id \
+             ) lingkup \
+             LEFT JOIN media m \
+               ON m.model_type = 'App\\\\Models\\\\Berkas' \
+              AND m.model_id = lingkup.id \
+              AND m.collection_name = 'berkas/dokumen' \
+             ORDER BY kontrak_tujuan, lingkup.id, m.order_column, m.id"
+        );
+        let mut q = sqlx::query(&sql);
+        for _ in 0..3 {
+            for id in potong {
+                q = q.bind(id);
+            }
+        }
+        for r in q.fetch_all(pool).await.map_err(media::internal)? {
+            let kontrak_tujuan: i64 = r.try_get("kontrak_tujuan").map_err(media::internal)?;
+            baris.push((
+                kontrak_tujuan,
+                BerkasKelengkapan {
+                    id: r.try_get("id").map_err(media::internal)?,
+                    jenis_dokumen: r.try_get("jenis_dokumen").map_err(media::internal)?,
+                    original_name: r.try_get("original_name").map_err(media::internal)?,
+                    file_name: r.try_get("file_name").map_err(media::internal)?,
+                    kontrak_id: r.try_get("pemilik_kontrak_id").map_err(media::internal)?,
+                    tanggal: r.try_get("tanggal").map_err(media::internal)?,
+                    ukuran_byte: r.try_get("ukuran_byte").map_err(media::internal)?,
+                },
+            ));
+        }
+    }
+    Ok(hitung_kelengkapan(baris))
+}
+
 /// Batas hasil dari query, dijepit ke rentang wajar.
 fn parse_limit(nilai: Option<&str>) -> u64 {
     nilai
@@ -363,13 +678,17 @@ pub async fn konsolidasi(
     daftar_kontrak(state, headers, query, ModeDaftarKontrak::Konsolidasi).await
 }
 
-/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&limit=`:
+/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&hanya_kumplit=&hanya_belum_buku=&limit=`:
 /// semua kontrak yang punya minimal satu pekerjaan anggota (utama
 /// `tbl_kontrak.id_pekerjaan` atau pivot `kontrak_pekerjaan`), termasuk
-/// kontrak satu pekerjaan, untuk picker buku kontrak berbasis kontrak.
-/// Bentuk respons sama persis dengan daftar konsolidasi; `pekerjaans`
-/// adalah gabungan utama+pivot tanpa duplikat dan `jumlah_paket` jumlah
-/// anggota gabungan itu.
+/// kontrak satu pekerjaan, untuk picker/tabel buku kontrak berbasis
+/// kontrak. `pekerjaans` adalah gabungan utama+pivot tanpa duplikat dan
+/// `jumlah_paket` jumlah anggota gabungan itu. Tiap item ditambah
+/// `kelengkapan` (skor dari 9 kategori susun otomatis beserta jumlah
+/// berkas per kategori) dan `buku_kontrak` (status buku kontrak shared
+/// kontrak itu). Filter `hanya_kumplit=1` hanya menampilkan skor 9/9 dan
+/// `hanya_belum_buku=1` hanya yang belum ada buku kontrak shared-nya;
+/// keduanya bergabung dengan pencarian dan ceklis SPK yang sudah ada.
 pub async fn kontrak(
     state: State<AppState>,
     headers: HeaderMap,
@@ -379,8 +698,8 @@ pub async fn kontrak(
 }
 
 /// Daftar kontrak picker buku kontrak beserta pekerjaan anggotanya dan
-/// jumlah berkas SPK-nya, dalam tiga query (total, daftar, anggota) —
-/// bukan satu query per kontrak.
+/// jumlah berkas SPK-nya, dalam query batch (total, daftar, anggota,
+/// kelengkapan) — bukan satu query per kontrak.
 ///
 /// Default hanya kontrak yang sudah ada berkas SPK yang ditampilkan
 /// (`hanya_spk` aktif); kirim `hanya_spk=0` untuk melihat semua kontrak,
@@ -390,6 +709,17 @@ pub async fn kontrak(
 /// (default 50, maks 100); `meta.terpotong` menyatakan totalnya melebihi
 /// yang dikembalikan. Hanya admin, sama seperti endpoint buku kontrak
 /// lain. Data existing tidak diubah.
+///
+/// Mode semua (`GET /api/buku-kontrak/kontrak`) menambah `kelengkapan`
+/// dan `buku_kontrak` per item, dihitung server dari berkas shared
+/// kontrak dan semua pekerjaan anggotanya dengan aturan susun otomatis
+/// frontend yang sama persis (lihat `KATEGORI_KELENGKAPAN`), dedupe per
+/// id berkas. Filter `hanya_kumplit`/`hanya_belum_buku` disaring dari
+/// hitungan itu sebelum `limit` dan sebelum `meta.total`/`terpotong`,
+/// jadi kandidat yang lolos filter lain diambil dulu lalu kelengkapannya
+/// dihitung batch untuk semuanya; tanpa kedua filter itu kelengkapan
+/// hanya dihitung untuk halaman hasil. Daftar konsolidasi lama tidak
+/// berubah.
 async fn daftar_kontrak(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -400,9 +730,20 @@ async fn daftar_kontrak(
     require_admin(&state.pool, user.user_id).await?;
 
     let (where_sql, binds, hanya_spk, limit) = kontrak_clauses(&query, mode)?;
+    // Filter kelengkapan hanya untuk daftar berbasis kontrak; daftar
+    // konsolidasi lama dipertahankan apa adanya.
+    let hanya_kumplit = mode == ModeDaftarKontrak::Semua
+        && parse_filter_aktif(query.get("hanya_kumplit").map(String::as_str));
+    let hanya_belum_buku = mode == ModeDaftarKontrak::Semua
+        && parse_filter_aktif(query.get("hanya_belum_buku").map(String::as_str));
+    let saring_kelengkapan = hanya_kumplit || hanya_belum_buku;
 
-    let count_sql = format!("SELECT COUNT(*) FROM tbl_kontrak k{where_sql}");
-    let total: i64 = {
+    // Total sesudah filter kelengkapan baru diketahui setelah hitungan
+    // batch-nya, jadi query total dilewati bila filter itu aktif.
+    let mut total: i64 = if saring_kelengkapan {
+        0
+    } else {
+        let count_sql = format!("SELECT COUNT(*) FROM tbl_kontrak k{where_sql}");
         let mut q = sqlx::query_scalar::<_, i64>(&count_sql);
         for b in &binds {
             q = q.bind(b);
@@ -418,6 +759,9 @@ async fn daftar_kontrak(
         }
         ModeDaftarKontrak::Semua => jumlah_anggota_kontrak_sql().to_string(),
     };
+    // Filter kelengkapan disaring sebelum limit, jadi kandidatnya diambil
+    // tanpa LIMIT dulu (urutan sama) lalu dipotong sesudah penyaringan.
+    let batas_sql = if saring_kelengkapan { "" } else { " LIMIT ?" };
     let sql = format!(
         "SELECT CAST(k.id AS SIGNED) AS id, k.kode_paket, k.kode_rup, k.spk, \
                 CAST(k.tgl_spk AS CHAR) AS tgl_spk, py.nama AS penyedia_nama, \
@@ -425,23 +769,53 @@ async fn daftar_kontrak(
                 CAST({} AS SIGNED) AS jumlah_berkas_spk \
          FROM tbl_kontrak k \
          LEFT JOIN tbl_penyedia py ON py.id = k.id_penyedia{where_sql} \
-         ORDER BY jumlah_berkas_spk DESC, k.tgl_spk DESC, k.id DESC LIMIT ?",
+         ORDER BY jumlah_berkas_spk DESC, k.tgl_spk DESC, k.id DESC{batas_sql}",
         spk_count_kontrak_sql()
     );
-    let rows = {
+    let mut rows = {
         let mut q = sqlx::query(&sql);
         for b in &binds {
             q = q.bind(b);
         }
-        q.bind(limit)
-            .fetch_all(&state.pool)
-            .await
-            .map_err(media::internal)?
+        if !saring_kelengkapan {
+            q = q.bind(limit);
+        }
+        q.fetch_all(&state.pool).await.map_err(media::internal)?
     };
 
     let mut ids: Vec<i64> = Vec::with_capacity(rows.len());
     for r in &rows {
         ids.push(r.try_get("id").map_err(media::internal)?);
+    }
+
+    // Kelengkapan dan status buku kontrak mode semua, satu query batch
+    // untuk kandidat/halaman hasil (bukan per kontrak).
+    let kelengkapan = if mode == ModeDaftarKontrak::Semua {
+        kelengkapan_kontrak(&state.pool, &ids).await?
+    } else {
+        HashMap::new()
+    };
+    if saring_kelengkapan {
+        let mut lolos: Vec<bool> = Vec::with_capacity(rows.len());
+        for id in &ids {
+            lolos.push(lolos_filter_kelengkapan(
+                kelengkapan.get(id),
+                hanya_kumplit,
+                hanya_belum_buku,
+            ));
+        }
+        let mut i = 0;
+        rows.retain(|_| {
+            let keep = lolos[i];
+            i += 1;
+            keep
+        });
+        total = rows.len() as i64;
+        rows.truncate(limit as usize);
+        ids = rows
+            .iter()
+            .map(|r| r.try_get("id").map_err(media::internal))
+            .collect::<Result<Vec<i64>, ApiError>>()?;
     }
 
     // Pekerjaan anggota semua kontrak hasil dalam satu query. Mode semua
@@ -499,11 +873,12 @@ async fn daftar_kontrak(
         }
     }
 
+    let kosong = KelengkapanKontrak::default();
     let mut data: Vec<Value> = Vec::with_capacity(rows.len());
     for r in &rows {
         let id: i64 = r.try_get("id").map_err(media::internal)?;
         let jumlah_berkas_spk: i64 = r.try_get("jumlah_berkas_spk").map_err(media::internal)?;
-        data.push(json!({
+        let mut item = json!({
             "id": id,
             "kode_paket": r.try_get::<Option<String>, _>("kode_paket").map_err(media::internal)?,
             "kode_rup": r.try_get::<Option<String>, _>("kode_rup").map_err(media::internal)?,
@@ -514,7 +889,13 @@ async fn daftar_kontrak(
             "jumlah_berkas_spk": jumlah_berkas_spk,
             "ada_berkas_spk": jumlah_berkas_spk > 0,
             "pekerjaans": anggota.remove(&id).unwrap_or_default(),
-        }));
+        });
+        if mode == ModeDaftarKontrak::Semua {
+            let k = kelengkapan.get(&id).unwrap_or(&kosong);
+            item["kelengkapan"] = k.kelengkapan_json();
+            item["buku_kontrak"] = k.buku_kontrak_json();
+        }
+        data.push(item);
     }
 
     Ok(Json(json!({
@@ -523,6 +904,8 @@ async fn daftar_kontrak(
             "total": total,
             "limit": limit,
             "hanya_spk": hanya_spk,
+            "hanya_kumplit": hanya_kumplit,
+            "hanya_belum_buku": hanya_belum_buku,
             "terpotong": total > data.len() as i64,
         },
     }))
@@ -998,6 +1381,234 @@ mod tests {
         assert!(!hanya_spk);
         assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
         assert!(binds.is_empty());
+    }
+
+    fn berkas_contoh(
+        id: i64,
+        jenis_dokumen: &str,
+        original_name: Option<&str>,
+        kontrak_id: Option<i64>,
+    ) -> BerkasKelengkapan {
+        BerkasKelengkapan {
+            id,
+            jenis_dokumen: jenis_dokumen.into(),
+            original_name: original_name.map(str::to_string),
+            file_name: None,
+            kontrak_id,
+            tanggal: None,
+            ukuran_byte: None,
+        }
+    }
+
+    fn kunci_kategori(indeks: Option<usize>) -> Option<&'static str> {
+        indeks.map(|i| KATEGORI_KELENGKAPAN[i].kunci)
+    }
+
+    #[test]
+    fn kategori_kelengkapan_sama_susun_otomatis_frontend() {
+        // Tahap A jenis persis menang atas nama file: SPSE bernama berita
+        // acara negosiasi tetap SPSE, bukan nego. SPSE/Penawaran hanya
+        // dari jenis, nama mengandung tidak cukup.
+        assert_eq!(
+            kunci_kategori(kategori_berkas(
+                "SPSE",
+                Some("Berita Acara Negosiasi.pdf"),
+                None
+            )),
+            Some("spse")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Penawaran", Some("nego.pdf"), None)),
+            Some("penawaran")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Lainnya", Some("SPSE paket.pdf"), None)),
+            None
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Lainnya", Some("penawaran.pdf"), None)),
+            None
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Cover Kontrak", None, None)),
+            Some("cover")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Hasil Negosiasi", None, None)),
+            Some("nego")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("SPK", Some("cover.pdf"), None)),
+            Some("spk")
+        );
+        // Tahap B nama mengandung: nphd/suket/uji kualitas dan padanannya.
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Lainnya", Some("NPHD Desa.pdf"), None)),
+            Some("nphd")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas(
+                "Lainnya",
+                Some("Naskah Perjanjian Hibah.pdf"),
+                None
+            )),
+            Some("nphd")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Lainnya", Some("SUKET DESA X.pdf"), None)),
+            Some("suket_desa")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas(
+                "Lainnya",
+                Some("Surat Keterangan Desa.pdf"),
+                None
+            )),
+            Some("suket_desa")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas(
+                "Lainnya",
+                Some("Hasil Uji-Kualitas Beton.pdf"),
+                None
+            )),
+            Some("uji_kualitas")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Lainnya", Some("uji mutu.pdf"), None)),
+            Some("uji_kualitas")
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Lainnya", None, Some("gambar-denah.pdf"))),
+            Some("gambar")
+        );
+        // Buku kontrak hasil gabungan tidak pernah jadi kategori.
+        assert_eq!(
+            kunci_kategori(kategori_berkas("Buku Kontrak", Some("cover spk.pdf"), None)),
+            None
+        );
+        assert_eq!(
+            kunci_kategori(kategori_berkas("buku-kontrak", None, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn kelengkapan_dedupe_mirror_dan_status_shared() {
+        let mut shared = berkas_contoh(10, "Buku Kontrak", Some("buku.pdf"), Some(1));
+        shared.ukuran_byte = Some(12345);
+        let hasil = hitung_kelengkapan([
+            (1, berkas_contoh(2, "Cover Kontrak", None, Some(1))),
+            (1, berkas_contoh(2, "Cover Kontrak", None, Some(1))),
+            (1, berkas_contoh(3, "SPK", None, None)),
+            (1, shared),
+            // Kontrak 2: buku kontrak lama menempel pekerjaan (kontrak_id
+            // kosong) bukan kategori dan tidak dihitung ada; shared
+            // kontrak 1 yang ikut lewat pekerjaan anggota juga tidak.
+            (
+                2,
+                berkas_contoh(10, "Buku Kontrak", Some("buku.pdf"), Some(1)),
+            ),
+            (2, berkas_contoh(11, "Buku Kontrak", Some("lama.pdf"), None)),
+            (2, berkas_contoh(12, "Gambar", None, None)),
+        ]);
+        let k1 = &hasil[&1];
+        assert_eq!(k1.skor(), 2);
+        assert_eq!(k1.jumlah[0], 1, "cover mirror tidak dobel");
+        assert_eq!(k1.jumlah[1], 1);
+        let buku1 = k1.buku_kontrak_json();
+        assert_eq!(buku1["ada"], true);
+        assert_eq!(buku1["berkas_id"], 10);
+        assert_eq!(buku1["ukuran_byte"], 12345);
+
+        let k2 = &hasil[&2];
+        assert_eq!(k2.skor(), 1, "hanya gambar; buku kontrak bukan kategori");
+        let buku2 = k2.buku_kontrak_json();
+        assert_eq!(buku2["ada"], false);
+        assert_eq!(buku2["berkas_id"], Value::Null);
+        assert_eq!(buku2["tanggal"], Value::Null);
+        assert_eq!(buku2["ukuran_byte"], Value::Null);
+    }
+
+    #[test]
+    fn kelengkapan_json_sembilan_kategori_berurutan() {
+        let baris: Vec<(i64, BerkasKelengkapan)> = [
+            "Cover Kontrak",
+            "SPK",
+            "Nego",
+            "SPSE",
+            "Penawaran",
+            "Gambar",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, jenis)| (7, berkas_contoh(i as i64 + 1, jenis, None, None)))
+        .chain([
+            (7, berkas_contoh(20, "Lainnya", Some("nphd.pdf"), None)),
+            (
+                7,
+                berkas_contoh(21, "Lainnya", Some("suket desa.pdf"), None),
+            ),
+            (
+                7,
+                berkas_contoh(22, "Lainnya", Some("uji kualitas.pdf"), None),
+            ),
+        ])
+        .collect();
+        let hasil = hitung_kelengkapan(baris);
+        let json = hasil[&7].kelengkapan_json();
+        assert_eq!(json["skor"], 9);
+        assert_eq!(json["total"], 9);
+        let kunci: Vec<&str> = json["kategori"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k["kunci"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kunci,
+            [
+                "cover",
+                "spk",
+                "nego",
+                "spse",
+                "penawaran",
+                "gambar",
+                "nphd",
+                "suket_desa",
+                "uji_kualitas"
+            ]
+        );
+        assert!(json["kategori"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k["ada"] == true && k["jumlah"] == 1));
+    }
+
+    #[test]
+    fn filter_kumplit_dan_belum_buku() {
+        assert!(parse_filter_aktif(Some("1")));
+        assert!(parse_filter_aktif(Some(" true ")));
+        assert!(!parse_filter_aktif(None));
+        assert!(!parse_filter_aktif(Some("0")));
+        assert!(!parse_filter_aktif(Some("tidak")));
+
+        let kumplit = KelengkapanKontrak {
+            jumlah: [1; 9],
+            buku_kontrak: None,
+        };
+        assert!(lolos_filter_kelengkapan(Some(&kumplit), true, false));
+        assert!(lolos_filter_kelengkapan(Some(&kumplit), true, true));
+        let kurang = KelengkapanKontrak {
+            jumlah: [1, 1, 1, 1, 1, 1, 1, 1, 0],
+            buku_kontrak: Some((5, None, Some(10))),
+        };
+        assert!(!lolos_filter_kelengkapan(Some(&kurang), true, false));
+        assert!(!lolos_filter_kelengkapan(Some(&kurang), false, true));
+        assert!(lolos_filter_kelengkapan(Some(&kurang), false, false));
+        assert!(!lolos_filter_kelengkapan(None, true, false));
+        assert!(lolos_filter_kelengkapan(None, false, true));
     }
 
     #[test]
