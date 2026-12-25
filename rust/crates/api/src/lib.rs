@@ -1228,6 +1228,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/nphd-data", get(nphd_data::index))
         .route(
+            "/api/buku-kontrak/kontrak",
+            get(buku_kontrak::kontrak),
+        )
+        .route(
             "/api/buku-kontrak/konsolidasi",
             get(buku_kontrak::konsolidasi),
         )
@@ -1777,6 +1781,14 @@ mod tests {
     /// berhasil dibangun dengan rute GET baru di samping konversi/simpan.
     #[tokio::test]
     async fn buku_kontrak_konsolidasi_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute daftar kontrak buku kontrak berbasis kontrak:
+    /// pola statis `/api/buku-kontrak/kontrak` harus berdampingan dengan
+    /// konsolidasi/pekerjaan/preview tanpa panik registrasi.
+    #[tokio::test]
+    async fn buku_kontrak_kontrak_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 

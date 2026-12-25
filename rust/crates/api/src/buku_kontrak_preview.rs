@@ -2,7 +2,7 @@
 //! sudah ada di server, tanpa browser mengunduh semua sumber lalu
 //! mengunggah hasil gabungan utuh.
 //!
-//! Alur: klien mengirim manifest susunan (`pekerjaan_id` + daftar
+//! Alur: klien mengirim manifest susunan (`kontrak_id` + daftar
 //! `berkas_id` urut gabung + halaman terpilih), server membaca file
 //! langsung dari storage media, mengonversi non-PDF (ONLYOFFICE untuk
 //! dokumen/spreadsheet, tanam gambar untuk jpg/png/webp/gif/bmp),
@@ -11,11 +11,19 @@
 //! bertoken di direktori non-publik. Simpan mempromosikan file preview
 //! itu apa adanya, jadi yang di-preview persis yang tersimpan. Jalur
 //! `buat-simpan` memakai pipeline yang sama lalu langsung menyimpan
-//! hasilnya sebagai berkas, tanpa preview dan tanpa token.
+//! hasilnya sebagai berkas, tanpa preview dan tanpa token. Hasil simpan
+//! adalah berkas shared kontrak itu (satu baris, `kontrak_id` terisi,
+//! `pekerjaan_id` primer anggota) dan menimpa buku kontrak shared lama
+//! kontrak yang sama.
 //!
-//! Hanya admin. Setiap `berkas_id` wajib milik pekerjaan tujuan atau
-//! mirror kontraknya. Jalur browser lama (edit halaman, manual upload)
-//! tetap ada; modul ini tidak mengubah data existing dan tanpa migrasi.
+//! Hanya admin. Setiap `berkas_id` wajib milik kontrak tujuan atau
+//! pekerjaan anggotanya (utama maupun pivot); berkas kontrak lain jadi
+//! peringatan dan tidak ikut tergabung. `pekerjaan_id` lama tetap
+//! diterima untuk kompatibilitas (lingkup pekerjaan seperti sebelumnya,
+//! tanpa shared dan tanpa timpa); bila keduanya dikirim, `kontrak_id`
+//! yang dipakai. Token preview terikat user dan kontraknya. Jalur
+//! browser lama (edit halaman, manual upload) tetap ada; modul ini tidak
+//! mengubah data existing selain timpa shared di atas dan tanpa migrasi.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -78,30 +86,85 @@ pub struct ItemManifest {
 
 #[derive(Debug, Deserialize)]
 pub struct PreviewRequest {
-    pub pekerjaan_id: i64,
+    /// Kontrak tujuan (jalur utama berbasis kontrak).
+    #[serde(default)]
+    pub kontrak_id: Option<i64>,
+    /// Pekerjaan tujuan lama, hanya untuk kompatibilitas.
+    #[serde(default)]
+    pub pekerjaan_id: Option<i64>,
     pub items: Vec<ItemManifest>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SimpanPreviewRequest {
     pub token: String,
-    /// Nama file hasil, mengikuti flow existing
-    /// (`Buku Kontrak - {nama pekerjaan}.pdf`). Jenis dokumen tetap dari
-    /// server; keterangan kategori belum ada hanya ditampilkan klien dan
-    /// tidak disimpan, sama seperti flow lama.
+    /// Nama file hasil. Jenis dokumen tetap dari server; keterangan
+    /// kategori belum ada hanya ditampilkan klien dan tidak disimpan,
+    /// sama seperti flow lama.
     #[serde(default)]
     pub nama_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct BuatSimpanRequest {
-    pub pekerjaan_id: i64,
+    /// Kontrak tujuan (jalur utama berbasis kontrak).
+    #[serde(default)]
+    pub kontrak_id: Option<i64>,
+    /// Pekerjaan tujuan lama, hanya untuk kompatibilitas.
+    #[serde(default)]
+    pub pekerjaan_id: Option<i64>,
     pub items: Vec<ItemManifest>,
-    /// Nama file hasil, mengikuti flow existing
-    /// (`Buku Kontrak - {nama pekerjaan}.pdf`). Jenis dokumen tetap dari
-    /// server.
+    /// Nama file hasil. Jenis dokumen tetap dari server.
     #[serde(default)]
     pub nama_file: Option<String>,
+}
+
+/// Tujuan buku kontrak dari request: kontrak adalah jalur utama;
+/// `pekerjaan_id` lama hanya dipakai bila `kontrak_id` tidak dikirim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tujuan {
+    Kontrak(i64),
+    Pekerjaan(i64),
+}
+
+fn tujuan_dari(kontrak_id: Option<i64>, pekerjaan_id: Option<i64>) -> Result<Tujuan, ApiError> {
+    match (kontrak_id, pekerjaan_id) {
+        (Some(kid), _) => Ok(Tujuan::Kontrak(kid)),
+        (None, Some(pid)) => Ok(Tujuan::Pekerjaan(pid)),
+        (None, None) => Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Kontrak tujuan wajib diisi.",
+        )),
+    }
+}
+
+/// Tujuan yang sudah divalidasi ke database. Untuk kontrak,
+/// `pekerjaan_id` adalah pekerjaan primer anggota (untuk baris shared);
+/// untuk jalur lama, `kontrak_id` kosong dan `pekerjaan_id` pekerjaan
+/// tujuannya sendiri.
+#[derive(Debug, Clone, Copy)]
+struct TujuanTerselesaikan {
+    kontrak_id: Option<i64>,
+    pekerjaan_id: i64,
+}
+
+async fn selesaikan_tujuan(
+    state: &AppState,
+    tujuan: Tujuan,
+) -> Result<TujuanTerselesaikan, ApiError> {
+    match tujuan {
+        Tujuan::Kontrak(kid) => Ok(TujuanTerselesaikan {
+            kontrak_id: Some(kid),
+            pekerjaan_id: berkas::pekerjaan_primer_kontrak(&state.pool, kid).await?,
+        }),
+        Tujuan::Pekerjaan(pid) => {
+            berkas::ensure_pekerjaan_exists(&state.pool, pid).await?;
+            Ok(TujuanTerselesaikan {
+                kontrak_id: None,
+                pekerjaan_id: pid,
+            })
+        }
+    }
 }
 
 /// Berkas yang gagal ikut digabung, dilaporkan ke klien supaya user
@@ -462,10 +525,14 @@ fn gabungkan_pdf(
     Ok((bytes, total_halaman, peringatan))
 }
 
-/// Satu preview sementara yang menunggu disimpan.
+/// Satu preview sementara yang menunggu disimpan. Token terikat user
+/// pemilik dan kontrak tujuannya (`kontrak_id` kosong hanya untuk preview
+/// jalur lama per pekerjaan); simpan-preview menyimpan shared sesuai
+/// kontrak token ini, bukan kontrak dari request simpan.
 #[derive(Clone)]
 struct EntriPreview {
     user_id: u64,
+    kontrak_id: Option<i64>,
     pekerjaan_id: i64,
     path: PathBuf,
     halaman: usize,
@@ -572,28 +639,39 @@ struct HasilGabungan {
 }
 
 /// Pipeline bersama preview dan buat-simpan: validasi manifest dan lingkup
-/// berkas (termasuk mirror kontrak), baca file dari storage, konversi
-/// non-PDF, gabung lopdf, kompres preset `less`. Berkas yang gagal jadi
-/// `warnings`; hanya gagal bila tidak ada satu pun berkas yang berhasil
-/// digabung atau batas pipeline dilanggar.
+/// berkas, baca file dari storage, konversi non-PDF, gabung lopdf, kompres
+/// preset `less`. Pada jalur kontrak setiap berkas wajib milik kontrak itu
+/// atau pekerjaan anggotanya; berkas kontrak lain jadi `warnings` dan
+/// tidak ikut tergabung. Hanya gagal bila tidak ada satu pun berkas yang
+/// berhasil digabung atau batas pipeline dilanggar.
 async fn gabung_dari_manifest(
     state: &AppState,
-    pekerjaan_id: i64,
+    tujuan: &TujuanTerselesaikan,
     items: &[ItemManifest],
 ) -> Result<HasilGabungan, ApiError> {
     validasi_manifest(items)?;
-    berkas::ensure_pekerjaan_exists(&state.pool, pekerjaan_id).await?;
 
-    // Selesaikan berkas + media dalam lingkup pekerjaan (termasuk mirror
-    // kontrak). Yang tidak ditemukan jadi peringatan, bukan bocoran
-    // keberadaan berkas pekerjaan lain.
+    // Selesaikan berkas + media dalam lingkup tujuan. Yang tidak
+    // ditemukan jadi peringatan, bukan bocoran keberadaan berkas
+    // kontrak/pekerjaan lain.
     let mut peringatan: Vec<PeringatanBerkas> = Vec::new();
     let mut antrean: Vec<(ItemManifest, String, media::MediaInfo)> = Vec::new();
     let mut total_bytes: u64 = 0;
     for item in items {
-        match berkas::berkas_dalam_lingkup_pekerjaan(&state.pool, pekerjaan_id, item.berkas_id)
-            .await?
-        {
+        let ditemukan = match tujuan.kontrak_id {
+            Some(kid) => {
+                berkas::berkas_dalam_lingkup_kontrak(&state.pool, kid, item.berkas_id).await?
+            }
+            None => {
+                berkas::berkas_dalam_lingkup_pekerjaan(
+                    &state.pool,
+                    tujuan.pekerjaan_id,
+                    item.berkas_id,
+                )
+                .await?
+            }
+        };
+        match ditemukan {
             Some((row, media_info)) => {
                 total_bytes = total_bytes.saturating_add(media_info.size);
                 let nama = if media_info.name.trim().is_empty() {
@@ -607,7 +685,11 @@ async fn gabung_dari_manifest(
             None => peringatan.push(PeringatanBerkas {
                 berkas_id: item.berkas_id,
                 nama: format!("berkas {}", item.berkas_id),
-                alasan: "tidak ditemukan di berkas pekerjaan ini".into(),
+                alasan: if tujuan.kontrak_id.is_some() {
+                    "tidak ditemukan di berkas kontrak ini".into()
+                } else {
+                    "tidak ditemukan di berkas pekerjaan ini".into()
+                },
             }),
         }
     }
@@ -764,6 +846,45 @@ async fn gabung_dari_manifest(
     })
 }
 
+/// Simpan hasil gabungan sesuai tujuan: jalur kontrak menyimpan shared
+/// sekali (jenis `Buku Kontrak` dari server, `kontrak_id` terisi,
+/// `pekerjaan_id` primer) dan menimpa shared lama kontrak yang sama;
+/// jalur lama per pekerjaan seperti sebelumnya, tanpa timpa.
+async fn simpan_hasil(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: u64,
+    tujuan: &TujuanTerselesaikan,
+    upload: &media::Upload,
+) -> Result<serde_json::Value, ApiError> {
+    match tujuan.kontrak_id {
+        Some(kid) => {
+            berkas::simpan_berkas_shared_kontrak(
+                state,
+                headers,
+                user_id,
+                tujuan.pekerjaan_id,
+                kid,
+                JENIS_BUKU_KONTRAK,
+                upload,
+            )
+            .await
+        }
+        None => {
+            berkas::simpan_berkas_baru(
+                state,
+                headers,
+                user_id,
+                tujuan.pekerjaan_id,
+                None,
+                JENIS_BUKU_KONTRAK,
+                upload,
+            )
+            .await
+        }
+    }
+}
+
 /// `POST /api/buku-kontrak/preview` (JSON manifest): gabungkan berkas
 /// server sesuai susunan dan buat preview sementara bertoken. Hanya admin.
 pub async fn preview(
@@ -773,7 +894,8 @@ pub async fn preview(
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
-    let hasil = gabung_dari_manifest(&state, req.pekerjaan_id, &req.items).await?;
+    let tujuan = selesaikan_tujuan(&state, tujuan_dari(req.kontrak_id, req.pekerjaan_id)?).await?;
+    let hasil = gabung_dari_manifest(&state, &tujuan, &req.items).await?;
 
     let dir = dir_preview();
     tokio::fs::create_dir_all(&dir).await.map_err(|e| {
@@ -793,7 +915,8 @@ pub async fn preview(
     let kedaluwarsa_unix = chrono::Utc::now().timestamp() + UMUR_PREVIEW.as_secs() as i64;
     let token = daftarkan_preview(EntriPreview {
         user_id: user.user_id,
-        pekerjaan_id: req.pekerjaan_id,
+        kontrak_id: tujuan.kontrak_id,
+        pekerjaan_id: tujuan.pekerjaan_id,
         path,
         halaman: hasil.halaman,
         ukuran: hasil.ukuran,
@@ -803,7 +926,8 @@ pub async fn preview(
     Ok(Json(json!({
         "data": {
             "token": token,
-            "pekerjaan_id": req.pekerjaan_id,
+            "kontrak_id": tujuan.kontrak_id,
+            "pekerjaan_id": tujuan.pekerjaan_id,
             "halaman": hasil.halaman,
             "ukuran": hasil.ukuran,
             "warnings": hasil.warnings,
@@ -815,9 +939,10 @@ pub async fn preview(
 
 /// `POST /api/buku-kontrak/buat-simpan` (JSON manifest + `nama_file`):
 /// gabungkan berkas server sesuai susunan lalu langsung simpan hasilnya
-/// sebagai berkas pekerjaan jenis `Buku Kontrak`, tanpa preview dan tanpa
-/// token. Hanya admin. Respons membawa berkas tersimpan beserta jumlah
-/// halaman, ukuran, dan `warnings` berkas yang gagal ikut digabung.
+/// sebagai berkas shared kontrak jenis `Buku Kontrak` (menimpa shared
+/// lama kontrak yang sama), tanpa preview dan tanpa token. Hanya admin.
+/// Respons membawa berkas tersimpan beserta jumlah halaman, ukuran, dan
+/// `warnings` berkas yang gagal ikut digabung.
 pub async fn buat_simpan(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -825,7 +950,8 @@ pub async fn buat_simpan(
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
-    let hasil = gabung_dari_manifest(&state, req.pekerjaan_id, &req.items).await?;
+    let tujuan = selesaikan_tujuan(&state, tujuan_dari(req.kontrak_id, req.pekerjaan_id)?).await?;
+    let hasil = gabung_dari_manifest(&state, &tujuan, &req.items).await?;
 
     let nama_file = req
         .nama_file
@@ -838,18 +964,10 @@ pub async fn buat_simpan(
         original_name: nama_file,
         bytes: hasil.bytes,
     };
-    let data = berkas::simpan_berkas_baru(
-        &state,
-        &headers,
-        user.user_id,
-        req.pekerjaan_id,
-        None,
-        JENIS_BUKU_KONTRAK,
-        &upload,
-    )
-    .await?;
+    let data = simpan_hasil(&state, &headers, user.user_id, &tujuan, &upload).await?;
     tracing::info!(
-        pekerjaan_id = req.pekerjaan_id,
+        kontrak_id = tujuan.kontrak_id,
+        pekerjaan_id = tujuan.pekerjaan_id,
         halaman = hasil.halaman,
         ukuran = hasil.ukuran,
         peringatan = hasil.warnings.len(),
@@ -891,9 +1009,11 @@ pub async fn ambil_preview(
 }
 
 /// `POST /api/buku-kontrak/simpan-preview` (JSON token): promosikan file
-/// preview jadi berkas pekerjaan jenis `Buku Kontrak`, tanpa gabung ulang
-/// dan tanpa upload ulang. Token sekali pakai; bila simpan gagal token
-/// dikembalikan selama belum kedaluwarsa supaya bisa dicoba lagi.
+/// preview jadi berkas shared kontrak token itu jenis `Buku Kontrak`
+/// (menimpa shared lama kontrak yang sama), tanpa gabung ulang dan tanpa
+/// upload ulang. Token sekali pakai dan terikat user+kontrak; bila simpan
+/// gagal token dikembalikan selama belum kedaluwarsa supaya bisa dicoba
+/// lagi, dan shared lama tetap utuh.
 pub async fn simpan_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -916,7 +1036,13 @@ pub async fn simpan_preview(
                 "Hasil buku kontrak harus berupa file PDF.",
             ));
         }
-        berkas::ensure_pekerjaan_exists(&state.pool, entri.pekerjaan_id).await?;
+        // Tujuan dari token, divalidasi ulang: kontrak harus masih ada
+        // dan beranggota, pekerjaan primer ditentukan segar.
+        let tujuan = selesaikan_tujuan(
+            &state,
+            tujuan_dari(entri.kontrak_id, Some(entri.pekerjaan_id))?,
+        )
+        .await?;
         let nama_file = req
             .nama_file
             .as_deref()
@@ -928,22 +1054,14 @@ pub async fn simpan_preview(
             original_name: nama_file,
             bytes: isi,
         };
-        berkas::simpan_berkas_baru(
-            &state,
-            &headers,
-            user.user_id,
-            entri.pekerjaan_id,
-            None,
-            JENIS_BUKU_KONTRAK,
-            &upload,
-        )
-        .await
+        simpan_hasil(&state, &headers, user.user_id, &tujuan, &upload).await
     }
     .await;
 
     match hasil {
         Ok(data) => {
             tracing::info!(
+                kontrak_id = entri.kontrak_id,
                 pekerjaan_id = entri.pekerjaan_id,
                 halaman = entri.halaman,
                 ukuran = entri.ukuran,
@@ -1110,28 +1228,27 @@ mod tests {
         assert!(gambar_ke_pdf(b"bukan gambar").is_err());
     }
 
-    /// Kontrak request buat-simpan yang dipakai frontend: manifest sama
-    /// dengan preview plus `nama_file`; `halaman: null` berarti semua
-    /// halaman. Bentuk `warnings` respons juga dikunci di sini.
+    /// Kontrak request buat-simpan yang dipakai frontend: `kontrak_id`
+    /// plus manifest sama dengan preview dan `nama_file`; `halaman: null`
+    /// berarti semua halaman. Bentuk `warnings` respons juga dikunci di
+    /// sini.
     #[test]
     fn kontrak_request_buat_simpan() {
         let req: BuatSimpanRequest = serde_json::from_value(json!({
-            "pekerjaan_id": 42,
+            "kontrak_id": 42,
             "items": [
                 { "berkas_id": 7, "halaman": null },
                 { "berkas_id": 8, "halaman": [0, 2] },
             ],
-            "nama_file": "Buku Kontrak - Paket Contoh.pdf",
+            "nama_file": "Buku Kontrak.pdf",
         }))
         .unwrap();
-        assert_eq!(req.pekerjaan_id, 42);
+        assert_eq!(req.kontrak_id, Some(42));
+        assert_eq!(req.pekerjaan_id, None);
         assert_eq!(req.items.len(), 2);
         assert_eq!(req.items[0].halaman, None);
         assert_eq!(req.items[1].halaman, Some(vec![0, 2]));
-        assert_eq!(
-            req.nama_file.as_deref(),
-            Some("Buku Kontrak - Paket Contoh.pdf")
-        );
+        assert_eq!(req.nama_file.as_deref(), Some("Buku Kontrak.pdf"));
         assert!(validasi_manifest(&req.items).is_ok());
 
         let warnings = serde_json::to_value(vec![PeringatanBerkas {
@@ -1144,6 +1261,33 @@ mod tests {
             warnings,
             json!([{ "berkas_id": 7, "nama": "spk.pdf", "alasan": "isi berkas bukan PDF" }])
         );
+    }
+
+    #[test]
+    fn tujuan_kontrak_jalur_utama_pekerjaan_lama_kompatibel() {
+        assert_eq!(tujuan_dari(Some(9), None).unwrap(), Tujuan::Kontrak(9));
+        // Keduanya dikirim: kontrak yang dipakai.
+        assert_eq!(tujuan_dari(Some(9), Some(42)).unwrap(), Tujuan::Kontrak(9));
+        // Jalur lama per pekerjaan tetap diterima.
+        assert_eq!(tujuan_dari(None, Some(42)).unwrap(), Tujuan::Pekerjaan(42));
+        assert!(tujuan_dari(None, None).is_err());
+
+        // Request preview lama (hanya pekerjaan_id) tetap terparse, dan
+        // request baru (hanya kontrak_id) juga.
+        let lama: PreviewRequest = serde_json::from_value(json!({
+            "pekerjaan_id": 42,
+            "items": [{ "berkas_id": 7, "halaman": null }],
+        }))
+        .unwrap();
+        assert_eq!(lama.kontrak_id, None);
+        assert_eq!(lama.pekerjaan_id, Some(42));
+        let baru: PreviewRequest = serde_json::from_value(json!({
+            "kontrak_id": 9,
+            "items": [{ "berkas_id": 7, "halaman": null }],
+        }))
+        .unwrap();
+        assert_eq!(baru.kontrak_id, Some(9));
+        assert_eq!(baru.pekerjaan_id, None);
     }
 
     #[test]
@@ -1204,6 +1348,7 @@ mod tests {
         (
             EntriPreview {
                 user_id,
+                kontrak_id: Some(9),
                 pekerjaan_id: 42,
                 path: path.clone(),
                 halaman: 3,
@@ -1223,8 +1368,10 @@ mod tests {
         assert!(klaim_preview(&token, 8).is_err());
         // Pemilik bisa membaca tanpa menghabiskan token.
         assert_eq!(entri_milik(&token, 7).unwrap().halaman, 3);
-        // Klaim sekali pakai.
+        // Klaim sekali pakai, dan token terikat kontraknya: simpan-preview
+        // menyimpan shared kontrak 9 dari token, bukan dari request.
         let diklaim = klaim_preview(&token, 7).unwrap();
+        assert_eq!(diklaim.kontrak_id, Some(9));
         assert_eq!(diklaim.pekerjaan_id, 42);
         assert!(klaim_preview(&token, 7).is_err());
         // Dikembalikan (simpan gagal) bisa diklaim lagi.

@@ -176,6 +176,102 @@ pub(crate) async fn berkas_dalam_lingkup_pekerjaan(
     Ok(media.map(|m| (row, m)))
 }
 
+/// Satu berkas beserta media pertamanya, hanya bila berkas itu milik
+/// kontrak yang diminta (`tbl_berkas.kontrak_id`) atau milik pekerjaan
+/// anggota kontrak itu (utama `id_pekerjaan` maupun pivot
+/// `kontrak_pekerjaan`) — klausa yang sama dengan daftar berkas kontrak
+/// (`kontrak_clause`). Dipakai gabung buku kontrak berbasis kontrak supaya
+/// klien tidak bisa mencomot berkas kontrak lain lewat `berkas_id`.
+/// `None` berarti tidak ditemukan dalam lingkup itu, atau berkas tidak
+/// punya media.
+pub(crate) async fn berkas_dalam_lingkup_kontrak(
+    pool: &MySqlPool,
+    kontrak_id: i64,
+    berkas_id: i64,
+) -> Result<Option<(BerkasRow, media::MediaInfo)>, ApiError> {
+    let sql = format!("{SELECT_BERKAS} WHERE id = ? AND {}", kontrak_clause());
+    let row = sqlx::query(&sql)
+        .bind(berkas_id)
+        .bind(kontrak_id)
+        .bind(kontrak_id)
+        .bind(kontrak_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(internal)?;
+    let Some(row) = row else { return Ok(None) };
+    let row = map_row(&row).map_err(internal)?;
+    let media = media::first_media(pool, MODEL, row.id as u64, COLLECTION)
+        .await
+        .map_err(internal)?;
+    Ok(media.map(|m| (row, m)))
+}
+
+/// Pekerjaan primer untuk berkas shared satu kontrak: pekerjaan utama
+/// kontrak (`id_pekerjaan`) bila anggota yang valid, selain itu anggota
+/// pivot pertama. `None` bila kontrak tidak punya anggota valid sama
+/// sekali. Baris shared hanya butuh satu `pekerjaan_id` primer karena
+/// `kontrak_id`-nya yang membuat berkas tampil di halaman kontrak dan
+/// sebagai mirror di semua pekerjaan anggota.
+fn pilih_pekerjaan_primer(utama_valid: Option<i64>, pivot: &[i64]) -> Option<i64> {
+    utama_valid.or_else(|| pivot.first().copied())
+}
+
+/// Validasi kontrak tujuan buku kontrak dan tentukan pekerjaan primernya:
+/// kontrak harus ada dan punya minimal satu pekerjaan anggota yang valid
+/// (utama yang benar-benar ada di `tbl_pekerjaan`, atau pivot — pivot
+/// dijamin FK). Mengembalikan id pekerjaan primer untuk baris shared.
+pub(crate) async fn pekerjaan_primer_kontrak(
+    pool: &MySqlPool,
+    kontrak_id: i64,
+) -> Result<i64, ApiError> {
+    let utama: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT CAST(id_pekerjaan AS SIGNED) FROM tbl_kontrak WHERE id = ?")
+            .bind(kontrak_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(internal)?;
+    let Some(utama) = utama else {
+        let mut errs = BTreeMap::new();
+        foto::add(
+            &mut errs,
+            "kontrak_id",
+            "Kontrak yang dipilih tidak ditemukan.".into(),
+        );
+        return Err(ApiError::validation("The given data was invalid.", errs));
+    };
+    // `id_pekerjaan` tidak punya FK, jadi pekerjaan utama hanya dihitung
+    // anggota valid bila baris pekerjaannya benar-benar ada.
+    let utama_valid = match utama.filter(|p| *p != 0) {
+        Some(p) => {
+            let ada: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tbl_pekerjaan WHERE id = ?")
+                .bind(p)
+                .fetch_one(pool)
+                .await
+                .map_err(internal)?;
+            (ada > 0).then_some(p)
+        }
+        None => None,
+    };
+    let pivot: Vec<i64> = sqlx::query_scalar(
+        "SELECT CAST(kp.pekerjaan_id AS SIGNED) FROM kontrak_pekerjaan kp \
+         JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+         WHERE kp.kontrak_id = ? ORDER BY kp.pekerjaan_id",
+    )
+    .bind(kontrak_id)
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+    pilih_pekerjaan_primer(utama_valid, &pivot).ok_or_else(|| {
+        let mut errs = BTreeMap::new();
+        foto::add(
+            &mut errs,
+            "kontrak_id",
+            "Kontrak ini belum punya pekerjaan anggota.".into(),
+        );
+        ApiError::validation("The given data was invalid.", errs)
+    })
+}
+
 pub(crate) async fn find_row<'e, E>(exec: E, id: i64) -> Result<Option<BerkasRow>, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = MySql>,
@@ -1039,6 +1135,106 @@ pub(crate) async fn simpan_berkas_baru(
     resource(&state.pool, &state.app_url, &row, true).await
 }
 
+/// SQL baris shared lama yang ditimpa buat ulang: jenis yang sama,
+/// `kontrak_id` yang sama, bukan baris yang baru disimpan. Baris lama
+/// `kontrak_id` NULL tidak pernah cocok (`kontrak_id = ?` bernilai NULL),
+/// jadi buku kontrak lama tanpa kontrak tidak diubah dan tidak dihapus.
+fn sql_shared_lama() -> &'static str {
+    "SELECT CAST(id AS SIGNED) FROM tbl_berkas \
+     WHERE jenis_dokumen = ? AND kontrak_id = ? AND id <> ? ORDER BY id"
+}
+
+/// Simpan berkas shared satu kontrak (satu baris, `kontrak_id` terisi,
+/// `pekerjaan_id` pekerjaan primer anggota) sekaligus menimpa shared lama
+/// kontrak yang sama: sesudah baris baru dan media-nya tersimpan, shared
+/// lama berjenis sama pada kontrak itu dihapus beserta media-nya, dalam
+/// satu transaksi yang sama. Bila simpan baru gagal di titik mana pun,
+/// transaksi rollback dan shared lama tetap utuh; direktori media lama
+/// hanya dihapus sesudah commit. Dipakai simpan buku kontrak berbasis
+/// kontrak di semua jalur (simpan, buat-simpan, simpan-preview); validasi
+/// ukuran dan otorisasi adalah tanggung jawab pemanggil.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn simpan_berkas_shared_kontrak(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: u64,
+    pekerjaan_primer: i64,
+    kontrak_id: i64,
+    jenis: &str,
+    upload: &media::Upload,
+) -> Result<Value, ApiError> {
+    let url = format!("{}/api/berkas", state.app_url.trim_end_matches('/'));
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    let id = sqlx::query(
+        "INSERT INTO tbl_berkas (pekerjaan_id, kontrak_id, jenis_dokumen, uploaded_by, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())",
+    )
+    .bind(pekerjaan_primer)
+    .bind(kontrak_id)
+    .bind(jenis)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(internal)?
+    .last_insert_id() as i64;
+    let row = find_row(&mut *tx, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| internal("berkas baru tidak terbaca"))?;
+    changes::log(
+        &mut tx,
+        headers,
+        user_id,
+        &changes::BERKAS,
+        "created",
+        id,
+        None,
+        Some(attributes(&row)),
+        Some(pekerjaan_primer),
+        &url,
+    )
+    .await?;
+    let mime = media::mime_for_name(&upload.original_name);
+    let stored = media::attach(&mut tx, MODEL, id as u64, COLLECTION, upload, mime, false).await?;
+
+    // Timpa shared lama kontrak yang sama. Baris baru sudah ada di
+    // transaksi ini, jadi `id <> ?` menjaga baris baru tidak ikut terhapus.
+    // Kegagalan di sini rollback seluruh transaksi (shared lama utuh) dan
+    // file media baru yang sudah tertulis dibersihkan.
+    let timpa = async {
+        let lama: Vec<i64> = sqlx::query_scalar(sql_shared_lama())
+            .bind(jenis)
+            .bind(kontrak_id)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(internal)?;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for lama_id in lama {
+            let lama_row = find_row(&mut *tx, lama_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(ApiError::not_found)?;
+            dirs.extend(delete_in_tx(&mut tx, headers, user_id, &lama_row, &url).await?);
+        }
+        Ok::<Vec<PathBuf>, ApiError>(dirs)
+    }
+    .await;
+    let dirs = match timpa {
+        Ok(dirs) => dirs,
+        Err(e) => {
+            media::remove_dirs(&[stored.dir]).await;
+            return Err(e);
+        }
+    };
+    if let Err(e) = tx.commit().await {
+        media::remove_dirs(&[stored.dir]).await;
+        return Err(internal(e));
+    }
+    media::remove_dirs(&dirs).await;
+
+    resource(&state.pool, &state.app_url, &row, true).await
+}
+
 /// `PUT` dan `PATCH /api/berkas/{id}`. Field yang tidak dikirim tidak diubah.
 pub async fn update(
     State(state): State<AppState>,
@@ -1536,6 +1732,30 @@ mod tests {
             3,
             "{clause}"
         );
+    }
+
+    #[test]
+    fn primer_kontrak_utama_valid_lalu_pivot_pertama() {
+        // Utama valid menang, walau juga ada di pivot.
+        assert_eq!(pilih_pekerjaan_primer(Some(10), &[10, 11]), Some(10));
+        assert_eq!(pilih_pekerjaan_primer(Some(10), &[11]), Some(10));
+        // Utama kosong/tidak valid: anggota pivot pertama.
+        assert_eq!(pilih_pekerjaan_primer(None, &[11, 12]), Some(11));
+        // Tanpa anggota valid: tidak ada primer, kontrak ditolak.
+        assert_eq!(pilih_pekerjaan_primer(None, &[]), None);
+    }
+
+    #[test]
+    fn sql_timpa_shared_hanya_kontrak_yang_sama() {
+        let sql = sql_shared_lama();
+        // Jenis sama, kontrak sama, bukan baris baru.
+        assert!(sql.contains("jenis_dokumen = ?"), "{sql}");
+        assert!(sql.contains("kontrak_id = ?"), "{sql}");
+        assert!(sql.contains("id <> ?"), "{sql}");
+        assert_eq!(sql.matches('?').count(), 3, "{sql}");
+        // Baris lama kontrak_id NULL tidak pernah cocok dengan `= ?`,
+        // jadi tidak ada klausa yang menyentuhnya.
+        assert!(!sql.contains("IS NULL"), "{sql}");
     }
 
     #[test]

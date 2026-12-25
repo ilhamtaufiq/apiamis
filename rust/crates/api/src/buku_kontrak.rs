@@ -1,7 +1,10 @@
-//! Buku kontrak: daftar kontrak konsolidasi untuk picker, konversi dokumen
-//! non-PDF ke PDF, simpan hasil gabungan browser sebagai berkas pekerjaan,
-//! dan kompres hasil gabungan. Jalur gabung+preview server-side ada di
-//! `buku_kontrak_preview`. Hanya admin.
+//! Buku kontrak berbasis kontrak: daftar kontrak untuk picker (semua
+//! kontrak beranggota, termasuk satu pekerjaan; daftar konsolidasi lama
+//! dipertahankan), konversi dokumen non-PDF ke PDF, simpan hasil gabungan
+//! browser sebagai berkas shared kontrak (satu baris, tampil di kontrak
+//! dan mirror di semua pekerjaan anggota; buat ulang menimpa shared lama
+//! kontrak yang sama), dan kompres hasil gabungan. Jalur gabung+preview
+//! server-side ada di `buku_kontrak_preview`. Hanya admin.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -242,17 +245,51 @@ fn escape_like(term: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// Klausa WHERE daftar konsolidasi beserta bind-nya. Konsolidasi berarti
+/// Mode daftar kontrak picker buku kontrak. `Konsolidasi` adalah daftar
+/// lama (kontrak multi-paket pada pivot); `Semua` adalah daftar berbasis
+/// kontrak (semua kontrak beranggota, termasuk satu pekerjaan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeDaftarKontrak {
+    Konsolidasi,
+    Semua,
+}
+
+/// Jumlah pekerjaan anggota satu kontrak `k`: gabungan pekerjaan utama
+/// (`tbl_kontrak.id_pekerjaan`, hanya bila baris pekerjaannya benar-benar
+/// ada) dan pivot `kontrak_pekerjaan`, tanpa duplikat bila utama juga ada
+/// di pivot. Dihitung sebagai pivot + 1 untuk utama valid di luar pivot,
+/// supaya tidak butuh derived table berkorelasi yang tidak didukung MySQL.
+fn jumlah_anggota_kontrak_sql() -> &'static str {
+    "((SELECT COUNT(*) FROM kontrak_pekerjaan kp \
+       JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+       WHERE kp.kontrak_id = k.id) \
+      + (CASE WHEN k.id_pekerjaan IS NOT NULL AND k.id_pekerjaan <> 0 \
+               AND EXISTS (SELECT 1 FROM tbl_pekerjaan p WHERE p.id = k.id_pekerjaan) \
+               AND NOT EXISTS (SELECT 1 FROM kontrak_pekerjaan kp \
+                               WHERE kp.kontrak_id = k.id \
+                                 AND kp.pekerjaan_id = k.id_pekerjaan) \
+              THEN 1 ELSE 0 END))"
+}
+
+/// Klausa WHERE daftar kontrak beserta bind-nya. Mode konsolidasi berarti
 /// kontrak memuat lebih dari satu pekerjaan pada pivot `kontrak_pekerjaan`,
-/// sama seperti `pekerjaans` pada detail kontrak. Filter tahun mengikuti
-/// daftar kontrak existing: lewat `tbl_kegiatan.tahun_anggaran` dari
-/// `k.id_kegiatan`. Pencarian mencakup nomor SPK, kode paket/RUP, nama paket
-/// pekerjaan anggota, dan nama penyedia.
-fn konsolidasi_clauses(
+/// sama seperti `pekerjaans` pada detail kontrak; mode semua berarti
+/// kontrak punya minimal satu pekerjaan anggota (utama atau pivot),
+/// termasuk kontrak satu pekerjaan. Filter tahun mengikuti daftar kontrak
+/// existing: lewat `tbl_kegiatan.tahun_anggaran` dari `k.id_kegiatan`.
+/// Pencarian mencakup nomor SPK, kode paket/RUP, nama paket pekerjaan
+/// anggota (pivot, dan pada mode semua juga pekerjaan utama), dan nama
+/// penyedia.
+fn kontrak_clauses(
     query: &HashMap<String, String>,
+    mode: ModeDaftarKontrak,
 ) -> Result<(String, Vec<String>, bool, u64), ApiError> {
-    let mut clauses: Vec<String> =
-        vec!["(SELECT COUNT(*) FROM kontrak_pekerjaan kp WHERE kp.kontrak_id = k.id) > 1".into()];
+    let mut clauses: Vec<String> = vec![match mode {
+        ModeDaftarKontrak::Konsolidasi => {
+            "(SELECT COUNT(*) FROM kontrak_pekerjaan kp WHERE kp.kontrak_id = k.id) > 1".into()
+        }
+        ModeDaftarKontrak::Semua => format!("{} >= 1", jumlah_anggota_kontrak_sql()),
+    }];
     let mut binds: Vec<String> = Vec::new();
     if let Some(tahun) = parse_tahun(query.get("tahun").map(String::as_str))? {
         clauses.push(
@@ -267,15 +304,39 @@ fn konsolidasi_clauses(
         .filter(|v| !v.is_empty())
     {
         let like = format!("%{}%", escape_like(term));
-        clauses.push(
-            "(k.spk LIKE ? OR k.kode_paket LIKE ? OR k.kode_rup LIKE ? \
-             OR k.id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp \
-                         JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
-                         WHERE p.nama_paket LIKE ?) \
-             OR k.id_penyedia IN (SELECT py.id FROM tbl_penyedia py WHERE py.nama LIKE ?))"
-                .into(),
-        );
-        binds.extend([like.clone(), like.clone(), like.clone(), like.clone(), like]);
+        match mode {
+            ModeDaftarKontrak::Konsolidasi => {
+                clauses.push(
+                    "(k.spk LIKE ? OR k.kode_paket LIKE ? OR k.kode_rup LIKE ? \
+                     OR k.id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp \
+                                 JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+                                 WHERE p.nama_paket LIKE ?) \
+                     OR k.id_penyedia IN (SELECT py.id FROM tbl_penyedia py WHERE py.nama LIKE ?))"
+                        .into(),
+                );
+                binds.extend([like.clone(), like.clone(), like.clone(), like.clone(), like]);
+            }
+            ModeDaftarKontrak::Semua => {
+                clauses.push(
+                    "(k.spk LIKE ? OR k.kode_paket LIKE ? OR k.kode_rup LIKE ? \
+                     OR k.id IN (SELECT kp.kontrak_id FROM kontrak_pekerjaan kp \
+                                 JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+                                 WHERE p.nama_paket LIKE ?) \
+                     OR EXISTS (SELECT 1 FROM tbl_pekerjaan p \
+                                WHERE p.id = k.id_pekerjaan AND p.nama_paket LIKE ?) \
+                     OR k.id_penyedia IN (SELECT py.id FROM tbl_penyedia py WHERE py.nama LIKE ?))"
+                        .into(),
+                );
+                binds.extend([
+                    like.clone(),
+                    like.clone(),
+                    like.clone(),
+                    like.clone(),
+                    like.clone(),
+                    like,
+                ]);
+            }
+        }
     }
     let hanya_spk = parse_hanya_spk(query.get("hanya_spk").map(String::as_str));
     if hanya_spk {
@@ -292,24 +353,53 @@ fn konsolidasi_clauses(
 
 /// `GET /api/buku-kontrak/konsolidasi?tahun=&search=&hanya_spk=1&limit=`:
 /// kontrak konsolidasi (lebih dari satu paket anggota) untuk picker buku
-/// kontrak, beserta pekerjaan anggotanya dan jumlah berkas SPK-nya, dalam
-/// tiga query (total, daftar, anggota) — bukan satu query per kontrak.
+/// kontrak. Endpoint lama dipertahankan apa adanya; picker berbasis
+/// kontrak memakai `GET /api/buku-kontrak/kontrak`.
+pub async fn konsolidasi(
+    state: State<AppState>,
+    headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    daftar_kontrak(state, headers, query, ModeDaftarKontrak::Konsolidasi).await
+}
+
+/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&limit=`:
+/// semua kontrak yang punya minimal satu pekerjaan anggota (utama
+/// `tbl_kontrak.id_pekerjaan` atau pivot `kontrak_pekerjaan`), termasuk
+/// kontrak satu pekerjaan, untuk picker buku kontrak berbasis kontrak.
+/// Bentuk respons sama persis dengan daftar konsolidasi; `pekerjaans`
+/// adalah gabungan utama+pivot tanpa duplikat dan `jumlah_paket` jumlah
+/// anggota gabungan itu.
+pub async fn kontrak(
+    state: State<AppState>,
+    headers: HeaderMap,
+    query: Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    daftar_kontrak(state, headers, query, ModeDaftarKontrak::Semua).await
+}
+
+/// Daftar kontrak picker buku kontrak beserta pekerjaan anggotanya dan
+/// jumlah berkas SPK-nya, dalam tiga query (total, daftar, anggota) —
+/// bukan satu query per kontrak.
 ///
 /// Default hanya kontrak yang sudah ada berkas SPK yang ditampilkan
-/// (`hanya_spk` aktif); kirim `hanya_spk=0` untuk melihat semua konsolidasi,
-/// yang belum ada SPK ditandai `ada_berkas_spk=false`. Hasil dibatasi
-/// `limit` (default 50, maks 100); `meta.terpotong` menyatakan totalnya
-/// melebihi yang dikembalikan. Hanya admin, sama seperti endpoint buku
-/// kontrak lain. Data existing tidak diubah.
-pub async fn konsolidasi(
+/// (`hanya_spk` aktif); kirim `hanya_spk=0` untuk melihat semua kontrak,
+/// yang belum ada SPK ditandai `ada_berkas_spk=false`. Jumlah berkas SPK
+/// dari berkas kontrak itu sendiri, berkas pekerjaan anggotanya, maupun
+/// mirror-nya; `SPMK`/`SPPBJ` bukan SPK. Hasil dibatasi `limit`
+/// (default 50, maks 100); `meta.terpotong` menyatakan totalnya melebihi
+/// yang dikembalikan. Hanya admin, sama seperti endpoint buku kontrak
+/// lain. Data existing tidak diubah.
+async fn daftar_kontrak(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
+    mode: ModeDaftarKontrak,
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
 
-    let (where_sql, binds, hanya_spk, limit) = konsolidasi_clauses(&query)?;
+    let (where_sql, binds, hanya_spk, limit) = kontrak_clauses(&query, mode)?;
 
     let count_sql = format!("SELECT COUNT(*) FROM tbl_kontrak k{where_sql}");
     let total: i64 = {
@@ -320,11 +410,18 @@ pub async fn konsolidasi(
         q.fetch_one(&state.pool).await.map_err(media::internal)?
     };
 
+    // Jumlah paket: mode konsolidasi menghitung pivot saja (perilaku
+    // lama), mode semua menghitung gabungan utama+pivot tanpa duplikat.
+    let jumlah_paket_sql = match mode {
+        ModeDaftarKontrak::Konsolidasi => {
+            "(SELECT COUNT(*) FROM kontrak_pekerjaan kp WHERE kp.kontrak_id = k.id)".to_string()
+        }
+        ModeDaftarKontrak::Semua => jumlah_anggota_kontrak_sql().to_string(),
+    };
     let sql = format!(
         "SELECT CAST(k.id AS SIGNED) AS id, k.kode_paket, k.kode_rup, k.spk, \
                 CAST(k.tgl_spk AS CHAR) AS tgl_spk, py.nama AS penyedia_nama, \
-                CAST((SELECT COUNT(*) FROM kontrak_pekerjaan kp \
-                      WHERE kp.kontrak_id = k.id) AS SIGNED) AS jumlah_paket, \
+                CAST({jumlah_paket_sql} AS SIGNED) AS jumlah_paket, \
                 CAST({} AS SIGNED) AS jumlah_berkas_spk \
          FROM tbl_kontrak k \
          LEFT JOIN tbl_penyedia py ON py.id = k.id_penyedia{where_sql} \
@@ -347,21 +444,50 @@ pub async fn konsolidasi(
         ids.push(r.try_get("id").map_err(media::internal)?);
     }
 
-    // Pekerjaan anggota semua kontrak hasil dalam satu query.
+    // Pekerjaan anggota semua kontrak hasil dalam satu query. Mode semua
+    // menggabungkan pivot dan pekerjaan utama dengan UNION, jadi utama
+    // yang juga ada di pivot hanya muncul sekali.
     let mut anggota: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
     if !ids.is_empty() {
         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
-        let sql_anggota = format!(
-            "SELECT CAST(kp.kontrak_id AS SIGNED) AS kontrak_id, \
-                    CAST(p.id AS SIGNED) AS id, p.nama_paket, p.kode_rekening \
-             FROM kontrak_pekerjaan kp \
-             JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
-             WHERE kp.kontrak_id IN ({placeholders}) \
-             ORDER BY kp.kontrak_id, p.id"
-        );
+        let (sql_anggota, kali_bind) = match mode {
+            ModeDaftarKontrak::Konsolidasi => (
+                format!(
+                    "SELECT CAST(kp.kontrak_id AS SIGNED) AS kontrak_id, \
+                            CAST(p.id AS SIGNED) AS id, p.nama_paket, p.kode_rekening \
+                     FROM kontrak_pekerjaan kp \
+                     JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+                     WHERE kp.kontrak_id IN ({placeholders}) \
+                     ORDER BY kp.kontrak_id, p.id"
+                ),
+                1,
+            ),
+            ModeDaftarKontrak::Semua => (
+                format!(
+                    "SELECT CAST(kontrak_id AS SIGNED) AS kontrak_id, \
+                            CAST(id AS SIGNED) AS id, nama_paket, kode_rekening FROM ( \
+                        SELECT kp.kontrak_id AS kontrak_id, p.id AS id, \
+                               p.nama_paket AS nama_paket, p.kode_rekening AS kode_rekening \
+                        FROM kontrak_pekerjaan kp \
+                        JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+                        WHERE kp.kontrak_id IN ({placeholders}) \
+                        UNION \
+                        SELECT k.id AS kontrak_id, p.id AS id, \
+                               p.nama_paket AS nama_paket, p.kode_rekening AS kode_rekening \
+                        FROM tbl_kontrak k \
+                        JOIN tbl_pekerjaan p ON p.id = k.id_pekerjaan \
+                        WHERE k.id IN ({placeholders}) \
+                          AND k.id_pekerjaan IS NOT NULL AND k.id_pekerjaan <> 0 \
+                     ) anggota ORDER BY kontrak_id, id"
+                ),
+                2,
+            ),
+        };
         let mut q = sqlx::query(&sql_anggota);
-        for id in &ids {
-            q = q.bind(id);
+        for _ in 0..kali_bind {
+            for id in &ids {
+                q = q.bind(id);
+            }
         }
         for r in q.fetch_all(&state.pool).await.map_err(media::internal)? {
             let kontrak_id: i64 = r.try_get("kontrak_id").map_err(media::internal)?;
@@ -570,9 +696,15 @@ pub(crate) fn adalah_pdf(isi: &[u8]) -> bool {
     isi[..isi.len().min(1024)].windows(5).any(|w| w == b"%PDF-")
 }
 
-/// `POST /api/buku-kontrak/simpan` (multipart `pekerjaan_id`, `file`): simpan
-/// PDF hasil gabungan buku kontrak sebagai berkas pekerjaan, jenis dokumen
-/// `Buku Kontrak` dari server.
+/// `POST /api/buku-kontrak/simpan` (multipart `kontrak_id`, `file`): simpan
+/// PDF hasil gabungan buku kontrak sebagai berkas shared kontrak itu —
+/// satu baris `tbl_berkas` berjenis `Buku Kontrak` dari server, dengan
+/// `kontrak_id` terisi dan `pekerjaan_id` pekerjaan primer anggota,
+/// sehingga tampil sekali di halaman kontrak dan sebagai mirror di tab
+/// Berkas tiap pekerjaan anggota. Buat ulang menimpa buku kontrak shared
+/// lama kontrak yang sama. Field `pekerjaan_id` lama tetap diterima untuk
+/// kompatibilitas (jalur lama per pekerjaan, tanpa timpa); bila keduanya
+/// dikirim, `kontrak_id` yang dipakai.
 ///
 /// Tanpa batas ukuran upload di aplikasi: hasil gabungan banyak dokumen bisa
 /// melewati batas 50 MB upload berkas biasa. Hanya admin, dan otorisasi
@@ -588,6 +720,7 @@ pub async fn simpan(
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
 
+    let mut kontrak_id: Option<i64> = None;
     let mut pekerjaan_id: Option<i64> = None;
     let mut upload: Option<media::Upload> = None;
     while let Some(field) = multipart
@@ -596,6 +729,13 @@ pub async fn simpan(
         .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?
     {
         match field.name() {
+            Some("kontrak_id") => {
+                let teks = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+                kontrak_id = teks.trim().parse::<i64>().ok();
+            }
             Some("pekerjaan_id") => {
                 let teks = field
                     .text()
@@ -623,12 +763,12 @@ pub async fn simpan(
         }
     }
 
-    let Some(pekerjaan_id) = pekerjaan_id else {
+    if kontrak_id.is_none() && pekerjaan_id.is_none() {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Pekerjaan tujuan wajib diisi.",
+            "Kontrak tujuan wajib diisi.",
         ));
-    };
+    }
     let Some(mut upload) = upload else {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -642,20 +782,44 @@ pub async fn simpan(
         ));
     }
 
-    berkas::ensure_pekerjaan_exists(&state.pool, pekerjaan_id).await?;
+    // Kontrak jalur utama: validasi kontrak ada dan beranggota, tentukan
+    // pekerjaan primer. Jalur lama per pekerjaan tetap seperti sebelumnya.
+    let primer = match kontrak_id {
+        Some(kid) => Some(berkas::pekerjaan_primer_kontrak(&state.pool, kid).await?),
+        None => {
+            berkas::ensure_pekerjaan_exists(&state.pool, pekerjaan_id.unwrap()).await?;
+            None
+        }
+    };
     // Kompres sebelum disimpan supaya storage tidak membengkak oleh hasil
     // gabungan tanpa batas ukuran. Gagal kompres berarti file asli disimpan.
     upload.bytes = kompres_untuk_simpan(upload.bytes).await;
-    let data = berkas::simpan_berkas_baru(
-        &state,
-        &headers,
-        user.user_id,
-        pekerjaan_id,
-        None,
-        JENIS_BUKU_KONTRAK,
-        &upload,
-    )
-    .await?;
+    let data = match (kontrak_id, primer) {
+        (Some(kid), Some(primer)) => {
+            berkas::simpan_berkas_shared_kontrak(
+                &state,
+                &headers,
+                user.user_id,
+                primer,
+                kid,
+                JENIS_BUKU_KONTRAK,
+                &upload,
+            )
+            .await?
+        }
+        _ => {
+            berkas::simpan_berkas_baru(
+                &state,
+                &headers,
+                user.user_id,
+                pekerjaan_id.unwrap(),
+                None,
+                JENIS_BUKU_KONTRAK,
+                &upload,
+            )
+            .await?
+        }
+    };
     Ok(Json(json!({ "data": data })).into_response())
 }
 
@@ -724,7 +888,8 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (where_sql, binds, hanya_spk, limit) = konsolidasi_clauses(&query).unwrap();
+        let (where_sql, binds, hanya_spk, limit) =
+            kontrak_clauses(&query, ModeDaftarKontrak::Konsolidasi).unwrap();
         // Konsolidasi: lebih dari satu pekerjaan pada pivot.
         assert!(where_sql.contains("kontrak_pekerjaan kp"), "{where_sql}");
         assert!(where_sql.contains("> 1"), "{where_sql}");
@@ -740,9 +905,58 @@ mod tests {
 
         let query: HashMap<String, String> =
             [("hanya_spk".into(), "0".into())].into_iter().collect();
-        let (where_sql, binds, hanya_spk, _) = konsolidasi_clauses(&query).unwrap();
+        let (where_sql, binds, hanya_spk, _) =
+            kontrak_clauses(&query, ModeDaftarKontrak::Konsolidasi).unwrap();
         assert!(!hanya_spk);
         assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
+        assert!(binds.is_empty());
+    }
+
+    #[test]
+    fn klausa_daftar_kontrak_minimal_satu_anggota() {
+        let query: HashMap<String, String> = [
+            ("tahun".into(), "2026".into()),
+            ("search".into(), "paket_a".into()),
+        ]
+        .into_iter()
+        .collect();
+        let (where_sql, binds, hanya_spk, limit) =
+            kontrak_clauses(&query, ModeDaftarKontrak::Semua).unwrap();
+        // Semua kontrak beranggota, termasuk satu pekerjaan: >= 1 anggota
+        // gabungan utama+pivot, bukan > 1 pivot seperti konsolidasi.
+        assert!(where_sql.contains(">= 1"), "{where_sql}");
+        assert!(!where_sql.contains("> 1"), "{where_sql}");
+        // Anggota gabungan: pivot dan pekerjaan utama, utama yang juga di
+        // pivot tidak dihitung dua kali.
+        assert!(where_sql.contains("kontrak_pekerjaan kp"), "{where_sql}");
+        assert!(where_sql.contains("k.id_pekerjaan"), "{where_sql}");
+        assert!(
+            where_sql.contains("kp.pekerjaan_id = k.id_pekerjaan"),
+            "{where_sql}"
+        );
+        // Tahun, pencarian (termasuk nama paket pekerjaan utama), dan
+        // filter SPK sama pola dengan konsolidasi.
+        assert!(where_sql.contains("tahun_anggaran = ?"), "{where_sql}");
+        assert!(
+            where_sql.contains("p.id = k.id_pekerjaan AND p.nama_paket LIKE ?"),
+            "{where_sql}"
+        );
+        assert!(hanya_spk);
+        assert!(where_sql.contains("tbl_berkas b"), "{where_sql}");
+        assert_eq!(limit, BATAS_KONSOLIDASI);
+        assert_eq!(binds[0], "2026");
+        // Enam bind pencarian: spk, kode paket, kode RUP, anggota pivot,
+        // pekerjaan utama, penyedia.
+        assert_eq!(binds.len(), 1 + 6, "{binds:?}");
+        assert!(binds.iter().any(|b| b == "%paket\\_a%"), "{binds:?}");
+
+        let query: HashMap<String, String> =
+            [("hanya_spk".into(), "0".into())].into_iter().collect();
+        let (where_sql, binds, hanya_spk, _) =
+            kontrak_clauses(&query, ModeDaftarKontrak::Semua).unwrap();
+        assert!(!hanya_spk);
+        assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
+        assert!(where_sql.contains(">= 1"), "{where_sql}");
         assert!(binds.is_empty());
     }
 
