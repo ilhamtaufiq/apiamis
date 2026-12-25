@@ -24,8 +24,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Stage 2: runtime tanpa PHP
 FROM debian:bookworm-slim
 # libstdc++6: dibutuhkan binary Rust sejak compress-pdf menarik HarfBuzz (C++).
+# tesseract-ocr + tesseract-ocr-ind: binary OCR lokal untuk POST /api/ocr/tesseract
+# (jalur cadangan saat VLM mati); data bahasa eng ikut sebagai dependensi
+# tesseract-ocr di bookworm, ind dipasang eksplisit untuk mode dokumen.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         apache2 ca-certificates libssl3 curl util-linux libstdc++6 \
+        tesseract-ocr tesseract-ocr-ind \
     && a2enmod proxy proxy_http headers alias \
     && rm -rf /var/lib/apt/lists/*
 
