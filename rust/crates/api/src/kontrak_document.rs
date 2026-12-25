@@ -1550,6 +1550,47 @@ mod tests {
         assert!(template_dir().join("ringkasan_kontrak_template.xlsx").exists());
     }
 
+    /// Template cover default: masa memakai angka murni (`{masa}` sudah
+    /// berisi "60 Hari", jadi "{masa} Hari Kalender" menggandakan kata
+    /// Hari), tahun anggaran dari placeholder, dan kotak judul
+    /// `{nama_paket}` cukup lebar/tinggi dengan normAutofit agar daftar
+    /// paket konsolidasi tidak terpotong. Tabel rincian tidak melayang di
+    /// posisi tetap supaya tidak ditimpa kotak PEKERJAAN yang tumbuh.
+    #[test]
+    fn cover_template_default_masa_tahun_dan_kotak_judul() {
+        use std::io::Read as _;
+
+        for key in [COVER_AM_KEY, COVER_SAN_KEY] {
+            let nama = template_default(key).expect("template cover default");
+            let bytes = std::fs::read(template_dir().join(nama)).expect("baca template cover");
+            let mut arsip = zip::ZipArchive::new(Cursor::new(bytes)).expect("arsip docx");
+            let mut xml = String::new();
+            arsip
+                .by_name("word/document.xml")
+                .expect("document.xml")
+                .read_to_string(&mut xml)
+                .expect("baca document.xml");
+
+            assert!(xml.contains("{masa_hari} Hari Kalender"), "{nama}: masa");
+            assert!(!xml.contains("{masa} Hari"), "{nama}: masa dobel");
+            assert!(xml.contains("{tahun}"), "{nama}: placeholder tahun");
+            assert!(!xml.contains("2026"), "{nama}: tahun hardcoded");
+            assert!(
+                xml.contains("cx=\"4900000\" cy=\"1750000\""),
+                "{nama}: ukuran kotak judul"
+            );
+            assert!(
+                xml.contains("width:385.8pt;height:137.8pt"),
+                "{nama}: ukuran fallback kotak judul"
+            );
+            assert!(xml.contains("<a:normAutofit"), "{nama}: normAutofit judul");
+            assert!(
+                !xml.contains("vertAnchor=\"page\""),
+                "{nama}: tabel rincian masih melayang"
+            );
+        }
+    }
+
     #[test]
     fn ringkasan_body_parsing() {
         assert!(ringkasan_overrides(&Bytes::new()).is_ok());
