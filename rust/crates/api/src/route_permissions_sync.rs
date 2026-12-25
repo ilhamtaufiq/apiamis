@@ -1041,6 +1041,11 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/buku-kontrak/kontrak",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/buku-kontrak/konsolidasi",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2682,6 +2687,11 @@ mod tests {
         assert!(ROUTES
             .iter()
             .any(|r| r.uri == "api/buku-kontrak/konsolidasi" && r.methods.contains(&"GET")));
+        // Daftar kontrak berbasis kontrak juga harus ada, supaya sync
+        // permission (clean) tidak menghapus rule-nya.
+        assert!(ROUTES
+            .iter()
+            .any(|r| r.uri == "api/buku-kontrak/kontrak" && r.methods.contains(&"GET")));
     }
 
     #[test]
