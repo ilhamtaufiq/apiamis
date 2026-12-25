@@ -867,6 +867,7 @@ async fn simpan_hasil(
                 kid,
                 JENIS_BUKU_KONTRAK,
                 upload,
+                &[],
             )
             .await
         }

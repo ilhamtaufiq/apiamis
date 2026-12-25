@@ -1144,6 +1144,20 @@ fn sql_shared_lama() -> &'static str {
      WHERE jenis_dokumen = ? AND kontrak_id = ? AND id <> ? ORDER BY id"
 }
 
+/// SQL salinan lama per pekerjaan yang dibersihkan saat konversi ke berkas
+/// shared (cover kontrak): jenis yang sama, `kontrak_id` NULL, milik salah
+/// satu pekerjaan anggota kontrak, bukan baris yang baru disimpan. Baris
+/// shared milik kontrak lain (`kontrak_id` terisi) tidak pernah cocok.
+/// Bind berurutan: jenis, id tiap pekerjaan anggota, id baris baru.
+fn sql_salinan_lama(jumlah_pekerjaan: usize) -> String {
+    let placeholders = vec!["?"; jumlah_pekerjaan].join(", ");
+    format!(
+        "SELECT CAST(id AS SIGNED) FROM tbl_berkas \
+         WHERE jenis_dokumen = ? AND kontrak_id IS NULL \
+         AND pekerjaan_id IN ({placeholders}) AND id <> ? ORDER BY id"
+    )
+}
+
 /// Simpan berkas shared satu kontrak (satu baris, `kontrak_id` terisi,
 /// `pekerjaan_id` pekerjaan primer anggota) sekaligus menimpa shared lama
 /// kontrak yang sama: sesudah baris baru dan media-nya tersimpan, shared
@@ -1151,8 +1165,16 @@ fn sql_shared_lama() -> &'static str {
 /// satu transaksi yang sama. Bila simpan baru gagal di titik mana pun,
 /// transaksi rollback dan shared lama tetap utuh; direktori media lama
 /// hanya dihapus sesudah commit. Dipakai simpan buku kontrak berbasis
-/// kontrak di semua jalur (simpan, buat-simpan, simpan-preview); validasi
-/// ukuran dan otorisasi adalah tanggung jawab pemanggil.
+/// kontrak di semua jalur (simpan, buat-simpan, simpan-preview) dan simpan
+/// cover kontrak; validasi ukuran dan otorisasi adalah tanggung jawab
+/// pemanggil.
+///
+/// `salinan_lama_pekerjaan_ids` hanya diisi jalur cover: salinan lama
+/// berjenis sama dengan `kontrak_id` NULL milik pekerjaan-pekerjaan itu
+/// ikut dibersihkan dalam transaksi yang sama, supaya konversi dari
+/// salinan per pekerjaan ke shared tidak menyisakan berkas dobel. Jalur
+/// buku kontrak mengisinya kosong, sehingga buku kontrak lama tanpa
+/// `kontrak_id` tetap tidak diubah dan tidak dihapus.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn simpan_berkas_shared_kontrak(
     state: &AppState,
@@ -1162,6 +1184,7 @@ pub(crate) async fn simpan_berkas_shared_kontrak(
     kontrak_id: i64,
     jenis: &str,
     upload: &media::Upload,
+    salinan_lama_pekerjaan_ids: &[i64],
 ) -> Result<Value, ApiError> {
     let url = format!("{}/api/berkas", state.app_url.trim_end_matches('/'));
     let mut tx = state.pool.begin().await.map_err(internal)?;
@@ -1201,13 +1224,22 @@ pub(crate) async fn simpan_berkas_shared_kontrak(
     // Kegagalan di sini rollback seluruh transaksi (shared lama utuh) dan
     // file media baru yang sudah tertulis dibersihkan.
     let timpa = async {
-        let lama: Vec<i64> = sqlx::query_scalar(sql_shared_lama())
+        let mut lama: Vec<i64> = sqlx::query_scalar(sql_shared_lama())
             .bind(jenis)
             .bind(kontrak_id)
             .bind(id)
             .fetch_all(&mut *tx)
             .await
             .map_err(internal)?;
+        if !salinan_lama_pekerjaan_ids.is_empty() {
+            let sql = sql_salinan_lama(salinan_lama_pekerjaan_ids.len());
+            let mut query = sqlx::query_scalar::<_, i64>(&sql).bind(jenis);
+            for pekerjaan_id in salinan_lama_pekerjaan_ids {
+                query = query.bind(pekerjaan_id);
+            }
+            let salinan: Vec<i64> = query.bind(id).fetch_all(&mut *tx).await.map_err(internal)?;
+            lama.extend(salinan);
+        }
         let mut dirs: Vec<PathBuf> = Vec::new();
         for lama_id in lama {
             let lama_row = find_row(&mut *tx, lama_id)
@@ -1248,15 +1280,26 @@ pub async fn update(
 /// Jenis dokumen berkas untuk cover kontrak yang dibuat dari halaman kontrak.
 pub(crate) const JENIS_COVER_KONTRAK: &str = "Cover Kontrak";
 
-/// Simpan cover kontrak sebagai berkas di setiap pekerjaan kontrak. Cover `Cover Kontrak` sebelumnya di
-/// pekerjaan yang sama diganti, sehingga tab Berkas hanya memuat versi terakhir.
+/// Simpan cover kontrak sebagai satu berkas shared terikat kontrak
+/// (`kontrak_id` terisi, `pekerjaan_id` anggota primer id terkecil), yang
+/// tampil di halaman kontrak dan tab Berkas tiap pekerjaan anggota.
+/// Generate ulang menimpa cover shared lama kontrak yang sama dan, dalam
+/// transaksi yang sama, membersihkan salinan cover lama per pekerjaan
+/// (`kontrak_id` NULL milik anggota kontrak ini) supaya konversi dari
+/// salinan per pekerjaan tidak menyisakan cover dobel. Data existing tidak
+/// berubah sebelum generate ulang, dan cover shared milik kontrak lain
+/// tidak disentuh. Scope semua pekerjaan anggota diperiksa dulu seperti
+/// sebelumnya.
 ///
-/// Mengembalikan jumlah pekerjaan yang berhasil disimpan beserta galat bila ada. Kegagalan di tengah
-/// tidak membatalkan pekerjaan yang sudah commit, jadi hitungan parsial tetap dilaporkan apa adanya.
+/// Mengembalikan jumlah pekerjaan anggota yang kini ter-cover beserta galat
+/// bila ada: simpan shared bersifat atomik, jadi sukses berarti semua
+/// anggota ter-cover dan gagal berarti tidak ada yang berubah (cover lama
+/// tetap utuh), bukan hasil sebagian.
 pub(crate) async fn simpan_cover_kontrak(
     state: &AppState,
     headers: &HeaderMap,
     actor: u64,
+    kontrak_id: i64,
     pekerjaan_ids: &[i64],
     nama_berkas: &str,
     bytes: Vec<u8>,
@@ -1266,85 +1309,28 @@ pub(crate) async fn simpan_cover_kontrak(
             return (0, Some(e));
         }
     }
-    let mut tersimpan = 0;
-    for &pekerjaan_id in pekerjaan_ids {
-        match simpan_cover_satu_pekerjaan(state, headers, actor, pekerjaan_id, nama_berkas, &bytes)
-            .await
-        {
-            Ok(()) => tersimpan += 1,
-            Err(e) => return (tersimpan, Some(e)),
-        }
-    }
-    (tersimpan, None)
-}
-
-/// Simpan cover ke satu pekerjaan: hapus cover lama dan buat yang baru dalam satu transaksi.
-async fn simpan_cover_satu_pekerjaan(
-    state: &AppState,
-    headers: &HeaderMap,
-    actor: u64,
-    pekerjaan_id: i64,
-    nama_berkas: &str,
-    bytes: &[u8],
-) -> Result<(), ApiError> {
-    let mime = media::mime_for_name(nama_berkas);
-    let url = format!("{}/api/kontrak/cover", state.app_url.trim_end_matches('/'));
-    let lama: Vec<i64> = sqlx::query_scalar(
-        "SELECT CAST(id AS SIGNED) FROM tbl_berkas WHERE pekerjaan_id = ? AND jenis_dokumen = ?",
-    )
-    .bind(pekerjaan_id)
-    .bind(JENIS_COVER_KONTRAK)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(internal)?;
-
-    let mut tx = state.pool.begin().await.map_err(internal)?;
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for id in lama {
-        let row = find_row(&mut *tx, id)
-            .await
-            .map_err(internal)?
-            .ok_or_else(ApiError::not_found)?;
-        dirs.extend(delete_in_tx(&mut tx, headers, actor, &row, &url).await?);
-    }
-    let id = sqlx::query(
-        "INSERT INTO tbl_berkas (pekerjaan_id, jenis_dokumen, uploaded_by, created_at, updated_at) VALUES (?, ?, ?, NOW(), NOW())",
-    )
-    .bind(pekerjaan_id)
-    .bind(JENIS_COVER_KONTRAK)
-    .bind(actor)
-    .execute(&mut *tx)
-    .await
-    .map_err(internal)?
-    .last_insert_id() as i64;
-    let row = find_row(&mut *tx, id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| internal("berkas baru tidak terbaca"))?;
-    changes::log(
-        &mut tx,
-        headers,
-        actor,
-        &changes::BERKAS,
-        "created",
-        id,
-        None,
-        Some(attributes(&row)),
-        Some(pekerjaan_id),
-        &url,
-    )
-    .await?;
+    let Some(&pekerjaan_primer) = pekerjaan_ids.iter().min() else {
+        return (0, None);
+    };
     let upload = media::Upload {
         original_name: nama_berkas.to_string(),
-        bytes: bytes.to_vec(),
+        bytes,
     };
-    let stored = media::attach(&mut tx, MODEL, id as u64, COLLECTION, &upload, mime, false).await?;
-    if let Err(e) = tx.commit().await {
-        media::remove_dirs(&[stored.dir]).await;
-        return Err(internal(e));
+    match simpan_berkas_shared_kontrak(
+        state,
+        headers,
+        actor,
+        pekerjaan_primer,
+        kontrak_id,
+        JENIS_COVER_KONTRAK,
+        &upload,
+        pekerjaan_ids,
+    )
+    .await
+    {
+        Ok(_) => (pekerjaan_ids.len(), None),
+        Err(e) => (0, Some(e)),
     }
-    media::remove_dirs(&dirs).await;
-    Ok(())
 }
 
 /// `POST /api/berkas/{id}` dengan `_method=PUT` (method spoofing Laravel).
@@ -1756,6 +1742,23 @@ mod tests {
         // Baris lama kontrak_id NULL tidak pernah cocok dengan `= ?`,
         // jadi tidak ada klausa yang menyentuhnya.
         assert!(!sql.contains("IS NULL"), "{sql}");
+    }
+
+    #[test]
+    fn sql_bersih_salinan_cover_hanya_null_milik_anggota() {
+        let sql = sql_salinan_lama(3);
+        // Jenis sama, hanya salinan lama tanpa kontrak, hanya milik
+        // pekerjaan anggota yang diberikan, bukan baris baru.
+        assert!(sql.contains("jenis_dokumen = ?"), "{sql}");
+        assert!(sql.contains("kontrak_id IS NULL"), "{sql}");
+        assert!(sql.contains("pekerjaan_id IN (?, ?, ?)"), "{sql}");
+        assert!(sql.contains("id <> ?"), "{sql}");
+        // Bind: jenis + 3 pekerjaan anggota + id baris baru.
+        assert_eq!(sql.matches('?').count(), 5, "{sql}");
+        // Shared milik kontrak lain tidak pernah cocok: tidak ada klausa
+        // kontrak_id terisi yang bisa menyentuhnya.
+        assert!(!sql.contains("kontrak_id ="), "{sql}");
+        assert_eq!(sql_salinan_lama(1).matches('?').count(), 3);
     }
 
     #[test]
