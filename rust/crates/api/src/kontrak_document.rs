@@ -432,6 +432,61 @@ fn cover_key(sub_bidang: &str) -> Result<&'static str, ApiError> {
     }
 }
 
+/// Daftar nama paket untuk cover kontrak konsolidasi: semua paket anggota
+/// (urut id pekerjaan, sesuai urutan `pekerjaan_kontrak`) sebagai daftar
+/// bernomor satu per baris. Nama kosong dilewati dan duplikat persis sesudah
+/// trim tidak diulang. Kontrak satu pekerjaan mengembalikan `None` supaya
+/// cover-nya persis seperti sebelumnya (nama paket tunggal tanpa nomor, dari
+/// data bawaan); begitu pula bila tidak ada nama yang bisa disebut.
+fn daftar_paket_cover<'a>(nama_paket: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let semua: Vec<Option<&str>> = nama_paket.into_iter().collect();
+    if semua.len() <= 1 {
+        return None;
+    }
+    let mut unik: Vec<&str> = Vec::new();
+    for nama in semua.into_iter().flatten() {
+        let nama = nama.trim();
+        if !nama.is_empty() && !unik.contains(&nama) {
+            unik.push(nama);
+        }
+    }
+    match unik.len() {
+        0 => None,
+        1 => Some(unik[0].to_string()),
+        _ => Some(
+            unik.iter()
+                .enumerate()
+                .map(|(i, nama)| format!("{}. {nama}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
+}
+
+/// Render cover satu kontrak sesuai sub bidang. Pada kontrak konsolidasi,
+/// placeholder `{nama_paket}` (dan alias `{Pekerjaan}`) diisi daftar semua
+/// paket anggota lewat override, supaya template bawaan maupun template yang
+/// diunggah lewat pengaturan sama-sama menyebut semua paket tanpa placeholder
+/// baru; baris baru pada daftar menjadi pemutus baris Word di
+/// `docx_template::fill`. Dokumen non-cover tidak terpengaruh karena override
+/// hanya dipasang di jalur ini. Kegiatan/sub kegiatan tetap dari pekerjaan
+/// pertama, dan nama berkas unduhan tetap memakai paket pertama.
+async fn render_cover_docx(pool: &MySqlPool, ctx: &DocCtx) -> Result<(Vec<u8>, String), ApiError> {
+    let key = cover_key(&ctx.sub_bidang())?;
+    let overrides = match daftar_paket_cover(
+        ctx.pekerjaan_kontrak
+            .iter()
+            .map(|p| p.nama_paket.as_deref()),
+    ) {
+        Some(daftar) => Overrides::from_pairs(vec![
+            ("nama_paket".to_string(), daftar.clone()),
+            ("Pekerjaan".to_string(), daftar),
+        ]),
+        None => Overrides::default(),
+    };
+    render_docx(pool, ctx, key, &overrides).await
+}
+
 pub(crate) fn file_response(bytes: Vec<u8>, name: &str, content_type: &str) -> Response {
     let safe: String = name
         .chars()
@@ -536,11 +591,16 @@ struct CoverKontrakHasil {
     simpan_error: Option<String>,
 }
 
-/// Render cover satu kontrak lalu simpan sebagai berkas `Cover Kontrak` di setiap
-/// pekerjaan kontrak, menimpa cover lama per pekerjaan. Kegagalan render dikembalikan
-/// sebagai error beserta nama paket/kode kontrak untuk laporan; kegagalan simpan tidak
-/// menggagalkan render, melainkan dilaporkan lewat `simpan_error` dan jumlah `tersimpan`
-/// (termasuk tersimpan sebagian). Dipakai bersama cover per kontrak dan cover semua kontrak.
+/// Render cover satu kontrak lalu simpan sebagai satu berkas `Cover Kontrak`
+/// shared terikat kontrak, yang tampil di halaman kontrak dan tab Berkas tiap
+/// pekerjaan anggota; generate ulang menimpa cover shared lama kontrak yang
+/// sama dan membersihkan salinan cover lama per pekerjaan. Kegagalan render
+/// dikembalikan sebagai error beserta nama paket/kode kontrak untuk laporan;
+/// kegagalan simpan tidak menggagalkan render, melainkan dilaporkan lewat
+/// `simpan_error`. Jumlah `tersimpan` adalah jumlah pekerjaan anggota yang
+/// kini ter-cover oleh file shared itu (sukses = semua anggota, gagal simpan
+/// = 0), bukan jumlah berkas yang ditulis. Dipakai bersama cover per kontrak
+/// dan cover semua kontrak.
 async fn generate_dan_simpan_cover(
     state: &AppState,
     headers: &HeaderMap,
@@ -561,14 +621,13 @@ async fn generate_dan_simpan_cover(
         .as_ref()
         .and_then(|p| p.nama_paket.clone())
         .unwrap_or(nama_cadangan);
-    let key = cover_key(&ctx.sub_bidang()).map_err(|e| (nama.clone(), e))?;
-    let (bytes, name) = render_docx(&state.pool, &ctx, key, &Overrides::default())
+    let (bytes, name) = render_cover_docx(&state.pool, &ctx)
         .await
         .map_err(|e| (nama.clone(), e))?;
-    // Salinan di berkas pekerjaan hanya pelengkap untuk unduhan per kontrak. Bila folder
+    // Berkas shared hanya pelengkap untuk unduhan per kontrak. Bila folder
     // storage tidak bisa ditulis, cover tetap diunduh dan kegagalannya dicatat di log.
-    // Status simpan dilaporkan supaya pemanggil bisa membedakan tersimpan penuh,
-    // sebagian, atau tidak sama sekali.
+    // Simpan shared bersifat atomik, jadi statusnya tersimpan penuh (semua
+    // anggota ter-cover) atau tidak sama sekali.
     let (tersimpan, simpan_error) = if pekerjaan_ids.is_empty() {
         (0, None)
     } else {
@@ -576,6 +635,7 @@ async fn generate_dan_simpan_cover(
             state,
             headers,
             user_id,
+            kontrak_id,
             pekerjaan_ids,
             &name,
             bytes.clone(),
@@ -586,7 +646,7 @@ async fn generate_dan_simpan_cover(
                 kontrak_id,
                 tersimpan,
                 error = %e.message,
-                "cover kontrak tidak tersimpan penuh ke berkas pekerjaan"
+                "cover kontrak tidak tersimpan sebagai berkas shared"
             );
         }
         (tersimpan, error.map(|e| e.message))
@@ -601,8 +661,8 @@ async fn generate_dan_simpan_cover(
     })
 }
 
-/// `POST /api/kontrak/{id}/cover`: buat cover sesuai sub bidang, lalu simpan sebagai berkas `Cover Kontrak`
-/// di setiap pekerjaan kontrak. Respons berupa berkas .docx untuk diunduh.
+/// `POST /api/kontrak/{id}/cover`: buat cover sesuai sub bidang, lalu simpan sebagai satu berkas
+/// `Cover Kontrak` shared terikat kontrak. Respons berupa berkas .docx untuk diunduh.
 pub async fn store_cover(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -655,9 +715,11 @@ impl RingkasanCoverSemua {
         self.dilewati_tanpa_pekerjaan += 1;
     }
 
-    /// Klasifikasi satu kontrak yang cover-nya berhasil dirender: tersimpan penuh ke
-    /// semua pekerjaan = berhasil; tersimpan sebagian = sebagian; tidak ada yang
-    /// tersimpan padahal ada pekerjaan = gagal.
+    /// Klasifikasi satu kontrak yang cover-nya berhasil dirender: file shared
+    /// tersimpan sehingga semua anggota ter-cover = berhasil; tidak tersimpan
+    /// padahal ada pekerjaan = gagal. Cabang sebagian dipertahankan untuk
+    /// kompatibilitas bentuk ringkasan, walau simpan shared yang atomik tidak
+    /// lagi menghasilkan hasil sebagian.
     fn catat_hasil(&mut self, hasil: &CoverKontrakHasil) {
         self.total_pekerjaan_tersimpan += hasil.tersimpan;
         if hasil.simpan_error.is_none() && hasil.tersimpan == hasil.pekerjaan_total {
@@ -667,13 +729,13 @@ impl RingkasanCoverSemua {
             let pesan = hasil
                 .simpan_error
                 .as_deref()
-                .unwrap_or("Cover hanya tersimpan ke sebagian pekerjaan kontrak.");
+                .unwrap_or("Cover hanya tampil di sebagian pekerjaan kontrak.");
             self.catat_error(&hasil.nama, pesan);
         } else {
             let pesan = hasil
                 .simpan_error
                 .as_deref()
-                .unwrap_or("Cover tidak tersimpan ke berkas pekerjaan.");
+                .unwrap_or("Cover tidak tersimpan sebagai berkas shared kontrak.");
             self.catat_gagal(&hasil.nama, pesan);
         }
     }
@@ -738,9 +800,9 @@ async fn kontrak_ids_tahun(pool: &MySqlPool, tahun: Option<i64>) -> Result<Vec<i
 }
 
 /// `POST /api/kontrak/cover/semua?tahun=`: generate cover semua kontrak tahun anggaran
-/// tersebut (semua tahun bila kosong) dan simpan ke berkas setiap pekerjaan kontrak,
-/// menimpa cover lama. Tanpa unduhan; respons ringkasan JSON. Kegagalan satu kontrak
-/// tidak menghentikan kontrak lain, kontrak tanpa pekerjaan dilewati.
+/// tersebut (semua tahun bila kosong) dan simpan sebagai satu berkas shared per
+/// kontrak, menimpa cover lama. Tanpa unduhan; respons ringkasan JSON. Kegagalan
+/// satu kontrak tidak menghentikan kontrak lain, kontrak tanpa pekerjaan dilewati.
 pub async fn store_cover_semua(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -792,9 +854,12 @@ pub async fn store_cover_semua(
     Ok(Json(json!({ "data": ringkasan.to_json(tahun) })).into_response())
 }
 
-/// Header status simpan cover ke berkas pekerjaan pada respons unduhan cover.
-/// `x-cover-berkas-tersimpan` selalu ada (0 bila tidak ada pekerjaan atau gagal total);
-/// `x-cover-berkas-gagal: 1` hanya bila simpan gagal atau hanya sebagian yang tersimpan.
+/// Header status simpan cover shared pada respons unduhan cover.
+/// `x-cover-berkas-tersimpan` selalu ada dan berisi jumlah pekerjaan anggota
+/// yang kini ter-cover oleh satu file shared itu (0 bila tidak ada pekerjaan
+/// atau gagal simpan), supaya frontend lama yang membandingkannya dengan
+/// jumlah pekerjaan kontrak tetap benar. `x-cover-berkas-gagal: 1` hanya bila
+/// simpan gagal.
 fn cover_status_headers(tersimpan: usize, gagal: bool) -> Vec<(HeaderName, HeaderValue)> {
     let mut headers = vec![(
         HeaderName::from_static("x-cover-berkas-tersimpan"),
@@ -809,9 +874,12 @@ fn cover_status_headers(tersimpan: usize, gagal: bool) -> Vec<(HeaderName, Heade
     headers
 }
 
-/// Pekerjaan yang terhubung ke kontrak: pivot `kontrak_pekerjaan` dan kolom legacy `id_pekerjaan`.
+/// Pekerjaan yang terhubung ke kontrak: pivot `kontrak_pekerjaan` dan kolom
+/// legacy `id_pekerjaan`, urut id menaik tanpa duplikat. Urutan hasil `UNION`
+/// tidak dijamin database, jadi diurutkan di sini; elemen pertama adalah
+/// pekerjaan primer (id terkecil) untuk berkas shared kontrak.
 async fn pekerjaan_ids_kontrak(pool: &MySqlPool, kontrak_id: i64) -> Result<Vec<i64>, ApiError> {
-    sqlx::query_scalar(
+    let mut ids: Vec<i64> = sqlx::query_scalar(
         "SELECT CAST(pekerjaan_id AS SIGNED) FROM kontrak_pekerjaan WHERE kontrak_id = ? \
          UNION SELECT CAST(id_pekerjaan AS SIGNED) FROM tbl_kontrak WHERE id = ? AND id_pekerjaan IS NOT NULL",
     )
@@ -819,7 +887,10 @@ async fn pekerjaan_ids_kontrak(pool: &MySqlPool, kontrak_id: i64) -> Result<Vec<
     .bind(kontrak_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// `GET /api/kontrak/{id}/export-cover`: cover kontrak sesuai sub bidang.
@@ -831,8 +902,7 @@ pub async fn export_cover(
     require_auth(&state, &headers).await?;
     let kontrak = find_kontrak(&state.pool, parse_id(&id)?).await?;
     let ctx = load_ctx(&state.pool, kontrak).await?;
-    let key = cover_key(&ctx.sub_bidang())?;
-    let (bytes, name) = render_docx(&state.pool, &ctx, key, &Overrides::default()).await?;
+    let (bytes, name) = render_cover_docx(&state.pool, &ctx).await?;
     Ok(file_response(bytes, &name, DOCX_MIME))
 }
 
@@ -877,10 +947,7 @@ pub async fn export_all_covers(
             .or_else(|| ctx.kontrak.kode_paket.clone())
             .unwrap_or_else(|| format!("kontrak_{id}"));
 
-        let rendered = match cover_key(&ctx.sub_bidang()) {
-            Ok(key) => render_docx(pool, &ctx, key, &Overrides::default()).await,
-            Err(e) => Err(e),
-        };
+        let rendered = render_cover_docx(pool, &ctx).await;
         let (bytes, _) = match rendered {
             Ok(file) => file,
             Err(e) => {
@@ -1339,6 +1406,43 @@ mod tests {
         assert_eq!(cover_key("Air Minum").unwrap(), COVER_AM_KEY);
         assert_eq!(cover_key("Sanitasi Lingkungan").unwrap(), COVER_SAN_KEY);
         assert!(cover_key("Lainnya").is_err());
+    }
+
+    #[test]
+    fn daftar_paket_cover_konsolidasi_bernomor_semua_paket() {
+        assert_eq!(
+            daftar_paket_cover([Some("Paket A"), Some("Paket B"), Some("Paket C")]),
+            Some("1. Paket A\n2. Paket B\n3. Paket C".to_string())
+        );
+    }
+
+    #[test]
+    fn daftar_paket_cover_tunggal_tanpa_override() {
+        // Satu pekerjaan: cover persis seperti sebelumnya, tanpa daftar bernomor.
+        assert_eq!(daftar_paket_cover([Some("Paket A")]), None);
+        assert_eq!(daftar_paket_cover([None]), None);
+        assert_eq!(daftar_paket_cover([] as [Option<&str>; 0]), None);
+    }
+
+    #[test]
+    fn daftar_paket_cover_melewati_kosong_dan_duplikat() {
+        assert_eq!(
+            daftar_paket_cover([
+                Some("  Paket A  "),
+                None,
+                Some(""),
+                Some("   "),
+                Some("Paket A"),
+                Some("Paket B"),
+            ]),
+            Some("1. Paket A\n2. Paket B".to_string())
+        );
+        // Konsolidasi yang nama uniknya tinggal satu disebut tanpa nomor.
+        assert_eq!(
+            daftar_paket_cover([None, Some("Paket B")]),
+            Some("Paket B".to_string())
+        );
+        assert_eq!(daftar_paket_cover([None, Some("  ")]), None);
     }
 
     #[test]
