@@ -1592,10 +1592,12 @@ async fn up() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// `GET /`: pengganti `routes/web.php` Laravel (layanan dan tautan API, tanpa data sensitif).
+/// `GET /`: identitas layanan dan tautan API, tanpa data sensitif. Nilai
+/// `service` tetap `apiamis` (sama dengan `/api/health`) dan sengaja tidak
+/// membaca `APP_NAME`: env produksi masih berisi nilai lama, dan `APP_NAME`
+/// juga menjadi dasar prefix cache OAuth/handoff sehingga tidak diubah di sini.
 async fn root() -> Json<Value> {
-    let name = std::env::var("APP_NAME").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "arumanis API".to_string());
-    Json(json!({ "service": name, "status": "ok", "health": "/up", "api": "/api" }))
+    Json(json!({ "service": "apiamis", "status": "ok", "health": "/up", "api": "/api" }))
 }
 
 async fn health() -> Json<Value> {
@@ -1651,9 +1653,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_matches_laravel_web_route() {
+    async fn root_returns_apiamis_service_info() {
         let (status, body) = get_json("/").await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["service"], "apiamis");
         assert_eq!(body["status"], "ok");
         assert_eq!(body["health"], "/up");
         assert_eq!(body["api"], "/api");
