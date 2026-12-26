@@ -46,8 +46,8 @@ Galat berbentuk `{"message": "...", "kode": "..."}`:
 | 503 | `model_tidak_tersedia` | Model gagal dimuat; lihat log startup dan `GET /api/health`. |
 | 504 | `timeout` | Proses melewati batas waktu 45 detik. |
 
-Berkas tidak disimpan dan isi dokumen tidak dicatat. Log satu baris per
-permintaan berisi status, mode, ukuran masuk/keluar, dan `total_ms`;
+Endpoint halaman ini tidak menyimpan berkas dan isi dokumen tidak
+dicatat. Log satu baris per permintaan berisi status, mode, ukuran masuk/keluar, dan `total_ms`;
 waktu normal per halaman di bawah satu detik.
 
 ## Environment variable
@@ -92,6 +92,38 @@ diverifikasi checksum-nya. Konsekuensinya:
   `ORT_DYLIB_PATH=/tmp/ort-1.31/lib/libonnxruntime.so cargo test -p api
   --lib scan::`. Tanpa library itu endpoint scan membalas 503 dan log
   startup menyebut path yang gagal dimuat.
+
+## Penyimpanan hasil scan per pengguna
+
+PDF hasil akhir yang dibuat klien bisa disimpan di server supaya dibuka
+lagi dari perangkat lain. Kepemilikan ketat per pengguna: admin pun
+hanya melihat miliknya sendiri, dan baris milik orang lain selalu
+dibalas 404 sama seperti baris yang tidak ada. Semua endpoint wajib
+login dan merupakan route layanan mandiri seperti scan halaman (semua
+user login boleh, handler memeriksa kepemilikan; tidak ada seed
+`route_permissions` ber-role).
+
+| Endpoint | Isi |
+| --- | --- |
+| `POST /api/scan/simpan` | Multipart: `file` PDF maks 50 MiB (magic bytes `%PDF-` dicek, bukan nama/MIME klien), `judul` opsional (maks 255 karakter, akhiran `.pdf` dibuang; kosong memakai pola `scan-arumanis-YYYYMMDD-HHmm` jam WIB), `jumlah_halaman` opsional (bilangan bulat 1..10000, kosong berarti tidak diketahui). Balasan 201: `{id, judul, jumlah_halaman, ukuran_bytes, created_at}`. Rate limit 30 simpan per 5 menit per user. |
+| `GET /api/scan/daftar` | `{data: [{id, judul, jumlah_halaman, ukuran_bytes, created_at}]}` milik pemanggil saja, terbaru dulu, maks 1000 baris. |
+| `GET /api/scan/{id}/unduh` | PDF `attachment` dengan nama berkas dari judul (`{judul}.pdf`, dibersihkan dari pemisah path/kutip/kontrol; judul non-ASCII lewat `filename*` UTF-8). Bukan pemilik: 404. Rate limit 120 unduh per 5 menit per user. |
+| `DELETE /api/scan/{id}` | Hapus baris metadata, baris media, dan berkasnya. Balasan `{success: true, message: "..."}`. Bukan pemilik: 404 dan tidak ada yang terhapus. |
+
+Galat berbentuk `{"message": "...", "kode": "..."}`: 401 `tidak_login`,
+404 `tidak_ditemukan`, 413 `terlalu_besar`, 422 `pdf_tidak_valid` /
+`judul_tidak_valid` / `jumlah_halaman_tidak_valid` /
+`multipart_tidak_valid`, 429 `rate_limit`.
+
+Metadata ada di tabel `tbl_scan_dokumen` (migrasi `0035_scan_dokumen`,
+jalan otomatis saat deploy karena entrypoint menjalankan
+`apiamis-api migrate` sebelum API naik). Berkas memakai pola media
+existing: baris `media` model `App\Models\ScanDokumen`, koleksi
+`scan/dokumen`, nama di disk `{uuid}.pdf` di akar storage yang sama
+dengan berkas lain, dan `tbl_scan_dokumen.media_id` merujuk baris media
+itu. URL `/storage` tidak pernah diberikan ke klien; bila ditebak,
+guard `/storage` (kelas `ScanDokumen`, lihat `STORAGE_GUARD.md`) hanya
+mengizinkan pemilik, anonim 401 dan user lain 403.
 
 ## Tahap berikut
 

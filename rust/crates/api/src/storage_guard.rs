@@ -82,6 +82,7 @@ pub enum Class {
     SkpBukti,
     UserDriveItem,
     ToolPdf,
+    ScanDokumen,
     Event,
     Catatan,
     LoungeStory,
@@ -122,6 +123,7 @@ pub fn classify(model_type: &str, collection: &str) -> Class {
         ("SkpBukti", "foto") => Class::SkpBukti,
         ("UserDriveItem", "drive-file") => Class::UserDriveItem,
         ("ToolPdf", "pdf") => Class::ToolPdf,
+        ("ScanDokumen", "scan/dokumen") => Class::ScanDokumen,
         ("Event", "event/attachments") => Class::Event,
         ("Catatan", "lampiran") => Class::Catatan,
         ("LoungeStory", "lounge/story") => Class::LoungeStory,
@@ -319,6 +321,9 @@ async fn owner_of(pool: &MySqlPool, class: Class, model_id: u64) -> Result<Optio
         Class::UserDriveItem => "SELECT CAST(user_id AS SIGNED) FROM user_drive_items WHERE id = ?",
         Class::ToolPdf => {
             "SELECT CAST(user_id AS SIGNED) FROM tool_pdfs WHERE id = ? AND deleted_at IS NULL"
+        }
+        Class::ScanDokumen => {
+            "SELECT CAST(user_id AS SIGNED) FROM tbl_scan_dokumen WHERE id = ?"
         }
         Class::Event => "SELECT CAST(user_id AS SIGNED) FROM tbl_events WHERE id = ?",
         Class::Catatan => "SELECT CAST(user_id AS SIGNED) FROM catatan WHERE id = ?",
@@ -594,8 +599,8 @@ async fn authorize_inner(
             let owner = owner_of(pool, class, media.model_id).await?;
             actor.is_admin() || owner == Some(actor.user_id as i64)
         }
-        // Audit: pemilik saja (tanpa admin).
-        Class::SkpJurnal | Class::SkpBukti | Class::Event => {
+        // Audit dan hasil scan: pemilik saja (tanpa admin).
+        Class::SkpJurnal | Class::SkpBukti | Class::Event | Class::ScanDokumen => {
             let owner = owner_of(pool, class, media.model_id).await?;
             owner == Some(actor.user_id as i64)
         }
@@ -1137,6 +1142,11 @@ mod tests {
                 Class::UserDriveItem,
             ),
             (r"App\Models\ToolPdf", "pdf", Class::ToolPdf),
+            (
+                r"App\Models\ScanDokumen",
+                "scan/dokumen",
+                Class::ScanDokumen,
+            ),
             (r"App\Models\Event", "event/attachments", Class::Event),
             (r"App\Models\Catatan", "lampiran", Class::Catatan),
             (

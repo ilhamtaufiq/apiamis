@@ -1046,6 +1046,26 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/scan/simpan",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/scan/daftar",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/scan/{id}/unduh",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/scan/{id}",
+        methods: &["DELETE"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/buku-kontrak/kontrak",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2738,6 +2758,20 @@ mod tests {
         assert!(ROUTES
             .iter()
             .any(|r| r.uri == "api/scan/halaman" && r.methods.contains(&"POST")));
+        // Sama untuk penyimpanan hasil scan per pemilik.
+        for (uri, method) in [
+            ("api/scan/simpan", "POST"),
+            ("api/scan/daftar", "GET"),
+            ("api/scan/{id}/unduh", "GET"),
+            ("api/scan/{id}", "DELETE"),
+        ] {
+            assert!(
+                ROUTES
+                    .iter()
+                    .any(|r| r.uri == uri && r.methods.contains(&method)),
+                "{method} {uri} harus ada di tabel rute"
+            );
+        }
     }
 
     #[test]

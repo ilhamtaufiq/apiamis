@@ -98,6 +98,7 @@ pub mod menu_permissions;
 pub mod peripaan;
 pub mod ocr;
 pub mod scan;
+pub mod scan_simpan;
 pub mod plus;
 pub mod plus_kontrak;
 pub mod plus_catatan;
@@ -1522,6 +1523,24 @@ pub fn app(config: &Config, state: AppState) -> Router {
                 .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(scan::BODY_LIMIT))
                 .layer(timeout_route_panjang(60)),
         )
+        // Penyimpanan hasil scan per pemilik. Simpan dan unduh berkas
+        // sampai 50 MiB bisa melewati timeout global di koneksi lambat,
+        // jadi ikut route panjang; daftar dan hapus ringan tetapi tetap
+        // satu grup dengan endpoint scan lain.
+        .route(
+            "/api/scan/simpan",
+            post(scan_simpan::simpan)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(
+                    scan_simpan::BODY_LIMIT,
+                ))
+                .layer(timeout_route_panjang(300)),
+        )
+        .route("/api/scan/daftar", get(scan_simpan::daftar))
+        .route(
+            "/api/scan/{id}/unduh",
+            get(scan_simpan::unduh).layer(timeout_route_panjang(300)),
+        )
+        .route("/api/scan/{id}", delete(scan_simpan::hapus))
         .route(
             "/api/buku-kontrak/konversi",
             post(buku_kontrak::konversi)

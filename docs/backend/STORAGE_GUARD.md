@@ -33,8 +33,9 @@ Publik tanpa login:
 Privat (login + scope per koleksi): berkas pekerjaan/kontrak, foto
 pekerjaan, addendum, ringkasan preview kontrak, dokumen penyedia, SK
 (admin), usulan kegiatan, lampiran tiket, foto survey lokasi, foto
-SKP, drive pengguna, tool PDF, lampiran event, lampiran catatan, story
-Lounge yang masih hidup, post lapangan, avatar, dan KML peripaan.
+SKP, drive pengguna, tool PDF, hasil scan dokumen (pemilik saja,
+tanpa admin), lampiran event, lampiran catatan, story Lounge yang
+masih hidup, post lapangan, avatar, dan KML peripaan.
 Koleksi tak dikenal selain rujukan blog di atas: 404 (fail-closed).
 `conversions/` mengikuti induknya.
 
