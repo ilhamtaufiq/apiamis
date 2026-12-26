@@ -338,6 +338,24 @@ mod tests {
     }
 
     #[test]
+    fn mobile_apk_url_is_public_but_secrets_stay_hidden() {
+        // URL APK cadangan memang untuk halaman publik /mobile.
+        let (v, _) = setting_view(
+            "mobile_apk_url",
+            "text",
+            Some("https://contoh.test/arumanis.apk"),
+            None,
+        );
+        assert_eq!(v, json!("https://contoh.test/arumanis.apk"));
+        // Key rahasia di koleksi yang sama tetap tidak bocor.
+        for key in ["mail_password", "s3_secret_access_key", "google_drive_token"] {
+            let (v, configured) = setting_view(key, "text", Some("rahasia"), None);
+            assert_eq!(v, Value::Null, "{key}");
+            assert!(configured, "{key}");
+        }
+    }
+
+    #[test]
     fn public_settings_expose_value_and_not_configured_flag() {
         let (v, configured) = setting_view("site_name", "text", Some("APIAMIS"), None);
         assert_eq!(v, json!("APIAMIS"));
