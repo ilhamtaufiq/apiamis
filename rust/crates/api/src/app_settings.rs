@@ -145,6 +145,9 @@ const TEXT_KEYS: &[&str] = &[
     "s3_bucket",
     "s3_access_key_id",
     "s3_secret_access_key",
+    // URL APK Android cadangan halaman /mobile arumanis (utama: GitHub
+    // Release). Teks biasa, jadi terbaca publik lewat GET /api/app-settings.
+    "mobile_apk_url",
 ];
 
 /// Setting yang nilainya tidak ditulis ke audit (tipe `secret`).
@@ -403,6 +406,26 @@ pub(crate) fn is_email(v: &str) -> bool {
     re.is_match(v)
 }
 
+/// URL APK cadangan harus https bila diisi; kosong berarti tidak ada cadangan.
+fn check_https_url(errs: &mut Errs, input: &Input, key: &str, max: usize) {
+    if let Some(v) = input.text(key) {
+        let valid = v.chars().count() <= max
+            && v.starts_with("https://")
+            && v["https://".len()..]
+                .split(['/', '?', '#'])
+                .next()
+                .is_some_and(|host| host.contains('.') && !host.contains(char::is_whitespace))
+            && !v.contains(char::is_whitespace);
+        if !valid {
+            add(
+                errs,
+                key,
+                format!("The {} field must be a valid https URL.", attribute(key)),
+            );
+        }
+    }
+}
+
 fn check_int(errs: &mut Errs, input: &Input, key: &str, min: i64, max: i64) {
     if let Some(v) = input.text(key) {
         match v.parse::<i64>() {
@@ -549,6 +572,7 @@ fn validate(input: &Input) -> Result<(), ApiError> {
     check_max_chars(&mut e, input, "s3_bucket", 64);
     check_max_chars(&mut e, input, "s3_access_key_id", 128);
     check_max_chars(&mut e, input, "s3_secret_access_key", 255);
+    check_https_url(&mut e, input, "mobile_apk_url", 2048);
     for spec in FILE_SPECS {
         check_file(&mut e, input, spec);
     }
@@ -1376,6 +1400,43 @@ mod tests {
         assert_eq!(keys, vec!["penerima_pin"]);
         let kinds: Vec<&str> = text_settings(&input).iter().map(|(_, _, t)| *t).collect();
         assert_eq!(kinds, vec!["secret"]);
+    }
+
+    #[test]
+    fn mobile_apk_url_is_written_and_must_be_https() {
+        let mut input = Input::default();
+        input.fields.insert(
+            "mobile_apk_url".into(),
+            Some("https://contoh.test/arumanis.apk".into()),
+        );
+        assert!(validate(&input).is_ok());
+        let written: Vec<(&str, Option<String>, &str)> = text_settings(&input);
+        assert_eq!(
+            written,
+            vec![(
+                "mobile_apk_url",
+                Some("https://contoh.test/arumanis.apk".to_string()),
+                "text"
+            )]
+        );
+
+        // Kosong boleh (tidak ada cadangan).
+        let mut input = Input::default();
+        input.fields.insert("mobile_apk_url".into(), None);
+        assert!(validate(&input).is_ok());
+
+        for bad in [
+            "http://contoh.test/a.apk",
+            "bukan-url",
+            "https://tanpa-titik/a.apk",
+        ] {
+            let mut input = Input::default();
+            input
+                .fields
+                .insert("mobile_apk_url".into(), Some(bad.into()));
+            let err = validate(&input).unwrap_err();
+            assert!(err.errors.unwrap().contains_key("mobile_apk_url"), "{bad}");
+        }
     }
 
     #[test]
