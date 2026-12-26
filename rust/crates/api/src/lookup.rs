@@ -28,12 +28,91 @@ pub fn carbon_json(ts: Option<DateTime<Utc>>) -> Value {
     }
 }
 
-/// Setting yang nilainya tidak pernah dikirim ke klien (`AppSettingResource`).
+/// Setting yang nilainya tidak pernah dikirim ke klien mana pun, termasuk
+/// admin (`AppSettingResource`): hanya `is_configured` yang menunjukkan
+/// nilainya terisi. Formulir admin memang tidak pernah mem-prefill key ini.
 pub fn is_hidden_setting(key: &str) -> bool {
-    key.starts_with("chat_api_key_")
+    key == "chat_api_key"
+        || key.starts_with("chat_api_key_")
         || key == "mail_password"
         || key.starts_with("google_drive_")
         || key == "s3_secret_access_key"
+}
+
+/// Key rahasia yang hanya boleh dilihat admin. Di luar admin nilainya
+/// selalu `null`, apa pun whitelist-nya (lapis pertahanan kedua).
+fn is_secret_setting(key: &str) -> bool {
+    is_hidden_setting(key)
+        || key == "penerima_pin"
+        || key == "s3_access_key_id"
+        || key.contains("password")
+        || key.contains("secret")
+        || key.contains("token")
+        || key.contains("api_key")
+        || key.contains("access_key")
+        || key.ends_with("_pin")
+}
+
+/// Key teks yang nilainya boleh dibaca publik tanpa login. Daftar ini
+/// hasil audit pemakaian frontend arumanis di permukaan publik (landing,
+/// login, publikasi, /mobile, /capaian-spm, maintenance): hanya key yang
+/// terbukti dibutuhkan di sana. Key baru tertutup secara default.
+const PUBLIC_SETTING_KEYS: &[&str] = &[
+    "app_name",
+    "app_description",
+    "tahun_anggaran",
+    "brand_primary_color",
+    "contact_email",
+    "landing_page_active",
+    "spm_detail_page_active",
+    "capaian_publik_section_active",
+    "maintenance_mode",
+    "puspen_progress_fisik_public",
+    "mobile_apk_url",
+];
+
+/// Key teks tambahan untuk user terautentikasi non-admin: flag berkas
+/// pengawas (tab berkas pekerjaan) dan data pejabat/DPA untuk autofill
+/// ekspor laporan progres. Key operasional lain (kontrak PPK, BMD, mail,
+/// S3, chat) hanya dibaca formulir Pengaturan admin, jadi tidak dibuka.
+const AUTHENTICATED_SETTING_KEYS: &[&str] = &[
+    "pengawas_berkas_show_rab",
+    "pengawas_berkas_show_gambar",
+    "pengawas_berkas_show_nego",
+    "kontrak_nama_pptk",
+    "kontrak_nip_pptk",
+    "kontrak_skpd",
+    "kontrak_nomor_dpa",
+    "kontrak_tanggal_dpa",
+];
+
+/// Jenjang penonton `GET /api/app-settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingViewer {
+    /// Tanpa token sah.
+    Public,
+    /// Login, bukan admin.
+    Authenticated,
+    /// Login admin: melihat semua seperti sebelumnya.
+    Admin,
+}
+
+impl SettingViewer {
+    /// Apakah nilai setting teks `key` boleh dikirim ke penonton ini.
+    fn can_read_text(self, key: &str) -> bool {
+        if is_hidden_setting(key) {
+            return false;
+        }
+        match self {
+            SettingViewer::Admin => true,
+            SettingViewer::Authenticated => {
+                !is_secret_setting(key)
+                    && (PUBLIC_SETTING_KEYS.contains(&key)
+                        || AUTHENTICATED_SETTING_KEYS.contains(&key))
+            }
+            SettingViewer::Public => !is_secret_setting(key) && PUBLIC_SETTING_KEYS.contains(&key),
+        }
+    }
 }
 
 /// `filled()` di Laravel: tidak null, tidak kosong, dan tidak hanya spasi.
@@ -42,40 +121,46 @@ pub fn is_filled(value: Option<&str>) -> bool {
 }
 
 /// Nilai dan `is_configured` yang dikirim untuk satu setting, dilihat
-/// publik (tanpa login admin). Lihat `setting_view_for`.
+/// publik (tanpa login). Lihat `setting_view_for`.
 pub fn setting_view(
     key: &str,
     kind: &str,
     value: Option<&str>,
     media_url: Option<String>,
 ) -> (Value, bool) {
-    setting_view_for(key, kind, value, media_url, false)
+    setting_view_for(key, kind, value, media_url, SettingViewer::Public)
 }
 
-/// Sama dengan `setting_view`, dengan kesadaran peran penonton: berkas
-/// setting non-publik (mis. `kontrak_template_*`) hanya memuat URL-nya
-/// untuk admin. Untuk publik nilainya `null` tetapi `is_configured`
-/// tetap menunjukkan berkas ada, supaya UI tidak mengira template kosong.
-/// Jalur admin mengunduh template tetap lewat
+/// Sama dengan `setting_view`, dengan kesadaran jenjang penonton.
+///
+/// Setting teks memakai whitelist berjenjang (`PUBLIC_SETTING_KEYS`,
+/// `AUTHENTICATED_SETTING_KEYS`): di luar daftar jenjangnya nilai dikirim
+/// `null` tetapi `is_configured` tetap menunjukkan nilai ada, supaya
+/// bentuk respons tidak berubah dan UI tidak mengira setting kosong.
+/// Admin melihat semua seperti sebelumnya, kecuali key rahasia
+/// `is_hidden_setting` yang memang tidak pernah dikirim.
+///
+/// Berkas setting non-publik (mis. `kontrak_template_*`) hanya memuat
+/// URL-nya untuk admin; jalur unduh admin tetap lewat
 /// `GET /api/app-settings/kontrak-templates/{key}/download`.
 pub fn setting_view_for(
     key: &str,
     kind: &str,
     value: Option<&str>,
     media_url: Option<String>,
-    viewer_is_admin: bool,
+    viewer: SettingViewer,
 ) -> (Value, bool) {
-    let (mut out, mut configured) = if is_hidden_setting(key) {
-        (Value::Null, is_filled(value))
-    } else {
+    let (mut out, mut configured) = if viewer.can_read_text(key) {
         (
             value.map_or(Value::Null, |v| Value::String(v.to_string())),
             false,
         )
+    } else {
+        (Value::Null, is_filled(value))
     };
     if kind == "file" {
         configured = media_url.is_some();
-        out = if viewer_is_admin || storage_guard::is_public_setting_key(key) {
+        out = if viewer == SettingViewer::Admin || storage_guard::is_public_setting_key(key) {
             media_url.map_or(Value::Null, Value::String)
         } else {
             Value::Null
@@ -84,18 +169,19 @@ pub fn setting_view_for(
     (out, configured)
 }
 
-/// Apakah request membawa token admin yang sah. Token tidak ada/tidak sah
-/// berarti bukan admin (endpoint ini publik).
-async fn viewer_is_admin(state: &AppState, headers: &HeaderMap) -> bool {
+/// Jenjang penonton dari token request. Token tidak ada/tidak sah berarti
+/// publik (endpoint ini publik); token sah non-admin berarti
+/// terautentikasi.
+async fn setting_viewer(state: &AppState, headers: &HeaderMap) -> SettingViewer {
     let Some(token) = crate::session::token_from_headers(headers, &state.session) else {
-        return false;
+        return SettingViewer::Public;
     };
     let Ok(user) = auth::authenticate(&state.pool, &token).await else {
-        return false;
+        return SettingViewer::Public;
     };
     match auth::login::roles_of(&state.pool, user.user_id).await {
-        Ok(roles) => bidang::is_admin_roles(&roles),
-        Err(_) => false,
+        Ok(roles) if bidang::is_admin_roles(&roles) => SettingViewer::Admin,
+        _ => SettingViewer::Authenticated,
     }
 }
 
@@ -151,13 +237,14 @@ async fn setting_media_url(
     }))
 }
 
-/// `GET /api/app-settings`: publik, `{"data": [...]}`. URL berkas setting
-/// non-publik (template kontrak dan sejenisnya) hanya untuk admin.
+/// `GET /api/app-settings`: publik, `{"data": [...]}`. Nilai setting teks
+/// mengikuti whitelist berjenjang penonton; URL berkas setting non-publik
+/// (template kontrak dan sejenisnya) hanya untuk admin.
 pub async fn index(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let viewer_is_admin = viewer_is_admin(&state, &headers).await;
+    let viewer = setting_viewer(&state, &headers).await;
     let rows = settings(&state.pool).await.map_err(internal)?;
     let mut data = Vec::with_capacity(rows.len());
     for s in &rows {
@@ -169,7 +256,7 @@ pub async fn index(
             None
         };
         let (value, configured) =
-            setting_view_for(&s.key, &s.kind, s.value.as_deref(), media_url, viewer_is_admin);
+            setting_view_for(&s.key, &s.kind, s.value.as_deref(), media_url, viewer);
         data.push(json!({
             "id": s.id,
             "key": s.key,
@@ -325,15 +412,112 @@ mod tests {
 
     #[test]
     fn secret_settings_never_expose_value() {
+        // Tanpa login dan sebagai non-admin, key rahasia selalu null.
         for key in [
-            "chat_api_key_minimax",
+            "penerima_pin",
+            "s3_access_key_id",
+            "s3_secret_access_key",
+            "mail_password",
+            "chat_api_key",
+            "chat_api_key_local",
+            "google_drive_token",
+        ] {
+            for viewer in [SettingViewer::Public, SettingViewer::Authenticated] {
+                let (v, configured) = setting_view_for(key, "text", Some("rahasia"), None, viewer);
+                assert_eq!(v, Value::Null, "{key} {viewer:?}");
+                assert!(configured, "{key} {viewer:?}");
+            }
+        }
+        // Key rahasia pola lama juga tidak dikirim ke admin.
+        for key in [
+            "chat_api_key",
+            "chat_api_key_local",
             "mail_password",
             "google_drive_token",
             "s3_secret_access_key",
         ] {
-            let (v, configured) = setting_view(key, "text", Some("rahasia"), None);
+            let (v, configured) =
+                setting_view_for(key, "text", Some("rahasia"), None, SettingViewer::Admin);
+            assert_eq!(v, Value::Null, "admin {key}");
+            assert!(configured, "admin {key}");
+        }
+    }
+
+    #[test]
+    fn public_whitelist_only_exposes_public_keys() {
+        for key in PUBLIC_SETTING_KEYS {
+            let (v, configured) = setting_view(key, "text", Some("nilai"), None);
+            assert_eq!(v, json!("nilai"), "{key}");
+            assert!(!configured, "{key}");
+        }
+        // Key operasional dan key tak dikenal tertutup untuk publik,
+        // tetapi is_configured tetap menunjukkan nilainya ada.
+        for key in [
+            "kontrak_nip_ppk",
+            "bmd_kasubag_nip",
+            "mail_username",
+            "mail_host",
+            "maintenance_bypass_emails",
+            "s3_bucket",
+            "s3_endpoint",
+            "pengawas_berkas_show_rab",
+            "kontrak_nama_pptk",
+            "key_baru_belum_diaudit",
+        ] {
+            let (v, configured) = setting_view(key, "text", Some("nilai"), None);
             assert_eq!(v, Value::Null, "{key}");
             assert!(configured, "{key}");
+        }
+    }
+
+    #[test]
+    fn authenticated_non_admin_reads_operational_keys_only() {
+        for key in AUTHENTICATED_SETTING_KEYS {
+            let (v, _) = setting_view_for(
+                key,
+                "text",
+                Some("nilai"),
+                None,
+                SettingViewer::Authenticated,
+            );
+            assert_eq!(v, json!("nilai"), "{key}");
+        }
+        // Key yang hanya dibaca formulir admin tetap tertutup.
+        for key in [
+            "kontrak_nama_ppk",
+            "kontrak_nip_ppk",
+            "bmd_pengelola_nip",
+            "mail_username",
+            "s3_bucket",
+            "maintenance_bypass_emails",
+            "key_baru_belum_diaudit",
+        ] {
+            let (v, configured) = setting_view_for(
+                key,
+                "text",
+                Some("nilai"),
+                None,
+                SettingViewer::Authenticated,
+            );
+            assert_eq!(v, Value::Null, "{key}");
+            assert!(configured, "{key}");
+        }
+    }
+
+    #[test]
+    fn admin_reads_everything_like_before() {
+        for key in [
+            "app_name",
+            "penerima_pin",
+            "s3_access_key_id",
+            "kontrak_nip_ppk",
+            "mail_username",
+            "key_baru_belum_diaudit",
+        ] {
+            let (v, configured) =
+                setting_view_for(key, "text", Some("nilai"), None, SettingViewer::Admin);
+            assert_eq!(v, json!("nilai"), "{key}");
+            assert!(!configured, "{key}");
         }
     }
 
@@ -348,7 +532,13 @@ mod tests {
         );
         assert_eq!(v, json!("https://contoh.test/arumanis.apk"));
         // Key rahasia di koleksi yang sama tetap tidak bocor.
-        for key in ["mail_password", "s3_secret_access_key", "google_drive_token"] {
+        for key in [
+            "penerima_pin",
+            "s3_access_key_id",
+            "mail_password",
+            "s3_secret_access_key",
+            "google_drive_token",
+        ] {
             let (v, configured) = setting_view(key, "text", Some("rahasia"), None);
             assert_eq!(v, Value::Null, "{key}");
             assert!(configured, "{key}");
@@ -357,8 +547,8 @@ mod tests {
 
     #[test]
     fn public_settings_expose_value_and_not_configured_flag() {
-        let (v, configured) = setting_view("site_name", "text", Some("APIAMIS"), None);
-        assert_eq!(v, json!("APIAMIS"));
+        let (v, configured) = setting_view("app_name", "text", Some("arumanis"), None);
+        assert_eq!(v, json!("arumanis"));
         assert!(!configured);
     }
 
@@ -388,21 +578,37 @@ mod tests {
     fn private_file_setting_url_is_admin_only() {
         let url = Some("http://x/storage/9/template.docx".to_string());
         // Publik: URL template tidak bocor, tetapi status terkonfigurasi tetap.
-        let (v, configured) =
-            setting_view_for("kontrak_template_spk", "file", None, url.clone(), false);
+        let (v, configured) = setting_view_for(
+            "kontrak_template_spk",
+            "file",
+            None,
+            url.clone(),
+            SettingViewer::Public,
+        );
         assert_eq!(v, Value::Null);
         assert!(configured);
         // Admin tetap melihat URL-nya.
-        let (v, configured) =
-            setting_view_for("kontrak_template_spk", "file", None, url.clone(), true);
+        let (v, configured) = setting_view_for(
+            "kontrak_template_spk",
+            "file",
+            None,
+            url.clone(),
+            SettingViewer::Admin,
+        );
         assert_eq!(v, json!("http://x/storage/9/template.docx"));
         assert!(configured);
         // Key file tak dikenal juga privat untuk publik.
-        let (v, _) = setting_view_for("berkas_lain", "file", None, url.clone(), false);
+        let (v, _) = setting_view_for(
+            "berkas_lain",
+            "file",
+            None,
+            url.clone(),
+            SettingViewer::Authenticated,
+        );
         assert_eq!(v, Value::Null);
         // Logo/favicon/cover login tetap publik.
         for key in ["logo", "favicon", "login_cover"] {
-            let (v, _) = setting_view_for(key, "file", None, url.clone(), false);
+            let (v, _) = setting_view_for(key, "file", None, url.clone(), SettingViewer::Public);
             assert_eq!(v, json!("http://x/storage/9/template.docx"), "{key}");
         }
     }
