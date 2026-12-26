@@ -1651,24 +1651,31 @@ fn respons_tidak_diganti(
     .into_response()
 }
 
+/// SQL media pertama satu berkas yang dikunci `FOR UPDATE`.
+///
+/// Satu backslash di akhir baris adalah line-continuation string Rust:
+/// backslash dan spasi awal baris berikutnya dibuang dari nilai string.
+/// Backslash ganda justru mengirim satu backslash literal ke MySQL dan
+/// query gagal syntax error 1064 (bug produksi 2026-12-26); test regresi
+/// di bawah menjaga const ini bebas karakter backslash.
+const SQL_MEDIA_TERKUNCI: &str = "SELECT CAST(id AS UNSIGNED) AS id, file_name, name, \
+     COALESCE(mime_type, '') AS mime_type, CAST(size AS UNSIGNED) AS size \
+     FROM media WHERE model_type = ? AND model_id = ? AND collection_name = ? \
+     ORDER BY order_column, id LIMIT 1 FOR UPDATE";
+
 /// Media pertama satu berkas di dalam transaksi, dikunci `FOR UPDATE`
 /// supaya pemeriksaan race dan penggantian tidak disela update lain.
 async fn media_terkunci(
     tx: &mut sqlx::Transaction<'_, MySql>,
     berkas_id: i64,
 ) -> Result<Option<media::MediaInfo>, ApiError> {
-    let row = sqlx::query(
-        "SELECT CAST(id AS UNSIGNED) AS id, file_name, name, \\
-         COALESCE(mime_type, '') AS mime_type, CAST(size AS UNSIGNED) AS size \\
-         FROM media WHERE model_type = ? AND model_id = ? AND collection_name = ? \\
-         ORDER BY order_column, id LIMIT 1 FOR UPDATE",
-    )
-    .bind(MODEL)
-    .bind(berkas_id as u64)
-    .bind(COLLECTION)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(internal)?;
+    let row = sqlx::query(SQL_MEDIA_TERKUNCI)
+        .bind(MODEL)
+        .bind(berkas_id as u64)
+        .bind(COLLECTION)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(internal)?;
     row.map(|r| -> Result<media::MediaInfo, sqlx::Error> {
         Ok(media::MediaInfo {
             id: r.try_get("id")?,
@@ -2220,6 +2227,23 @@ mod tests {
         assert!(sql.contains("kontrak_pekerjaan"), "{sql}");
         // Bind: model + koleksi + tiga id kontrak.
         assert_eq!(sql.matches('?').count(), 5, "{sql}");
+    }
+
+    #[test]
+    fn sql_media_terkunci_tanpa_backslash_literal() {
+        // Regresi bug produksi 2026-12-26: backslash ganda di akhir baris
+        // string mengirim backslash literal ke MySQL (syntax error 1064)
+        // dan tahap timpa kompres selalu gagal.
+        assert!(!SQL_MEDIA_TERKUNCI.contains('\\'), "{SQL_MEDIA_TERKUNCI}");
+        assert!(
+            SQL_MEDIA_TERKUNCI.contains("FOR UPDATE"),
+            "{SQL_MEDIA_TERKUNCI}"
+        );
+        assert_eq!(
+            SQL_MEDIA_TERKUNCI.matches('?').count(),
+            3,
+            "{SQL_MEDIA_TERKUNCI}"
+        );
     }
 
     #[test]
