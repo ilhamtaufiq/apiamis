@@ -16,6 +16,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
+    time::Duration,
 };
 
 use axum::{
@@ -32,7 +33,7 @@ use sqlx::{MySql, MySqlPool, QueryBuilder, Row};
 use crate::{
     access, changes,
     format::iso8601_utc,
-    foto, kontrak,
+    foto, kompres_pdf, kontrak,
     lookup::carbon_json,
     media::{self, internal},
     pagination, penerima, require_auth, AppState,
@@ -912,16 +913,80 @@ pub async fn index(
         let mirror = kontrak_id.is_none() && is_mirror(row.pekerjaan_id, pekerjaan_id);
         data.push(resource_mirror(&state.pool, &state.app_url, row, true, mirror).await?);
     }
+    // Total ukuran berkas (field aditif `meta.total_size`): jumlah ukuran
+    // media pertama tiap berkas dalam lingkup yang diminta, tanpa
+    // dipengaruhi pencarian dan pagination. Untuk satu pekerjaan hanya
+    // berkas milik pekerjaan itu sendiri yang dihitung — mirror dari
+    // kontrak lain tidak ikut, supaya total antarpekerjaan anggota tidak
+    // dobel. Untuk satu kontrak: berkas kontrak itu plus berkas pekerjaan
+    // anggotanya, satu baris sekali, sama dengan lingkup daftarnya.
+    let total_size = match (kontrak_id, pekerjaan_id) {
+        (Some(kid), _) => Some(total_size_kontrak(&state.pool, kid).await?),
+        (None, Some(pid)) => Some(total_size_pekerjaan(&state.pool, pid).await?),
+        (None, None) => None,
+    };
     // Paginator Laravel tanpa `withQueryString()`: tautan hanya membawa `page`.
     let base = format!("{}/api/berkas", state.app_url.trim_end_matches('/'));
-    Ok(Json(pagination::paginate_with_query(
+    let mut body = pagination::paginate_with_query(
         data,
         total as u64,
         pagination::PageParams { page, per_page },
         &base,
         "",
-    ))
-    .into_response())
+    );
+    if let Some(total_size) = total_size {
+        if let Some(meta) = body.get_mut("meta").and_then(|m| m.as_object_mut()) {
+            meta.insert("total_size".into(), json!(total_size));
+        }
+    }
+    Ok(Json(body).into_response())
+}
+
+/// SQL total ukuran berkas milik satu pekerjaan: media pertama tiap berkas
+/// (yang sama dengan `size` pada resource), hanya `pekerjaan_id` pekerjaan
+/// itu sendiri. Tiga bind: model, koleksi, id pekerjaan.
+fn sql_total_size_pekerjaan() -> &'static str {
+    "SELECT CAST(COALESCE(SUM(m.size), 0) AS SIGNED) FROM tbl_berkas b \
+     JOIN media m ON m.id = (SELECT m2.id FROM media m2 \
+         WHERE m2.model_type = ? AND m2.model_id = b.id AND m2.collection_name = ? \
+         ORDER BY m2.order_column, m2.id LIMIT 1) \
+     WHERE b.pekerjaan_id = ?"
+}
+
+/// SQL total ukuran berkas satu kontrak: lingkup yang sama dengan daftar
+/// berkas kontrak (`kontrak_clause`), satu baris sekali. Lima bind: model,
+/// koleksi, lalu tiga id kontrak.
+fn sql_total_size_kontrak() -> String {
+    format!(
+        "SELECT CAST(COALESCE(SUM(m.size), 0) AS SIGNED) FROM tbl_berkas b \
+         JOIN media m ON m.id = (SELECT m2.id FROM media m2 \
+             WHERE m2.model_type = ? AND m2.model_id = b.id AND m2.collection_name = ? \
+             ORDER BY m2.order_column, m2.id LIMIT 1) \
+         WHERE {}",
+        kontrak_clause()
+    )
+}
+
+async fn total_size_pekerjaan(pool: &MySqlPool, pekerjaan_id: i64) -> Result<i64, ApiError> {
+    sqlx::query_scalar(sql_total_size_pekerjaan())
+        .bind(MODEL)
+        .bind(COLLECTION)
+        .bind(pekerjaan_id)
+        .fetch_one(pool)
+        .await
+        .map_err(internal)
+}
+
+async fn total_size_kontrak(pool: &MySqlPool, kontrak_id: i64) -> Result<i64, ApiError> {
+    sqlx::query_scalar(&sql_total_size_kontrak())
+        .bind(MODEL)
+        .bind(COLLECTION)
+        .bind(kontrak_id)
+        .bind(kontrak_id)
+        .bind(kontrak_id)
+        .fetch_one(pool)
+        .await
+        .map_err(internal)
 }
 
 /// `GET /api/berkas/jenis-dokumen`: nilai `jenis_dokumen` yang berbeda, dipangkas, diurutkan.
@@ -1542,6 +1607,362 @@ async fn update_impl(
     Ok(Json(json!({ "data": data })).into_response())
 }
 
+/// Antre semaphore kompres untuk klik eksplisit: cukup lama untuk kompres
+/// lain yang hampir selesai, cukup singkat agar user tidak menunggu tanpa
+/// kepastian. Lewat itu ditolak 429.
+const ANTRE_KOMPRES_BERKAS: Duration = Duration::from_secs(30);
+
+/// Nama unggahan untuk media hasil kompres, supaya `media.name`
+/// (nama asli tanpa ekstensi) dan nama file di disk tidak berubah.
+fn nama_asli_terkompres(media: &media::MediaInfo) -> String {
+    if media.name.trim().is_empty() {
+        media.file_name.clone()
+    } else {
+        format!("{}.pdf", media.name)
+    }
+}
+
+/// Media yang dibaca saat kompres mulai masih media yang sama saat akan
+/// diganti: id, nama file, dan ukuran tercatat tidak berubah.
+fn media_masih_sama(awal: &media::MediaInfo, sekarang: &media::MediaInfo) -> bool {
+    awal.id == sekarang.id && awal.file_name == sekarang.file_name && awal.size == sekarang.size
+}
+
+/// Respons kompres yang tidak mengganti file asli: status, ukuran, dan
+/// alasan, dengan resource berkas yang tidak berubah.
+fn respons_tidak_diganti(
+    data: Value,
+    ukuran_awal: usize,
+    ukuran_hasil: Option<usize>,
+    alasan: String,
+) -> Response {
+    Json(json!({
+        "data": data,
+        "kompres": {
+            "status": "tidak_diganti",
+            "ukuran_awal": ukuran_awal,
+            "ukuran_akhir": ukuran_awal,
+            "ukuran_hasil": ukuran_hasil,
+            "hemat_byte": 0,
+            "hemat_persen": 0,
+            "alasan": alasan,
+        },
+    }))
+    .into_response()
+}
+
+/// Media pertama satu berkas di dalam transaksi, dikunci `FOR UPDATE`
+/// supaya pemeriksaan race dan penggantian tidak disela update lain.
+async fn media_terkunci(
+    tx: &mut sqlx::Transaction<'_, MySql>,
+    berkas_id: i64,
+) -> Result<Option<media::MediaInfo>, ApiError> {
+    let row = sqlx::query(
+        "SELECT CAST(id AS UNSIGNED) AS id, file_name, name, \\
+         COALESCE(mime_type, '') AS mime_type, CAST(size AS UNSIGNED) AS size \\
+         FROM media WHERE model_type = ? AND model_id = ? AND collection_name = ? \\
+         ORDER BY order_column, id LIMIT 1 FOR UPDATE",
+    )
+    .bind(MODEL)
+    .bind(berkas_id as u64)
+    .bind(COLLECTION)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(internal)?;
+    row.map(|r| -> Result<media::MediaInfo, sqlx::Error> {
+        Ok(media::MediaInfo {
+            id: r.try_get("id")?,
+            file_name: r.try_get("file_name")?,
+            name: r.try_get("name")?,
+            mime_type: r.try_get("mime_type")?,
+            size: r.try_get("size")?,
+        })
+    })
+    .transpose()
+    .map_err(internal)
+}
+
+/// Ganti file berkas dengan hasil kompres dalam satu transaksi: baris
+/// berkas dan media lama dikunci, media yang tercatat dipastikan masih
+/// sama seperti saat kompres mulai (bila berubah, konflik dan tidak ada
+/// yang ditimpa), media baru disimpan, media lama dihapus dari tabel,
+/// audit ditulis, lalu commit; direktori media lama baru dihapus sesudah
+/// commit. Jenis dokumen, pekerjaan, kontrak, nama asli, dan nama file
+/// dipertahankan; `media_id`/URL berubah.
+#[allow(clippy::too_many_arguments)]
+async fn timpa_dengan_hasil_kompres(
+    state: &AppState,
+    headers: &HeaderMap,
+    user_id: u64,
+    row_awal: &BerkasRow,
+    media_awal: &media::MediaInfo,
+    hasil: Vec<u8>,
+    hemat_persen: f64,
+) -> Result<(), ApiError> {
+    let id = row_awal.id;
+    let ukuran_awal = media_awal.size;
+    let ukuran_akhir = hasil.len();
+    let url = format!(
+        "{}/api/berkas/{id}/kompres",
+        state.app_url.trim_end_matches('/')
+    );
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+
+    let kerja = async {
+        // Kunci baris berkas; hilang berarti barusan dihapus orang lain.
+        let sql = format!("{SELECT_BERKAS} WHERE id = ? FOR UPDATE");
+        let terkunci = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(internal)?;
+        let Some(terkunci) = terkunci else {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "Berkas berubah saat kompres berjalan, file asli tidak diganti. Muat ulang daftar berkas lalu coba lagi.",
+            ));
+        };
+        let row = map_row(&terkunci).map_err(internal)?;
+        // Izin diperiksa ulang pada baris terkunci: hak bisa berubah
+        // selama kompres berjalan.
+        ensure_berkas_scope(state, user_id, &row).await?;
+        let media_sekarang = media_terkunci(&mut tx, id).await?;
+        let Some(media_sekarang) = media_sekarang else {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "Berkas berubah saat kompres berjalan, file asli tidak diganti. Muat ulang daftar berkas lalu coba lagi.",
+            ));
+        };
+        if !media_masih_sama(media_awal, &media_sekarang) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "Berkas berubah saat kompres berjalan, file asli tidak diganti. Muat ulang daftar berkas lalu coba lagi.",
+            ));
+        }
+
+        let upload = media::Upload {
+            original_name: nama_asli_terkompres(media_awal),
+            bytes: hasil,
+        };
+        let stored = media::attach_named(
+            &mut tx,
+            MODEL,
+            id as u64,
+            COLLECTION,
+            &upload,
+            "application/pdf",
+            false,
+            Some(media_awal.file_name.clone()),
+        )
+        .await?;
+        let created_dir = stored.dir.clone();
+        let sesudah_attach = async {
+            let obsolete =
+                media::delete_collection(&mut tx, MODEL, id as u64, COLLECTION, Some(stored.media_id))
+                    .await?;
+            sqlx::query("UPDATE tbl_berkas SET updated_at = NOW() WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal)?;
+            let after = find_row(&mut *tx, id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| internal("berkas hilang saat kompres"))?;
+            let mut old = Map::new();
+            old.insert("ukuran".into(), json!(ukuran_awal));
+            old.insert("media_id".into(), json!(media_awal.id));
+            old.insert("updated_at".into(), carbon_json(row.updated_at));
+            let mut new = Map::new();
+            new.insert("ukuran".into(), json!(ukuran_akhir));
+            new.insert("ukuran_awal".into(), json!(ukuran_awal));
+            new.insert("hemat_persen".into(), json!(hemat_persen));
+            new.insert("preset".into(), json!("less"));
+            new.insert("media_id".into(), json!(stored.media_id));
+            new.insert("updated_at".into(), carbon_json(after.updated_at));
+            changes::log(
+                &mut tx,
+                headers,
+                user_id,
+                &changes::BERKAS,
+                "updated",
+                id,
+                Some(old),
+                Some(new),
+                Some(row.pekerjaan_id),
+                &url,
+            )
+            .await?;
+            Ok::<Vec<PathBuf>, ApiError>(obsolete)
+        }
+        .await;
+        match sesudah_attach {
+            Ok(obsolete) => Ok((obsolete, created_dir)),
+            Err(e) => {
+                media::remove_dirs(&[created_dir]).await;
+                Err(e)
+            }
+        }
+    }
+    .await;
+
+    let (obsolete, created_dir) = kerja?;
+    if let Err(e) = tx.commit().await {
+        media::remove_dirs(&[created_dir]).await;
+        return Err(internal(e));
+    }
+    media::remove_dirs(&obsolete).await;
+    Ok(())
+}
+
+/// `POST /api/berkas/{id}/kompres`: kompres PDF satu berkas dengan preset
+/// `less` yang sama dengan buku kontrak, lalu timpa file aslinya bila
+/// hematnya minimal 5%. Izin mengikuti edit berkas
+/// (`ensure_berkas_scope`). PDF bertanda tangan digital dan PDF
+/// terkunci/terenkripsi ditolak agar tanda tangan dan enkripsinya tidak
+/// rusak; kegagalan kompres, hasil tidak cukup hemat, dan ukuran di bawah
+/// ambang tidak mengubah file asli dan dijawab status `tidak_diganti`.
+/// Kompres lain yang sedang berjalan diantre maksimal 30 detik, lewat itu
+/// 429. Route panjang 300 detik (lihat `lib.rs`).
+pub async fn kompres(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    let id = parse_id(&id)?;
+    let row = find_row(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(ApiError::not_found)?;
+    ensure_berkas_scope(&state, user.user_id, &row).await?;
+
+    let media = media::first_media(&state.pool, MODEL, id as u64, COLLECTION)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Berkas ini tidak memiliki file yang bisa dikompres.",
+            )
+        })?;
+    let isi = tokio::fs::read(media::media_dir(media.id).join(&media.file_name))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "File berkas tidak ditemukan di penyimpanan, kompres dibatalkan.",
+            )
+        })?;
+    let ukuran_awal = isi.len();
+
+    if !kompres_pdf::adalah_pdf(&isi) || media.mime_type != "application/pdf" {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Hanya berkas PDF yang bisa dikompres.",
+        ));
+    }
+    if ukuran_awal <= kompres_pdf::AMBANG_KOMPRES_BYTES {
+        let data = resource(&state.pool, &state.app_url, &row, false).await?;
+        return Ok(respons_tidak_diganti(
+            data,
+            ukuran_awal,
+            None,
+            "Ukuran berkas sudah 1 MiB atau di bawahnya, tidak perlu dikompres.".into(),
+        ));
+    }
+    if kompres_pdf::pdf_bertanda_tangan(&isi) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Berkas ini bertanda tangan digital, jadi tidak dikompres agar tanda tangannya tidak batal.",
+        ));
+    }
+    if kompres_pdf::pdf_terenkripsi(&isi) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Berkas ini terkunci atau terenkripsi, jadi tidak bisa dikompres. File asli tidak diubah.",
+        ));
+    }
+
+    let hasil = kompres_pdf::kompres_dengan_antre(isi, ANTRE_KOMPRES_BERKAS)
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Kompres lain sedang berjalan. Tunggu sebentar lalu coba lagi.",
+            )
+        })?;
+    let hasil = match hasil {
+        Ok(hasil) if kompres_pdf::adalah_pdf(&hasil) => hasil,
+        Ok(_) => {
+            let data = resource(&state.pool, &state.app_url, &row, false).await?;
+            return Ok(respons_tidak_diganti(
+                data,
+                ukuran_awal,
+                None,
+                "Hasil kompres tidak valid, file asli tidak diubah.".into(),
+            ));
+        }
+        Err(alasan) => {
+            let data = resource(&state.pool, &state.app_url, &row, false).await?;
+            return Ok(respons_tidak_diganti(
+                data,
+                ukuran_awal,
+                None,
+                format!("Kompres gagal, file asli tidak diubah: {alasan}"),
+            ));
+        }
+    };
+
+    let ukuran_hasil = hasil.len();
+    let Some(hemat_persen) = kompres_pdf::hemat_persen_cukup(ukuran_awal, ukuran_hasil) else {
+        let data = resource(&state.pool, &state.app_url, &row, false).await?;
+        let alasan = if ukuran_hasil >= ukuran_awal {
+            "Hasil kompres tidak lebih kecil dari file asli, file asli tidak diganti.".to_string()
+        } else {
+            format!(
+                "Hematnya di bawah {}%, file asli tidak diganti agar kualitasnya tetap.",
+                kompres_pdf::HEMAT_MINIMUM_PERSEN
+            )
+        };
+        return Ok(respons_tidak_diganti(
+            data,
+            ukuran_awal,
+            Some(ukuran_hasil),
+            alasan,
+        ));
+    };
+
+    timpa_dengan_hasil_kompres(
+        &state,
+        &headers,
+        user.user_id,
+        &row,
+        &media,
+        hasil,
+        hemat_persen,
+    )
+    .await?;
+
+    let row = find_row(&state.pool, id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(ApiError::not_found)?;
+    let data = resource(&state.pool, &state.app_url, &row, false).await?;
+    Ok(Json(json!({
+        "data": data,
+        "kompres": {
+            "status": "terkompres",
+            "ukuran_awal": ukuran_awal,
+            "ukuran_akhir": ukuran_hasil,
+            "ukuran_hasil": ukuran_hasil,
+            "hemat_byte": ukuran_awal - ukuran_hasil,
+            "hemat_persen": hemat_persen,
+        },
+    }))
+    .into_response())
+}
+
 /// Hapus media dan baris satu berkas beserta audit `deleted`. Mengembalikan direktori berkas.
 async fn delete_in_tx(
     tx: &mut sqlx::Transaction<'_, MySql>,
@@ -1781,5 +2202,52 @@ mod tests {
         assert_eq!(php_intval("12abc"), 12);
         assert_eq!(php_intval(" -3"), -3);
         assert_eq!(php_intval(""), 0);
+    }
+    #[test]
+    fn sql_total_size_pekerjaan_tanpa_mirror() {
+        let sql = sql_total_size_pekerjaan();
+        // Hanya berkas milik pekerjaan itu sendiri; mirror kontrak lain
+        // (klausa kontrak) tidak ikut dihitung.
+        assert!(sql.contains("b.pekerjaan_id = ?"), "{sql}");
+        assert!(!sql.contains("kontrak_id"), "{sql}");
+        assert_eq!(sql.matches('?').count(), 3, "{sql}");
+    }
+
+    #[test]
+    fn sql_total_size_kontrak_satu_lingkup_daftar() {
+        let sql = sql_total_size_kontrak();
+        assert!(sql.contains("kontrak_id = ?"), "{sql}");
+        assert!(sql.contains("kontrak_pekerjaan"), "{sql}");
+        // Bind: model + koleksi + tiga id kontrak.
+        assert_eq!(sql.matches('?').count(), 5, "{sql}");
+    }
+
+    #[test]
+    fn nama_dan_media_terkompres_dijaga() {
+        let media = media::MediaInfo {
+            id: 7,
+            file_name: "scan-spk.pdf".into(),
+            name: "Scan SPK".into(),
+            mime_type: "application/pdf".into(),
+            size: 2_000_000,
+        };
+        assert_eq!(nama_asli_terkompres(&media), "Scan SPK.pdf");
+        let tanpa_nama = media::MediaInfo {
+            name: String::new(),
+            ..media.clone()
+        };
+        assert_eq!(nama_asli_terkompres(&tanpa_nama), "scan-spk.pdf");
+
+        assert!(media_masih_sama(&media, &media.clone()));
+        let diganti = media::MediaInfo {
+            id: 8,
+            ..media.clone()
+        };
+        assert!(!media_masih_sama(&media, &diganti));
+        let berubah_ukuran = media::MediaInfo {
+            size: 1_000_000,
+            ..media.clone()
+        };
+        assert!(!media_masih_sama(&media, &berubah_ukuran));
     }
 }

@@ -1386,6 +1386,11 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/berkas/{berkas}/kompres",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/berkas/bulk",
         methods: &["DELETE"],
         name: None,
@@ -2717,6 +2722,16 @@ mod tests {
         assert!(ROUTES
             .iter()
             .any(|r| r.uri == "api/buku-kontrak/kontrak" && r.methods.contains(&"GET")));
+    }
+
+    #[test]
+    fn table_contains_berkas_kompres_route() {
+        // Rute mutasi baru harus ada di tabel sync supaya rule-nya tidak
+        // terhapus sync bersih dan bisa diberi role oleh admin; tanpa
+        // rule, middleware fail-closed menolak non-admin.
+        assert!(ROUTES
+            .iter()
+            .any(|r| r.uri == "api/berkas/{berkas}/kompres" && r.methods.contains(&"POST")));
     }
 
     #[test]

@@ -67,6 +67,7 @@ pub mod laporan_masa_pemeliharaan;
 pub mod nphd;
 pub mod nphd_data;
 pub mod buku_kontrak;
+pub mod kompres_pdf;
 pub mod buku_kontrak_preview;
 pub mod kontrak_document_data;
 pub mod ringkasan_overrides;
@@ -290,6 +291,9 @@ const TIMEOUT_BUKU_KONTRAK_SIMPAN_SECS: u64 = 300;
 /// ONLYOFFICE, yang polling konversinya bisa berjalan jauh melewati
 /// timeout global untuk dokumen besar.
 const TIMEOUT_BUKU_KONTRAK_KONVERSI_SECS: u64 = 300;
+/// Batas waktu route kompres berkas individual (detik): antre semaphore
+/// kompres maks 30 detik plus kompres batas internal 120 detik.
+const TIMEOUT_KOMPRES_BERKAS_SECS: u64 = 300;
 
 /// Layer timeout untuk satu route panjang, status sama dengan timeout global.
 fn timeout_route_panjang(detik: u64) -> TimeoutLayer {
@@ -1563,6 +1567,11 @@ pub fn app(config: &Config, state: AppState) -> Router {
             post(buku_kontrak_preview::buat_simpan)
                 .layer(timeout_route_panjang(TIMEOUT_BUKU_KONTRAK_PREVIEW_SECS)),
         )
+        .route(
+            "/api/berkas/{id}/kompres",
+            post(berkas::kompres)
+                .layer(timeout_route_panjang(TIMEOUT_KOMPRES_BERKAS_SECS)),
+        )
         .with_state(state)
         .route_layer(axum::middleware::from_fn_with_state(
             permission_state_panjang,
@@ -1847,6 +1856,14 @@ mod tests {
         let _router = app(&test_config(), test_state());
     }
 
+    /// Registrasi rute kompres berkas individual: pola
+    /// `/api/berkas/{id}/kompres` di router panjang harus berdampingan
+    /// dengan rute berkas biasa tanpa panik registrasi.
+    #[tokio::test]
+    async fn berkas_kompres_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
     /// Penghapusan fitur posting lapangan: router produksi harus tetap
     /// berhasil dibangun tanpa rute tersebut (sudah digantikan Lounge).
     #[tokio::test]
@@ -1900,6 +1917,7 @@ mod tests {
         assert_eq!(TIMEOUT_BUKU_KONTRAK_PREVIEW_SECS, 600);
         assert_eq!(TIMEOUT_BUKU_KONTRAK_SIMPAN_SECS, 300);
         assert_eq!(TIMEOUT_BUKU_KONTRAK_KONVERSI_SECS, 300);
+        assert_eq!(TIMEOUT_KOMPRES_BERKAS_SECS, 300);
     }
 
     #[test]
