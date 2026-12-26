@@ -625,6 +625,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route("/api/lounge/like", post(lounge::toggle_like))
         .route("/api/lounge/reaction", post(lounge::toggle_reaction))
         .route("/api/lounge/mention-users", get(lounge::mention_users))
+        .route(
+            "/api/lounge/presence",
+            get(lounge::presence_index).post(lounge::presence_heartbeat),
+        )
         .route("/api/lounge/counts", get(lounge::counts))
         .route("/api/lounge/events", get(lounge::events))
         .route("/api/lounge/comment", get(lounge::comment_index).post(lounge::comment_store))
@@ -1865,6 +1869,13 @@ mod tests {
     /// dengan rute berkas biasa tanpa panik registrasi.
     #[tokio::test]
     async fn berkas_kompres_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute presence Lounge: pola statis `/api/lounge/presence`
+    /// harus berdampingan dengan rute Lounge lain tanpa panik registrasi.
+    #[tokio::test]
+    async fn lounge_presence_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 

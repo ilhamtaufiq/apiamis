@@ -16,6 +16,11 @@
 //! - Mention: `GET /api/lounge/mention-users?q=` pencarian nama maks 8 user
 //!   (tanpa email/telepon, diri sendiri dikecualikan). Mention yang baru ditambah
 //!   menerima notifikasi `mention`; edit hanya menotifikasi yang baru.
+//! - Presence: `POST /api/lounge/presence` heartbeat pengguna login (dikirim
+//!   berkala saat aplikasi arumanis terbuka, bukan hanya di Lounge) dan
+//!   `GET /api/lounge/presence` daftar online/terakhir terlihat untuk Lounge.
+//!   Hanya waktu heartbeat terakhir yang disimpan (`tbl_user_presence`,
+//!   migrasi 0036); tidak ada pelacakan halaman/aktivitas.
 //! - Hitungan: `GET /api/lounge/counts` untuk like/komentar/reaksi sekumpulan id.
 //! - Real-time: `GET /api/lounge/events?since=N` long-poll (maks 25 detik) dari `LoungeHub`.
 //!
@@ -62,6 +67,15 @@ const PER_HALAMAN_DEFAULT: i64 = 15;
 const IDS_MAKS: usize = 100;
 /// Mention per posting/edit, setelah dedupe dan tanpa diri sendiri.
 const MENTION_MAKS: usize = 10;
+/// Pengguna dianggap online bila heartbeat terakhir dalam rentang ini.
+/// Klien mengirim heartbeat tiap ~45-60 detik, jadi 2 menit memberi ruang
+/// satu heartbeat terlewat (tab tertidur/jaringan tersendat) tanpa berkedip.
+const PRESENCE_ONLINE_DETIK: i64 = 120;
+/// Penulisan `last_seen_at` dibatasi paling sering sekali per rentang ini
+/// per pengguna, walaupun klien mengirim heartbeat lebih rapat.
+const PRESENCE_TULIS_DETIK: i64 = 30;
+/// Batas baris daftar presence: yang paling baru terlihat saja.
+const PRESENCE_MAKS: i64 = 100;
 /// Lama satu long-poll ditahan sebelum dijawab kosong. Di bawah batas 60 detik BFF.
 const TUNGGU_DETIK: u64 = 20;
 const TUNGGU_DETIK_MAKS: u64 = 25;
@@ -1638,6 +1652,127 @@ pub async fn mention_users(
     Ok(Json(json!({ "data": data })).into_response())
 }
 
+// ─── Presence: online dan terakhir terlihat ──────────────────────────────────
+
+/// Online bila heartbeat terakhir masih dalam `PRESENCE_ONLINE_DETIK`.
+/// Timestamp sedikit di masa depan (selisih jam) tetap dianggap online.
+fn presence_online(
+    last_seen: chrono::DateTime<chrono::Utc>,
+    sekarang: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    sekarang.signed_duration_since(last_seen).num_seconds() <= PRESENCE_ONLINE_DETIK
+}
+
+/// Satu baris daftar presence. Sengaja hanya id/nama/avatar/role/status:
+/// tanpa email, telepon, NIP, atau data sensitif lain, seperti mention-users.
+fn presence_entry(
+    id: i64,
+    name: String,
+    avatar: Option<String>,
+    role: Option<&String>,
+    last_seen: chrono::DateTime<chrono::Utc>,
+    sekarang: chrono::DateTime<chrono::Utc>,
+    diri: u64,
+) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "avatar": avatar,
+        "role": role,
+        "last_seen_at": iso8601_utc(Some(last_seen)),
+        "is_online": presence_online(last_seen, sekarang),
+        "is_me": id == diri as i64,
+    })
+}
+
+/// `POST /api/lounge/presence`: heartbeat pengguna login. Klien mengirimnya
+/// berkala selama aplikasi arumanis terbuka (klasik dan mobile), tanpa
+/// keterangan halaman/aktivitas apa pun. Penulisan dibatasi
+/// `PRESENCE_TULIS_DETIK` per pengguna lewat update bersyarat, jadi
+/// heartbeat yang lebih rapat tidak membebani database. Baris `users`
+/// (termasuk `updated_at`) tidak disentuh.
+pub async fn presence_heartbeat(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    let sql = format!(
+        "INSERT INTO tbl_user_presence (user_id, last_seen_at) VALUES (?, NOW()) \
+         ON DUPLICATE KEY UPDATE last_seen_at = \
+         IF(last_seen_at <= NOW() - INTERVAL {PRESENCE_TULIS_DETIK} SECOND, NOW(), last_seen_at)"
+    );
+    sqlx::query(&sql)
+        .bind(user.user_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal)?;
+    let last_seen: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT last_seen_at FROM tbl_user_presence WHERE user_id = ?")
+            .bind(user.user_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(internal)?;
+    Ok(Json(json!({
+        "data": {
+            "last_seen_at": iso8601_utc(last_seen),
+            "is_online": true,
+        }
+    }))
+    .into_response())
+}
+
+/// `GET /api/lounge/presence`: pengguna yang pernah terlihat, paling baru
+/// dulu sehingga yang online selalu di atas, maks `PRESENCE_MAKS` baris,
+/// plus `online_count` untuk seluruh pengguna. Pengguna yang belum pernah
+/// mengirim heartbeat tidak ditampilkan. Semua pengguna login dapat melihat
+/// daftar ini; isinya hanya nama/avatar/role/status, tanpa data sensitif.
+pub async fn presence_index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let user = require_auth(&state, &headers).await?;
+    // Waktu dan hitungan online diambil dari jam database yang sama dengan
+    // penulisan heartbeat, agar ambang online konsisten.
+    let ringkas = sqlx::query(&format!(
+        "SELECT NOW() AS sekarang, \
+         CAST((SELECT COUNT(*) FROM tbl_user_presence \
+               WHERE last_seen_at >= NOW() - INTERVAL {PRESENCE_ONLINE_DETIK} SECOND) \
+              AS SIGNED) AS online_count"
+    ))
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal)?;
+    let sekarang: chrono::DateTime<chrono::Utc> =
+        ringkas.try_get("sekarang").map_err(internal)?;
+    let online_count: i64 = ringkas.try_get("online_count").map_err(internal)?;
+
+    let rows = sqlx::query(&format!(
+        "SELECT CAST(u.id AS SIGNED) AS id, u.name, u.avatar, p.last_seen_at \
+         FROM tbl_user_presence p JOIN users u ON u.id = p.user_id \
+         ORDER BY p.last_seen_at DESC, u.name ASC, u.id ASC LIMIT {PRESENCE_MAKS}"
+    ))
+    .fetch_all(&state.pool)
+    .await
+    .map_err(internal)?;
+
+    let ids: Vec<i64> = rows.iter().filter_map(|r| r.try_get("id").ok()).collect();
+    let roles = role_map(&state.pool, &ids).await?;
+    let mut data = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let id: i64 = r.try_get("id").map_err(internal)?;
+        data.push(presence_entry(
+            id,
+            r.try_get("name").map_err(internal)?,
+            r.try_get("avatar").map_err(internal)?,
+            roles.get(&id),
+            r.try_get("last_seen_at").map_err(internal)?,
+            sekarang,
+            user.user_id,
+        ));
+    }
+    Ok(Json(json!({ "data": data, "online_count": online_count })).into_response())
+}
+
 // ─── Komentar ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, serde::Deserialize)]
@@ -2121,6 +2256,49 @@ mod tests {
     fn url_komentar_deep_link_story() {
         assert_eq!(url_komentar(TIPE_STORY, 7, 9), "/lounge?story=7&comment=9");
         assert_eq!(url_komentar(TIPE_INFORMASI, 7, 9), "/lounge?comment=9");
+    }
+
+    #[test]
+    fn presence_online_di_ambang_dua_menit() {
+        let sekarang = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let mundur = |detik: i64| sekarang - chrono::Duration::seconds(detik);
+        assert!(presence_online(mundur(0), sekarang));
+        assert!(presence_online(mundur(119), sekarang));
+        assert!(presence_online(mundur(120), sekarang));
+        assert!(!presence_online(mundur(121), sekarang));
+        assert!(!presence_online(mundur(3600), sekarang));
+        // Selisih jam kecil ke masa depan tidak membuat pengguna offline.
+        assert!(presence_online(mundur(-30), sekarang));
+    }
+
+    #[test]
+    fn presence_entry_tanpa_field_sensitif_dan_menandai_diri() {
+        let sekarang = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let entry = presence_entry(
+            7,
+            "Budi".to_string(),
+            None,
+            Some(&"operator".to_string()),
+            sekarang - chrono::Duration::seconds(300),
+            sekarang,
+            7,
+        );
+        assert_eq!(entry["id"], 7);
+        assert_eq!(entry["name"], "Budi");
+        assert_eq!(entry["role"], "operator");
+        assert_eq!(entry["is_online"], false);
+        assert_eq!(entry["is_me"], true);
+        assert!(entry["last_seen_at"].as_str().unwrap().ends_with("+00:00"));
+        let kunci: Vec<&str> = entry
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(kunci.len(), 7, "field presence berubah: {kunci:?}");
+        for sensitif in ["email", "phone", "telepon", "nip", "password"] {
+            assert!(!kunci.contains(&sensitif), "field {sensitif} tidak boleh tampil");
+        }
     }
 
     #[tokio::test]

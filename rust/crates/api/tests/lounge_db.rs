@@ -929,3 +929,153 @@ async fn utas_reaksi_resolved_edit_hapus_lunak_dan_mention() {
     pool.close().await;
     drop_db(name).await;
 }
+
+/// Presence Lounge: heartbeat, ambang online, urutan, is_me, throttle
+/// penulisan, tanpa field sensitif, dan penolakan tanpa login.
+#[tokio::test]
+#[ignore = "butuh DATABASE_URL"]
+async fn presence_online_dan_terakhir_terlihat() {
+    let name = "apiamis_uji_lounge_presence";
+    let pool = fresh_db(name).await;
+    let state = AppState::new(pool.clone(), "http://localhost".to_string());
+    let (uid_budi, budi) = pengguna(&pool, "uji-presence-budi@example.test", "Budi Presence").await;
+    let (uid_sari, _sari) =
+        pengguna(&pool, "uji-presence-sari@example.test", "Sari Presence").await;
+    let (uid_rina, _rina) =
+        pengguna(&pool, "uji-presence-rina@example.test", "Rina Presence").await;
+    let (_uid_dedi, _dedi) =
+        pengguna(&pool, "uji-presence-dedi@example.test", "Dedi Presence").await;
+    beri_role(&pool, uid_sari, "operator").await;
+
+    // Tanpa login ditolak, baik heartbeat maupun daftar.
+    for method in [Method::GET, Method::POST] {
+        let r = kirim(&state, method.clone(), "/api/lounge/presence", None, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{method} tanpa login");
+    }
+
+    // Sari terakhir terlihat 5 menit lalu, Rina 3 jam lalu; Dedi belum
+    // pernah terlihat sehingga tidak punya baris presence.
+    for (uid, interval) in [(uid_sari, "5 MINUTE"), (uid_rina, "3 HOUR")] {
+        sqlx::query(&format!(
+            "INSERT INTO tbl_user_presence (user_id, last_seen_at) \
+             VALUES (?, NOW() - INTERVAL {interval})"
+        ))
+        .bind(uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Heartbeat Budi: online, dan baris users (updated_at) tidak berubah.
+    sqlx::query("UPDATE users SET updated_at = '2020-01-01 00:00:00' WHERE id = ?")
+        .bind(uid_budi)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/presence",
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "heartbeat: {}", r.body);
+    assert_eq!(r.body["data"]["is_online"], true);
+    assert!(r.body["data"]["last_seen_at"].as_str().is_some());
+    let updated_at: String =
+        sqlx::query_scalar("SELECT CAST(updated_at AS CHAR) FROM users WHERE id = ?")
+            .bind(uid_budi)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated_at, "2020-01-01 00:00:00");
+
+    // Daftar: online dulu lalu terakhir terlihat terbaru; Dedi tidak tampil.
+    let r = kirim(&state, Method::GET, "/api/lounge/presence", Some(&budi), None).await;
+    assert_eq!(r.status, StatusCode::OK, "daftar presence: {}", r.body);
+    assert_eq!(r.body["online_count"], 1);
+    let data = r.body["data"].as_array().unwrap();
+    let ids: Vec<i64> = data.iter().map(|d| d["id"].as_i64().unwrap()).collect();
+    assert_eq!(
+        ids,
+        vec![uid_budi as i64, uid_sari as i64, uid_rina as i64],
+        "urutan presence: {data:?}"
+    );
+    assert_eq!(data[0]["is_online"], true);
+    assert_eq!(data[0]["is_me"], true);
+    assert_eq!(data[1]["is_online"], false);
+    assert_eq!(data[1]["is_me"], false);
+    assert_eq!(data[1]["role"], "operator");
+    assert!(data[1]["last_seen_at"].as_str().is_some());
+    for baris in data {
+        for sensitif in ["email", "phone", "telepon", "nip", "password"] {
+            assert!(baris.get(sensitif).is_none(), "field {sensitif} bocor: {baris}");
+        }
+    }
+
+    // Throttle: heartbeat dalam 30 detik tidak menulis ulang last_seen_at.
+    sqlx::query(
+        "UPDATE tbl_user_presence SET last_seen_at = NOW() - INTERVAL 10 SECOND \
+         WHERE user_id = ?",
+    )
+    .bind(uid_budi)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sebelum: String = sqlx::query_scalar(
+        "SELECT CAST(last_seen_at AS CHAR) FROM tbl_user_presence WHERE user_id = ?",
+    )
+    .bind(uid_budi)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/presence",
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let sesudah: String = sqlx::query_scalar(
+        "SELECT CAST(last_seen_at AS CHAR) FROM tbl_user_presence WHERE user_id = ?",
+    )
+    .bind(uid_budi)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sebelum, sesudah, "heartbeat rapat tidak boleh menulis ulang");
+
+    // Lewat 30 detik, heartbeat memperbarui last_seen_at.
+    sqlx::query(
+        "UPDATE tbl_user_presence SET last_seen_at = NOW() - INTERVAL 31 SECOND \
+         WHERE user_id = ?",
+    )
+    .bind(uid_budi)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = kirim(
+        &state,
+        Method::POST,
+        "/api/lounge/presence",
+        Some(&budi),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let segar: i64 = sqlx::query_scalar(
+        "SELECT CAST(last_seen_at >= NOW() - INTERVAL 5 SECOND AS SIGNED) \
+         FROM tbl_user_presence WHERE user_id = ?",
+    )
+    .bind(uid_budi)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(segar, 1, "heartbeat setelah throttle harus memperbarui");
+
+    pool.close().await;
+    drop_db(name).await;
+}
