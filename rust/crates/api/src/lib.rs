@@ -97,6 +97,7 @@ pub mod pekerjaan_import;
 pub mod menu_permissions;
 pub mod peripaan;
 pub mod ocr;
+pub mod scan;
 pub mod plus;
 pub mod plus_kontrak;
 pub mod plus_catatan;
@@ -1511,7 +1512,16 @@ pub fn app(config: &Config, state: AppState) -> Router {
     // Route buku kontrak yang prosesnya panjang: timeout sendiri per route,
     // tidak kena timeout global. Middleware permission dan maintenance yang
     // sama tetap dipasang; layer luar bersama dipasang di `susun_router`.
+    // Scan halaman ikut di sini: antre singkat di layanan scan plus proses
+    // deteksi bisa melewati timeout global yang diturunkan di production,
+    // padahal handler membawa timeout layanannya sendiri.
     let routes_panjang = Router::new()
+        .route(
+            "/api/scan/halaman",
+            post(scan::halaman)
+                .layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(scan::BODY_LIMIT))
+                .layer(timeout_route_panjang(60)),
+        )
         .route(
             "/api/buku-kontrak/konversi",
             post(buku_kontrak::konversi)
@@ -1602,7 +1612,20 @@ async fn root() -> Json<Value> {
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "status": "ok", "service": "apiamis", "runtime": "rust" }))
+    // Status model scan dilaporkan apa adanya tanpa memicu load di sini:
+    // "belum_dimuat" sebelum pemanasan startup selesai, true/false sesudahnya.
+    // Kegagalan load model tidak membuat health gagal; hanya endpoint scan
+    // yang membalas 503.
+    let model_scan = match scan::status_model() {
+        Some(termuat) => json!(termuat),
+        None => json!("belum_dimuat"),
+    };
+    Json(json!({
+        "status": "ok",
+        "service": "apiamis",
+        "runtime": "rust",
+        "scan": { "model": "docaligner-lcnet100", "termuat": model_scan }
+    }))
 }
 
 async fn not_found() -> Response {

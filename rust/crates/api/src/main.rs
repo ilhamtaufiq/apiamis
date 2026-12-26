@@ -60,6 +60,11 @@ async fn main() {
         .expect("gagal bind port");
     tracing::info!(%addr, env = %config.app_env, "apiamis rust listening");
 
+    // Panaskan model scan dokumen di thread blocking: kegagalan load
+    // terlihat di log startup dan /api/health, tanpa menunda server naik
+    // dan tanpa menggagalkan fitur lain (endpoint scan membalas 503).
+    tokio::task::spawn_blocking(api::scan::panaskan_model);
+
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL belum di-set");
     let pool = db_pool_lazy(&database_url);
 

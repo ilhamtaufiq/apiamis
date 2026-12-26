@@ -29,6 +29,7 @@ _Tidak ada._
 | image | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
 | lettre | 0.11.23 | MIT | https://github.com/lettre/lettre |
 | md-5 | 0.10.6 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
+| ort | 2.0.0-rc.15 | MIT OR Apache-2.0 | https://github.com/pykeio/ort |
 | prasasti | 0.1.1 | MIT OR Apache-2.0 | https://github.com/zakiego/prasasti |
 | pulldown-cmark | 0.13.4 | MIT | https://github.com/raphlinus/pulldown-cmark |
 | quick-xml | 0.41.0 | MIT | https://github.com/tafia/quick-xml |
@@ -49,3 +50,7 @@ _Tidak ada._
 | tracing | 0.1.44 | MIT | https://github.com/tokio-rs/tracing |
 | tracing-subscriber | 0.3.23 | MIT | https://github.com/tokio-rs/tracing |
 | zip | 8.6.0 | MIT | https://github.com/zip-rs/zip2 |
+
+## Library dan model scan dokumen
+
+Image Docker juga memuat library ONNX Runtime (MIT, https://github.com/microsoft/onnxruntime) yang diunduh Dockerfile dari rilis resmi GitHub dengan checksum terpin dan dimuat dinamis oleh crate `ort`, serta bobot model DocAligner LCNet100 di `models/docaligner-lcnet100.onnx`. Kode DocAligner berlisensi Apache-2.0; lisensi bobotnya tidak dinyatakan terpisah secara konsisten oleh sumbernya. Rincian dan checksum ada di `models/NOTICE.md`.

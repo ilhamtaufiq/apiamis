@@ -45,6 +45,15 @@ prasasti = { version = "0.1.1", default-features = false, features = ["pdf"] }
 # Kompres PDF hasil buku kontrak saat disimpan. Crate masih muda (0.1.0),
 # jadi versi di-pin persis; naikkan manual setelah diuji.
 compress-pdf = "=0.1.0"
+# Inferensi DocAligner LCNet100 untuk scan dokumen (POST /api/scan/halaman).
+# Versi di-pin persis karena masih release candidate; naikkan manual setelah
+# diuji. Fitur load-dynamic: binary tidak menaut library ONNX Runtime saat
+# build, library resmi Microsoft (rilis GitHub, versi dan checksum di-pin
+# di Dockerfile) dimuat saat runtime dari ORT_DYLIB_PATH. Jalur ini dipilih
+# karena CDN binary bawaan ort (cdn.pyke.io) membalas 403 dari jaringan
+# build yang diuji, sedangkan rilis resmi bisa diverifikasi checksum-nya.
+# Bobot model tidak diunduh di mana pun; bobot ada di models/ repo.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-31"] }
 
 [dev-dependencies]
 tower.workspace = true

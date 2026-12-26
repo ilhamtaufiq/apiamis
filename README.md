@@ -96,6 +96,7 @@ Rujukan lengkapnya adalah [`.env.rust.example`](.env.rust.example). Kelompok uta
 | ONLYOFFICE | `ONLYOFFICE_DOCUMENT_SERVER_URL`, `ONLYOFFICE_JWT_SECRET`, `ONLYOFFICE_CALLBACK_URL`, `ONLYOFFICE_DOWNLOAD_TOKEN_TTL` |
 | SPSE | `SPSE_BASE_URL`, `SPSE_LPSE_SLUG`, `SPSE_PPK_NAMA`, `SPSE_PPK_NIP`, `SPSE_PPK_JABATAN`, `SPSE_PPK_NO_SK`, `SPSE_SATKER_KOTA`, `SPSE_SATKER_ALAMAT`, `SPSE_CARA_PEMBAYARAN` |
 | WhatsApp | `WA_API_URL`, `WA_API_KEY`, `WA_SESSION_ID` |
+| Scan dokumen | `SCAN_MODEL_PATH`, `SCAN_KONKURENSI` |
 | AI | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL`, `AI_COMPACT_MODEL`, `AI_NATIVE_TOOLS` |
 | Lainnya | `CACHE_PREFIX`, `RUST_BODY_LIMIT_BYTES`, `RUST_REQUEST_TIMEOUT_SECS` |
 
@@ -113,6 +114,7 @@ rust/
 docker/                 konfigurasi Apache di dalam image
 resources/geojson/      GeoJSON desa, dibaca saat runtime
 storage/app/templates/  template dokumen, dibaca saat runtime
+models/                 bobot model scan dokumen (DocAligner LCNet100)
 docs/backend/           dokumentasi operasional backend
 Dockerfile              build multi-stage: binary Rust + Apache
 docker-entrypoint.sh    migrasi, lalu menjalankan API
@@ -155,6 +157,7 @@ Catatan produksi (Coolify):
 
 - Isi semua variabel dari `.env.rust.example` sebagai environment variable; `APP_ENV=production` dan `SESSION_COOKIE_SECURE=true`.
 - Pasang volume persisten untuk `storage/app/public` dan `storage/app/private`.
+- Scan dokumen berjalan di dalam apiamis, tanpa aplikasi Coolify terpisah: deploy apiamis lalu arumanis. Image memasang library ONNX Runtime resmi Microsoft (checksum terpin di Dockerfile, dimuat dinamis oleh crate `ort`) plus bobot model dari `models/`; bobot tidak diunduh. Rinciannya di [`docs/backend/scan-dokumen.md`](docs/backend/scan-dokumen.md).
 - Arahkan domain ke `https://apiamis.cianjur.space`; CORS hanya untuk origin portal dan panel pengawasan.
 
 ## Mengubah kontrak API

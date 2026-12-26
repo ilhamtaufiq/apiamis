@@ -16,6 +16,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/rust
 COPY rust/ ./
+# Crate ort (scan dokumen) memakai fitur load-dynamic: binary tidak menaut
+# library ONNX Runtime saat build, library resmi Microsoft dimuat saat
+# runtime (stage 2). Bobot model tidak diunduh: bobot ada di models/ repo
+# dan disalin ke image runtime di stage 2.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/app/rust/target \
     RUSTFLAGS="-C link-arg=-fuse-ld=mold" cargo build --release -p api --locked \
@@ -36,15 +40,35 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /var/www/html
 COPY docker/000-rust.conf /etc/apache2/sites-available/000-default.conf
 COPY --from=rust-build /usr/local/bin/apiamis-api /usr/local/bin/apiamis-api
+# Library ONNX Runtime resmi Microsoft untuk inferensi scan dokumen,
+# dimuat dinamis oleh crate ort dari ORT_DYLIB_PATH. Versi harus cocok
+# dengan API crate ort yang di-pin (api-31 = ONNX Runtime 1.31) dan
+# checksum tarball diverifikasi sebelum diekstrak. Naikkan keduanya
+# bersamaan secara manual.
+ARG ONNXRUNTIME_VERSION=1.31.0
+ARG ONNXRUNTIME_SHA256=cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
+RUN curl -fsSL -o /tmp/onnxruntime.tgz \
+        "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz" \
+    && echo "${ONNXRUNTIME_SHA256}  /tmp/onnxruntime.tgz" | sha256sum -c - \
+    && tar xzf /tmp/onnxruntime.tgz -C /tmp \
+    && cp -a "/tmp/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}/lib/libonnxruntime.so"* \
+        "/tmp/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}/lib/libonnxruntime_providers_shared.so" \
+        /usr/local/lib/ \
+    && ldconfig \
+    && rm -rf /tmp/onnxruntime.tgz "/tmp/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}"
+ENV ORT_DYLIB_PATH=/usr/local/lib/libonnxruntime.so
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Aset repo yang dibaca binary Rust saat berjalan: template dokumen kontrak dan GeoJSON desa.
-# Lokasinya diberikan lewat env, karena path bawaan di kode mengacu ke folder sumber saat build.
+# Aset repo yang dibaca binary Rust saat berjalan: template dokumen kontrak, GeoJSON desa,
+# dan bobot model scan dokumen. Lokasinya diberikan lewat env, karena path bawaan di kode
+# mengacu ke folder sumber saat build.
 COPY storage/app/templates /var/www/html/storage/app/templates
 COPY resources/geojson /var/www/html/resources/geojson
+COPY models /var/www/html/models
 ENV KONTRAK_TEMPLATE_DIR=/var/www/html/storage/app/templates \
     VILLAGE_GEOJSON_PATH=/var/www/html/resources/geojson/id3203_cianjur_simplified.geojson \
-    SPAM_IMPORT_DIR=/var/www/html/storage/app/temp
+    SPAM_IMPORT_DIR=/var/www/html/storage/app/temp \
+    SCAN_MODEL_PATH=/var/www/html/models/docaligner-lcnet100.onnx
 
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
     && mkdir -p /var/www/html/public /var/www/html/storage/app/public /var/www/html/storage/app/temp

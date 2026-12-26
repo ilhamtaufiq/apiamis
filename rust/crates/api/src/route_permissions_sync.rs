@@ -1041,6 +1041,11 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/scan/halaman",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/buku-kontrak/kontrak",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2724,6 +2729,15 @@ mod tests {
         assert!(ROUTES
             .iter()
             .any(|r| r.uri == "api/kontrak/cover/semua" && r.methods.contains(&"POST")));
+    }
+
+    #[test]
+    fn table_contains_scan_halaman_route() {
+        // Tanpa entri ini, sync permission (clean) menghapus rule scan
+        // halaman yang mungkin dibuat admin.
+        assert!(ROUTES
+            .iter()
+            .any(|r| r.uri == "api/scan/halaman" && r.methods.contains(&"POST")));
     }
 
     #[test]
