@@ -6,6 +6,7 @@
 //! - `POST /api/auth/handoff/exchange` (throttle 20 per menit per IP)
 //! - `GET /api/auth/google` (`platform`, `callback_url`)
 //! - `GET /api/auth/google/callback` (`code`, `state`)
+//! - `POST /api/auth/google/native` (`id_token` dari Credential Manager Android)
 //!
 //! Penyimpanan state dan kode handoff memakai tabel `cache` (`CACHE_STORE=database`
 //! di Laravel). Nilainya memakai format PHP `serialize()` dan kuncinya diberi
@@ -65,6 +66,7 @@ const GOOGLE_SCOPES: &[&str] = &[
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://www.googleapis.com/oauth2/v4/token";
 const GOOGLE_USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
+const GOOGLE_TOKENINFO_URL: &str = "https://oauth2.googleapis.com/tokeninfo";
 /// People API: `genders` tidak ada di userinfo, jadi diambil dari sini (scope `user.gender.read`).
 const GOOGLE_PEOPLE_URL: &str = "https://people.googleapis.com/v1/people/me?personFields=genders";
 
@@ -462,6 +464,7 @@ pub struct GoogleEndpoints {
     pub token: String,
     pub userinfo: String,
     pub people: String,
+    pub tokeninfo: String,
 }
 
 impl Default for GoogleEndpoints {
@@ -471,6 +474,7 @@ impl Default for GoogleEndpoints {
             token: GOOGLE_TOKEN_URL.to_string(),
             userinfo: GOOGLE_USERINFO_URL.to_string(),
             people: GOOGLE_PEOPLE_URL.to_string(),
+            tokeninfo: GOOGLE_TOKENINFO_URL.to_string(),
         }
     }
 }
@@ -667,6 +671,29 @@ impl GoogleClient {
         let body: Value = res.json().await.ok()?;
         body.get("genders").filter(|g| g.is_array()).cloned()
     }
+
+    /// Profil dari ID token Google native (Credential Manager Android).
+    /// Token diverifikasi endpoint `tokeninfo` Google (tanda tangan dan
+    /// kedaluwarsa diperiksa Google), lalu klaim audience/issuer diperiksa
+    /// di sini terhadap web client ID yang sama dengan flow OAuth web.
+    pub async fn profile_from_id_token(&self, id_token: &str) -> Result<GoogleProfile, String> {
+        let res = self
+            .http
+            .get(&self.endpoints.tokeninfo)
+            .query(&[("id_token", id_token)])
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|e| format!("tokeninfo request failed: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("tokeninfo endpoint returned {}", res.status()));
+        }
+        let claims: Value = res
+            .json()
+            .await
+            .map_err(|e| format!("tokeninfo response not json: {e}"))?;
+        parse_id_token_claims(&claims, &self.client_id)
+    }
 }
 
 /// `access_token` dari respons token. Tanpa itu, Socialite juga gagal.
@@ -700,6 +727,38 @@ pub fn parse_profile(raw: &Value) -> Result<GoogleProfile, String> {
         gender,
         email_verified: email_verified_claim(raw),
     })
+}
+
+/// Memvalidasi klaim ID token dari `tokeninfo`: audience harus web client ID
+/// sendiri, issuer Google, dan belum kedaluwarsa. Profil dipetakan sama
+/// seperti `userinfo` (gender tidak ada di ID token, dibiarkan NULL).
+pub fn parse_id_token_claims(
+    claims: &Value,
+    expected_audience: &str,
+) -> Result<GoogleProfile, String> {
+    let aud = claims.get("aud").and_then(Value::as_str).unwrap_or("");
+    if expected_audience.is_empty() || aud != expected_audience {
+        return Err("id token audience mismatch".to_string());
+    }
+    let iss = claims.get("iss").and_then(Value::as_str).unwrap_or("");
+    if iss != "accounts.google.com" && iss != "https://accounts.google.com" {
+        return Err("id token issuer mismatch".to_string());
+    }
+    let exp = claims
+        .get("exp")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|t| t.parse().ok()))
+        })
+        .unwrap_or(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if exp <= now {
+        return Err("id token expired".to_string());
+    }
+    parse_profile(claims)
 }
 
 /// Encoding `http_build_query` PHP (RFC1738): spasi jadi `+`, selain alfanumerik dan `-_.` jadi `%XX`.
@@ -760,12 +819,14 @@ pub fn normalize_callback_url(value: Option<&str>) -> Option<String> {
         "http://bun.test",
         "https://bun.test",
     ];
-    if is_http_url(normalized) && CALLBACK_ORIGINS.iter().any(|origin| {
-        normalized == *origin
-            || normalized
-                .strip_prefix(origin)
-                .is_some_and(|rest| rest.starts_with(['/', '?', '#']))
-    }) {
+    if is_http_url(normalized)
+        && CALLBACK_ORIGINS.iter().any(|origin| {
+            normalized == *origin
+                || normalized
+                    .strip_prefix(origin)
+                    .is_some_and(|rest| rest.starts_with(['/', '?', '#']))
+        })
+    {
         return Some(normalized.to_string());
     }
     None
@@ -861,7 +922,11 @@ pub fn oauth_nonce_from_headers(headers: &HeaderMap) -> Option<String> {
 /// State web sah hanya bila nonce tersimpan cocok dengan cookie browser yang
 /// memulai flow. Flow mobile dimulai dari aplikasi (cookie jar browser tidak
 /// sama), jadi mobile tetap mengandalkan state acak sekali pakai.
-pub fn oauth_state_nonce_ok(platform: &str, stored_nonce: Option<&str>, cookie: Option<&str>) -> bool {
+pub fn oauth_state_nonce_ok(
+    platform: &str,
+    stored_nonce: Option<&str>,
+    cookie: Option<&str>,
+) -> bool {
     if platform == "mobile" {
         return true;
     }
@@ -948,8 +1013,16 @@ async fn finish_login(
         .filter(|c| !c.is_empty())
         .ok_or_else(|| LoginFailure::Failed("code missing".to_string()))?;
     let profile = google.profile(code).await.map_err(LoginFailure::Failed)?;
+    finish_login_with_profile(pool, &profile).await
+}
 
-    let (user_id, created) = upsert_google_user(pool, &profile)
+/// Upsert user, role default, cek maintenance, lalu token. Dipakai flow
+/// OAuth web dan login native ID token supaya aturannya identik.
+async fn finish_login_with_profile(
+    pool: &MySqlPool,
+    profile: &GoogleProfile,
+) -> Result<String, LoginFailure> {
+    let (user_id, created) = upsert_google_user(pool, profile)
         .await
         .map_err(|e| LoginFailure::Failed(format!("user upsert: {e}")))?
         // Pesan sama untuk semua kegagalan: tidak membocorkan keberadaan akun.
@@ -973,6 +1046,70 @@ async fn finish_login(
     login::create_token(pool, user_id, "auth-token")
         .await
         .map_err(|e| LoginFailure::Failed(format!("create token: {e}")))
+}
+
+/// `GET /api/auth/google/native`: web client ID publik untuk plugin native
+/// (audience ID token). Client ID bukan rahasia; secret tidak pernah keluar.
+pub async fn native_config(State(state): State<AppState>) -> Response {
+    let google = GoogleClient::from_env(&state.app_url);
+    Json(json!({ "client_id": google.client_id })).into_response()
+}
+
+/// `POST /api/auth/google/native`: login dari shell Android (Credential
+/// Manager). Body JSON `{ "id_token": "..." }`, balasan `{ "token": "..." }`
+/// sama seperti token fragment callback web, diteruskan frontend ke
+/// `syncAuthToken`. Kegagalan memakai pesan generik yang sama.
+pub async fn native_login(State(state): State<AppState>, body: Bytes) -> Response {
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "message": GOOGLE_FAILED_MESSAGE })),
+            )
+                .into_response()
+        }
+    };
+    let id_token = parsed
+        .get("id_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let Some(id_token) = id_token else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "message": GOOGLE_FAILED_MESSAGE })),
+        )
+            .into_response();
+    };
+    let google = GoogleClient::from_env(&state.app_url);
+    let profile = match google.profile_from_id_token(id_token).await {
+        Ok(p) => p,
+        Err(reason) => {
+            tracing::warn!(reason = %reason, "Google native login failed");
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "message": GOOGLE_FAILED_MESSAGE })),
+            )
+                .into_response();
+        }
+    };
+    match finish_login_with_profile(&state.pool, &profile).await {
+        Ok(token) => Json(json!({ "token": token })).into_response(),
+        Err(LoginFailure::Maintenance) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "message": MAINTENANCE_MESSAGE })),
+        )
+            .into_response(),
+        Err(LoginFailure::Failed(reason)) => {
+            tracing::warn!(reason = %reason, "Google native login failed");
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "message": GOOGLE_FAILED_MESSAGE })),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Menghubungkan profil Google ke user lokal. Urutan: `google_id` (sub) yang
@@ -1103,7 +1240,10 @@ async fn resolve_callback_base(
             .and_then(Php::as_str)
             .unwrap_or("web")
             .to_string();
-        let nonce = stored.get("nonce").and_then(Php::as_str).map(str::to_string);
+        let nonce = stored
+            .get("nonce")
+            .and_then(Php::as_str)
+            .map(str::to_string);
         let base = if platform == "mobile" {
             normalize_callback_url(stored.get("callback_url").and_then(Php::as_str))
                 .unwrap_or(mobile_base)
@@ -1235,9 +1375,7 @@ mod tests {
             Some("https://arumanis.cianjur.space/cb".to_string())
         );
         assert_eq!(
-            normalize_callback_url(Some(
-                "https://pengawasan.arumanis.cianjur.space/login"
-            )),
+            normalize_callback_url(Some("https://pengawasan.arumanis.cianjur.space/login")),
             Some("https://pengawasan.arumanis.cianjur.space/login".to_string())
         );
         assert_eq!(
@@ -1417,9 +1555,15 @@ mod tests {
                         .and_then(|v| v.to_str().ok())
                         == Some("Bearer ya29.stub")
                     {
-                        (StatusCode::OK, Json(json!({ "genders": [{ "value": "female" }] })))
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "genders": [{ "value": "female" }] })),
+                        )
                     } else {
-                        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad token" })))
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "bad token" })),
+                        )
                     }
                 }),
             )
@@ -1453,6 +1597,7 @@ mod tests {
             token: format!("http://{addr}/token"),
             userinfo: format!("http://{addr}/userinfo"),
             people: format!("http://{addr}/people"),
+            tokeninfo: format!("http://{addr}/tokeninfo"),
         }
     }
 
@@ -1480,5 +1625,33 @@ mod tests {
         assert!(err.contains("400"), "{err}");
         let err = client.profile("wrong-code").await.unwrap_err();
         assert!(err.contains("400"), "{err}");
+    }
+    #[test]
+    fn id_token_claims_require_own_audience_google_issuer_and_future_exp() {
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 3600;
+        let claims = json!({
+            "aud": "web-client.example.test",
+            "iss": "https://accounts.google.com",
+            "exp": exp.to_string(),
+            "sub": "42",
+            "name": "Uji",
+            "email": "uji@example.test",
+            "email_verified": "true",
+            "picture": "https://example.test/foto.png",
+        });
+        let p = parse_id_token_claims(&claims, "web-client.example.test").unwrap();
+        assert_eq!(p.google_id.as_deref(), Some("42"));
+        assert!(p.email_verified);
+        assert!(parse_id_token_claims(&claims, "client-lain").is_err());
+        let mut salah_issuer = claims.clone();
+        salah_issuer["iss"] = json!("https://penyerang.example.test");
+        assert!(parse_id_token_claims(&salah_issuer, "web-client.example.test").is_err());
+        let mut kedaluwarsa = claims.clone();
+        kedaluwarsa["exp"] = json!("1");
+        assert!(parse_id_token_claims(&kedaluwarsa, "web-client.example.test").is_err());
     }
 }

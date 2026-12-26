@@ -452,6 +452,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route("/api/auth/handoff/exchange", post(auth_oauth::exchange_handoff))
         .route("/api/auth/google", get(auth_oauth::redirect_to_google))
         .route(
+            "/api/auth/google/native",
+            get(auth_oauth::native_config).post(auth_oauth::native_login),
+        )
+        .route(
             "/api/auth/google/callback",
             get(auth_oauth::handle_google_callback),
         )

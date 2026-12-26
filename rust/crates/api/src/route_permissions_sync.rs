@@ -57,7 +57,6 @@ struct RouteEntry {
     name: Option<&'static str>,
 }
 
-
 /// Daftar rute dari `Route::getRoutes()` Laravel, dalam urutan router.
 const ROUTES: &[RouteEntry] = &[
     RouteEntry {
@@ -78,6 +77,11 @@ const ROUTES: &[RouteEntry] = &[
     RouteEntry {
         uri: "api/auth/google",
         methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/auth/google/native",
+        methods: &["GET", "HEAD", "POST"],
         name: None,
     },
     RouteEntry {
