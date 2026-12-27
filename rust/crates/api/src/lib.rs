@@ -32,6 +32,7 @@ pub mod checklist;
 pub mod checklist_items_write;
 pub mod crypt;
 pub mod dashboard;
+pub mod dashboard_program;
 pub mod dashboard_progres;
 pub mod penilaian_pengawas;
 pub mod desa;
@@ -1372,6 +1373,7 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route("/api/dashboard/capaian-bidang", get(capaian_bidang::capaian_bidang))
         .route("/api/dashboard/analytics", get(analytics::stats))
         .route("/api/dashboard/progres-mvp", get(dashboard_progres::progres_mvp))
+        .route("/api/dashboard/program", get(dashboard_program::program))
         .route("/api/dashboard/penilaian-pengawas", get(penilaian_pengawas::penilaian))
         .route(
             "/api/dashboard/executive-progress",
@@ -1876,6 +1878,13 @@ mod tests {
     /// harus berdampingan dengan rute Lounge lain tanpa panik registrasi.
     #[tokio::test]
     async fn lounge_presence_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute ringkasan program: pola statis `/api/dashboard/program`
+    /// harus berdampingan dengan rute dashboard lain tanpa panik registrasi.
+    #[tokio::test]
+    async fn dashboard_program_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 
