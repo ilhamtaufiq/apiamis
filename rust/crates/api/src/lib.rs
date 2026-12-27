@@ -69,6 +69,7 @@ pub mod nphd;
 pub mod nphd_data;
 pub mod buku_kontrak;
 pub mod kompres_pdf;
+pub mod deskew_pdf;
 pub mod buku_kontrak_preview;
 pub mod kontrak_document_data;
 pub mod ringkasan_overrides;
