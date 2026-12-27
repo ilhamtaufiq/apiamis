@@ -395,6 +395,32 @@ pub async fn find(pool: &MySqlPool, id: u64) -> Result<Option<PekerjaanRow>, sql
     row.map(|r| map_row(&r)).transpose()
 }
 
+/// Banyak pekerjaan sekaligus berdasarkan id (satu query), untuk daftar yang
+/// menampilkan relasi `pekerjaan` per baris tanpa query per baris. Id yang
+/// tidak ditemukan tidak ada di hasil (pemanggil mengirim null, seperti `find`).
+pub async fn find_many(
+    pool: &MySqlPool,
+    ids: &[u64],
+) -> Result<HashMap<u64, PekerjaanRow>, sqlx::Error> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let sql = format!(
+        "SELECT {COLS} FROM tbl_pekerjaan p WHERE p.id IN ({})",
+        crate::pekerjaan_rel::in_placeholders(ids.len())
+    );
+    let mut q = sqlx::query(&sql);
+    for id in ids {
+        q = q.bind(id);
+    }
+    for r in &q.fetch_all(pool).await? {
+        let row = map_row(r)?;
+        out.insert(row.id, row);
+    }
+    Ok(out)
+}
+
 /// Relasi yang dimuat untuk satu halaman, dikumpulkan sekali (bukan per baris).
 pub struct Loaded {
     pub kecamatan: HashMap<i64, Value>,
@@ -450,6 +476,9 @@ pub struct Mode {
     pub unbounded: bool,
 }
 
+/// Memuat semua relasi satu halaman sekaligus: tiap relasi satu query `IN (...)`
+/// untuk seluruh halaman (bukan per paket), lalu dikelompokkan di Rust. Bentuk,
+/// urutan, dan nilai hasil sama seperti pemuatan per paket sebelumnya.
 pub async fn load(
     pool: &MySqlPool,
     rows: &[PekerjaanRow],
@@ -472,150 +501,277 @@ pub async fn load(
     peng_ids.sort_unstable();
     peng_ids.dedup();
 
-    let mut out = Loaded {
-        kecamatan: HashMap::new(),
-        desa: HashMap::new(),
-        kegiatan: HashMap::new(),
-        pengawas: HashMap::new(),
-        tags: HashMap::new(),
+    let tags_loaded = !mode.unbounded || mode.summary;
+    let kontrak_loaded = tags_loaded;
+    let output_loaded = mode.summary && !mode.unbounded;
+
+    let kecamatan = kecamatan_many(pool, &kec_ids).await?;
+    let desa = desa_many(pool, &desa_ids).await?;
+    let kegiatan = kegiatan_many(pool, &keg_ids).await?;
+    let pengawas = pengawas_resources(pool, &peng_ids).await?;
+
+    Ok(Loaded {
+        kecamatan,
+        desa,
+        estimasi: if mode.summary {
+            // Tahun anggaran diambil dari kegiatan yang baru dimuat di atas,
+            // bukan di-query ulang per paket.
+            let tahun: HashMap<i64, Option<String>> = keg_ids
+                .iter()
+                .map(|id| {
+                    let tahun = kegiatan
+                        .get(id)
+                        .and_then(|v| v["tahun_anggaran"].as_str().map(str::to_string));
+                    (*id, tahun)
+                })
+                .collect();
+            Some(estimasi_for_tahun(pool, rows, &tahun).await?)
+        } else {
+            None
+        },
+        kegiatan,
+        tags: if tags_loaded {
+            tags_many(pool, &pekerjaan_ids).await?
+        } else {
+            HashMap::new()
+        },
         progress: if mode.unbounded {
             HashMap::new()
         } else {
             progress_for(pool, &pekerjaan_ids).await?
         },
-        estimasi: if mode.summary {
-            Some(estimasi_for(pool, rows).await?)
+        counts: crate::pekerjaan_rel::counts_for_many(pool, &pekerjaan_ids).await?,
+        kontrak: if kontrak_loaded {
+            crate::pekerjaan_rel::kontrak_items_many(
+                pool,
+                &pekerjaan_ids,
+                !mode.unbounded,
+                mode.summary,
+            )
+            .await?
         } else {
-            None
+            HashMap::new()
         },
-        counts: HashMap::new(),
-        kontrak: HashMap::new(),
-        sources: HashMap::new(),
-        output_loaded: mode.summary && !mode.unbounded,
-        outputs: HashMap::new(),
-        foto_groups: HashMap::new(),
+        sources: crate::pekerjaan_rel::assignment_sources_many(pool, viewer, rows, &pengawas)
+            .await?,
+        output_loaded,
+        outputs: if output_loaded {
+            crate::pekerjaan_rel::outputs_for_many(pool, &pekerjaan_ids).await?
+        } else {
+            HashMap::new()
+        },
+        foto_groups: if output_loaded {
+            crate::pekerjaan_rel::foto_groups_for_many(pool, &pekerjaan_ids).await?
+        } else {
+            HashMap::new()
+        },
+        pengawas,
         mode,
-        tags_loaded: !mode.unbounded || mode.summary,
-        kontrak_loaded: !mode.unbounded || mode.summary,
-    };
+        tags_loaded,
+        kontrak_loaded,
+    })
+}
 
-    for id in &kec_ids {
-        if let Some(k) = kecamatan::find(pool, *id as u64).await? {
-            out.kecamatan.insert(*id, kecamatan::to_resource(&k));
-        }
+/// Kecamatan banyak id sekaligus (satu query), bentuk resource sama seperti `kecamatan::find`.
+async fn kecamatan_many(pool: &MySqlPool, ids: &[i64]) -> Result<HashMap<i64, Value>, sqlx::Error> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
     }
-    for id in &desa_ids {
-        if let Some(d) = desa::find(pool, *id as u64).await? {
-            // Relasi desa dimuat tanpa kecamatan di index Pekerjaan.
-            out.desa.insert(*id, desa::base_resource(&d));
-        }
+    let sql = format!(
+        "SELECT k.id, k.n_kec, k.created_at, k.updated_at, \
+         CAST((SELECT COUNT(*) FROM tbl_desa d WHERE d.kecamatan_id = k.id) AS SIGNED) AS jumlah_desa \
+         FROM tbl_kecamatan k WHERE k.id IN ({})",
+        crate::pekerjaan_rel::in_placeholders(ids.len())
+    );
+    let mut q = sqlx::query(&sql);
+    for id in ids {
+        // Sama seperti `find` per id sebelumnya: id di-cast ke u64.
+        q = q.bind(*id as u64);
     }
-    for id in &keg_ids {
-        if let Some(k) = kegiatan::find(pool, *id as u64).await? {
-            out.kegiatan.insert(*id, kegiatan::to_resource(&k));
-        }
+    for r in &q.fetch_all(pool).await? {
+        let row = kecamatan::KecamatanRow {
+            id: r.try_get("id")?,
+            n_kec: r.try_get("n_kec")?,
+            created_at: r.try_get("created_at")?,
+            updated_at: r.try_get("updated_at")?,
+            jumlah_desa: r.try_get("jumlah_desa")?,
+        };
+        out.insert(row.id as i64, kecamatan::to_resource(&row));
     }
-    for id in &peng_ids {
-        if let Some(p) = pengawas_resource(pool, *id).await? {
-            out.pengawas.insert(*id, p);
-        }
+    Ok(out)
+}
+
+/// Desa banyak id sekaligus (satu query), tanpa relasi kecamatan seperti di index
+/// Pekerjaan. Kolom dan bentuknya sama seperti `desa::find` + `desa::base_resource`
+/// (query lama ikut men-JOIN kecamatan lewat `desa::list`, tetapi hasilnya dibuang).
+async fn desa_many(pool: &MySqlPool, ids: &[i64]) -> Result<HashMap<i64, Value>, sqlx::Error> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
     }
-    for pid in pekerjaan_ids
-        .iter()
-        .filter(|_| !mode.unbounded || mode.summary)
-    {
-        let rows = sqlx::query(
-            "SELECT t.id, t.name, t.slug, t.color, t.created_at, t.updated_at FROM pekerjaan_tag pt \
-             JOIN tbl_tags t ON t.id = pt.tag_id WHERE pt.pekerjaan_id = ? ORDER BY t.name",
-        )
-        .bind(pid)
-        .fetch_all(pool)
-        .await?;
-        let mut tags = Vec::with_capacity(rows.len());
-        for r in &rows {
-            let tag = crate::lookup::TagRow {
-                id: r.try_get("id")?,
-                name: r.try_get("name")?,
-                slug: r.try_get("slug")?,
-                color: r.try_get("color")?,
-                created_at: r.try_get("created_at")?,
-                updated_at: r.try_get("updated_at")?,
-            };
-            tags.push(crate::lookup::tag_resource(&tag));
-        }
-        out.tags.insert(*pid, tags);
+    let sql = format!(
+        "SELECT d.id, d.n_desa, d.luas, d.jumlah_penduduk, CAST(d.jumlah_kk AS SIGNED) AS jumlah_kk, \
+         d.kecamatan_id, d.created_at, d.updated_at \
+         FROM tbl_desa d WHERE d.id IN ({})",
+        crate::pekerjaan_rel::in_placeholders(ids.len())
+    );
+    let mut q = sqlx::query(&sql);
+    for id in ids {
+        q = q.bind(*id as u64);
     }
-    for p in rows {
-        out.counts
-            .insert(p.id, crate::pekerjaan_rel::counts_for(pool, p.id).await?);
-        if out.kontrak_loaded {
-            out.kontrak.insert(
-                p.id,
-                crate::pekerjaan_rel::kontrak_items(pool, p.id, !mode.unbounded, mode.summary)
-                    .await?,
-            );
+    for r in &q.fetch_all(pool).await? {
+        let row = desa::DesaRow {
+            id: r.try_get("id")?,
+            n_desa: r.try_get("n_desa")?,
+            luas: r.try_get("luas")?,
+            jumlah_penduduk: r.try_get("jumlah_penduduk")?,
+            jumlah_kk: r.try_get("jumlah_kk")?,
+            kecamatan_id: r.try_get("kecamatan_id")?,
+            kecamatan: None,
+            kecamatan_loaded: false,
+            created_at: r.try_get("created_at")?,
+            updated_at: r.try_get("updated_at")?,
+        };
+        out.insert(row.id as i64, desa::base_resource(&row));
+    }
+    Ok(out)
+}
+
+/// Kegiatan banyak id sekaligus (satu query), bentuk resource sama seperti `kegiatan::find`.
+async fn kegiatan_many(pool: &MySqlPool, ids: &[i64]) -> Result<HashMap<i64, Value>, sqlx::Error> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let sql = format!(
+        "SELECT id, nama_program, sub_bidang, nama_kegiatan, nama_sub_kegiatan, tahun_anggaran, \
+         sumber_dana, CAST(pagu AS CHAR) AS pagu, CAST(kode_rekening AS CHAR) AS kode_rekening, \
+         nama_pptk, nip_pptk, sipd_id_sub_bl, kode_sub_giat, created_at, updated_at \
+         FROM tbl_kegiatan WHERE id IN ({})",
+        crate::pekerjaan_rel::in_placeholders(ids.len())
+    );
+    let mut q = sqlx::query(&sql);
+    for id in ids {
+        q = q.bind(*id as u64);
+    }
+    for r in &q.fetch_all(pool).await? {
+        let raw_kode: Option<String> = r.try_get("kode_rekening")?;
+        let row = kegiatan::KegiatanRow {
+            id: r.try_get("id")?,
+            nama_program: r.try_get("nama_program")?,
+            sub_bidang: r.try_get("sub_bidang")?,
+            nama_kegiatan: r.try_get("nama_kegiatan")?,
+            nama_sub_kegiatan: r.try_get("nama_sub_kegiatan")?,
+            tahun_anggaran: r.try_get("tahun_anggaran")?,
+            sumber_dana: r.try_get("sumber_dana")?,
+            pagu: r.try_get("pagu")?,
+            kode_rekening: raw_kode
+                .map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)),
+            nama_pptk: r.try_get("nama_pptk")?,
+            nip_pptk: r.try_get("nip_pptk")?,
+            sipd_id_sub_bl: r.try_get("sipd_id_sub_bl")?,
+            kode_sub_giat: r.try_get("kode_sub_giat")?,
+            created_at: r.try_get("created_at")?,
+            updated_at: r.try_get("updated_at")?,
+        };
+        out.insert(row.id as i64, kegiatan::to_resource(&row));
+    }
+    Ok(out)
+}
+
+/// Tags banyak pekerjaan sekaligus (satu query), dikelompokkan per pekerjaan,
+/// urut nama tag di dalam kelompoknya. Pekerjaan tanpa tag mendapat daftar kosong.
+async fn tags_many(
+    pool: &MySqlPool,
+    pekerjaan_ids: &[u64],
+) -> Result<HashMap<u64, Vec<Value>>, sqlx::Error> {
+    let mut out: HashMap<u64, Vec<Value>> =
+        pekerjaan_ids.iter().map(|id| (*id, Vec::new())).collect();
+    if pekerjaan_ids.is_empty() {
+        return Ok(out);
+    }
+    let sql = format!(
+        "SELECT CAST(pt.pekerjaan_id AS SIGNED) AS pekerjaan_id, t.id, t.name, t.slug, t.color, \
+         t.created_at, t.updated_at FROM pekerjaan_tag pt \
+         JOIN tbl_tags t ON t.id = pt.tag_id WHERE pt.pekerjaan_id IN ({}) \
+         ORDER BY pt.pekerjaan_id, t.name",
+        crate::pekerjaan_rel::in_placeholders(pekerjaan_ids.len())
+    );
+    let mut q = sqlx::query(&sql);
+    for id in pekerjaan_ids {
+        q = q.bind(id);
+    }
+    for r in &q.fetch_all(pool).await? {
+        let pekerjaan_id = r.try_get::<i64, _>("pekerjaan_id")? as u64;
+        let tag = crate::lookup::TagRow {
+            id: r.try_get("id")?,
+            name: r.try_get("name")?,
+            slug: r.try_get("slug")?,
+            color: r.try_get("color")?,
+            created_at: r.try_get("created_at")?,
+            updated_at: r.try_get("updated_at")?,
+        };
+        if let Some(group) = out.get_mut(&pekerjaan_id) {
+            group.push(crate::lookup::tag_resource(&tag));
         }
-        if out.output_loaded {
-            out.outputs
-                .insert(p.id, crate::pekerjaan_rel::outputs_for(pool, p.id).await?);
-            out.foto_groups.insert(
-                p.id,
-                crate::pekerjaan_rel::foto_groups_for(pool, p.id).await?,
-            );
-        }
-        let pengawas_nip = p
-            .pengawas_id
-            .and_then(|id| out.pengawas.get(&id))
-            .and_then(|v| v["nip"].as_str().map(str::to_string));
-        let pendamping_nip = p
-            .pendamping_id
-            .and_then(|id| out.pengawas.get(&id))
-            .and_then(|v| v["nip"].as_str().map(str::to_string));
-        let src = crate::pekerjaan_rel::assignment_sources(
-            pool,
-            viewer,
-            p.id,
-            p.kegiatan_id,
-            pengawas_nip.as_deref(),
-            pendamping_nip.as_deref(),
-        )
-        .await?;
-        out.sources.insert(p.id, src);
     }
     Ok(out)
 }
 
 /// Estimasi per pekerjaan untuk tahun anggaran kegiatannya (atau tahun sekarang bila kosong).
+/// Tahun kegiatan dan riwayat estimasi masing-masing diambil satu query untuk semua paket.
 pub async fn estimasi_for(
     pool: &MySqlPool,
     rows: &[PekerjaanRow],
 ) -> Result<HashMap<u64, crate::progress_estimasi::Summary>, sqlx::Error> {
+    let mut keg_ids: Vec<i64> = rows.iter().filter_map(|r| r.kegiatan_id).collect();
+    keg_ids.sort_unstable();
+    keg_ids.dedup();
+    let mut tahun: HashMap<i64, Option<String>> = HashMap::new();
+    if !keg_ids.is_empty() {
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, tahun_anggaran FROM tbl_kegiatan WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(keg_ids.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in &keg_ids {
+            q = q.bind(*id as u64);
+        }
+        for r in &q.fetch_all(pool).await? {
+            tahun.insert(r.try_get::<i64, _>("id")?, r.try_get("tahun_anggaran")?);
+        }
+    }
+    estimasi_for_tahun(pool, rows, &tahun).await
+}
+
+/// Estimasi dengan tahun anggaran kegiatan yang sudah diketahui pemanggil
+/// (`load` mengambilnya dari kegiatan yang sudah dimuat, tanpa query ulang).
+/// Kegiatan yang tidak ada di `tahun` atau tahunnya null memakai tahun sekarang,
+/// sama seperti query per paket sebelumnya.
+async fn estimasi_for_tahun(
+    pool: &MySqlPool,
+    rows: &[PekerjaanRow],
+    tahun_kegiatan: &HashMap<i64, Option<String>>,
+) -> Result<HashMap<u64, crate::progress_estimasi::Summary>, sqlx::Error> {
     use crate::progress_estimasi::{summarize, HistoryRow};
-    let mut out = HashMap::new();
-    for p in rows {
-        let tahun_raw: Option<String> = match p.kegiatan_id {
-            Some(kid) => sqlx::query_scalar("SELECT tahun_anggaran FROM tbl_kegiatan WHERE id = ?")
-                .bind(kid as u64)
-                .fetch_optional(pool)
-                .await?
-                .flatten(),
-            None => None,
-        };
-        // (int) di PHP: angka awal, selain itu 0. Tanpa kegiatan: tahun sekarang.
-        let tahun = match tahun_raw {
-            Some(t) => t.trim().parse::<i64>().unwrap_or(0),
-            None => chrono::Datelike::year(&chrono::Utc::now()) as i64,
-        };
-        let hist = sqlx::query(
-            "SELECT id, CAST(tahun_anggaran AS SIGNED) AS tahun_anggaran, jenis, tipe, tanggal, CAST(persen AS DOUBLE) AS persen, \
-             CAST(nilai AS DOUBLE) AS nilai FROM pekerjaan_progress_estimasi_history WHERE pekerjaan_id = ?",
-        )
-        .bind(p.id)
-        .fetch_all(pool)
-        .await?;
-        let mut items = Vec::with_capacity(hist.len());
-        for r in &hist {
-            items.push(HistoryRow {
+    let mut histories: HashMap<u64, Vec<HistoryRow>> = HashMap::new();
+    if !rows.is_empty() {
+        let pekerjaan_ids: Vec<u64> = rows.iter().map(|r| r.id).collect();
+        let sql = format!(
+            "SELECT CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id, id, \
+             CAST(tahun_anggaran AS SIGNED) AS tahun_anggaran, jenis, tipe, tanggal, \
+             CAST(persen AS DOUBLE) AS persen, CAST(nilai AS DOUBLE) AS nilai \
+             FROM pekerjaan_progress_estimasi_history WHERE pekerjaan_id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(pekerjaan_ids.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in &pekerjaan_ids {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await? {
+            let pekerjaan_id = r.try_get::<i64, _>("pekerjaan_id")? as u64;
+            histories.entry(pekerjaan_id).or_default().push(HistoryRow {
                 id: r.try_get("id")?,
                 tahun_anggaran: r.try_get::<i64, _>("tahun_anggaran")?,
                 jenis: r.try_get("jenis")?,
@@ -625,59 +781,109 @@ pub async fn estimasi_for(
                 nilai: r.try_get("nilai")?,
             });
         }
-        out.insert(p.id, summarize(&items, tahun));
+    }
+    let tahun_sekarang = chrono::Datelike::year(&chrono::Utc::now()) as i64;
+    let mut out = HashMap::new();
+    for p in rows {
+        let tahun_raw: Option<&str> = p
+            .kegiatan_id
+            .and_then(|kid| tahun_kegiatan.get(&kid))
+            .and_then(|t| t.as_deref());
+        // (int) di PHP: angka awal, selain itu 0. Tanpa kegiatan: tahun sekarang.
+        let tahun = match tahun_raw {
+            Some(t) => t.trim().parse::<i64>().unwrap_or(0),
+            None => tahun_sekarang,
+        };
+        let items = histories.get(&p.id).map_or(&[][..], Vec::as_slice);
+        out.insert(p.id, summarize(items, tahun));
     }
     Ok(out)
 }
 
-/// Metrik progres per pekerjaan dari baris `tbl_progress` pertama (urut id).
+/// Metrik progres per pekerjaan dari baris `tbl_progress` pertama (urut id),
+/// diambil satu query untuk semua id: baris ber-id terkecil per pekerjaan,
+/// persis baris yang dipilih `ORDER BY id LIMIT 1` per pekerjaan sebelumnya.
 pub async fn progress_for(
     pool: &MySqlPool,
     ids: &[u64],
 ) -> Result<HashMap<u64, crate::progress_metrics::Metrics>, sqlx::Error> {
     let mut out = HashMap::new();
-    for id in ids {
-        let row = sqlx::query(
-            "SELECT CAST(content AS CHAR) AS content FROM tbl_progress WHERE pekerjaan_id = ? ORDER BY id LIMIT 1",
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await?;
-        if let Some(r) = row {
-            let raw: Option<String> = r.try_get("content")?;
-            let content = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
-            out.insert(*id, crate::progress_metrics::summarize(content.as_ref()));
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let in_list = crate::pekerjaan_rel::in_placeholders(ids.len());
+    let sql = format!(
+        "SELECT CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id, CAST(content AS CHAR) AS content \
+         FROM tbl_progress WHERE pekerjaan_id IN ({in_list}) \
+         AND id IN (SELECT MIN(id) FROM tbl_progress WHERE pekerjaan_id IN ({in_list}) \
+                    GROUP BY pekerjaan_id)"
+    );
+    let mut q = sqlx::query(&sql);
+    // Daftar id yang sama di-bind dua kali: query luar dan subquery MIN(id).
+    for _ in 0..2 {
+        for id in ids {
+            q = q.bind(id);
         }
+    }
+    for r in &q.fetch_all(pool).await? {
+        let pekerjaan_id = r.try_get::<i64, _>("pekerjaan_id")? as u64;
+        let raw: Option<String> = r.try_get("content")?;
+        let content = raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        out.insert(
+            pekerjaan_id,
+            crate::progress_metrics::summarize(content.as_ref()),
+        );
     }
     Ok(out)
 }
 
 /// `PengawasResource`: `jumlah_lokasi` dan `total_pagu` dihitung dari pekerjaan dengan `pengawas_id` ini.
 pub async fn pengawas_resource(pool: &MySqlPool, id: u64) -> Result<Option<Value>, sqlx::Error> {
-    let row = sqlx::query(
+    Ok(pengawas_resources(pool, &[id]).await?.remove(&id))
+}
+
+/// `PengawasResource` banyak id sekaligus (satu query). Id yang tidak ditemukan
+/// tidak ada di hasil, seperti `pengawas_resource` yang mengembalikan `None`.
+pub async fn pengawas_resources(
+    pool: &MySqlPool,
+    ids: &[u64],
+) -> Result<HashMap<u64, Value>, sqlx::Error> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let sql = format!(
         "SELECT p.id, p.nama, p.nip, p.jabatan, p.telepon, p.created_at, p.updated_at, \
          (SELECT COUNT(*) FROM tbl_pekerjaan x WHERE x.pengawas_id = p.id) AS jumlah_lokasi, \
          (SELECT COALESCE(SUM(x.pagu), 0) FROM tbl_pekerjaan x WHERE x.pengawas_id = p.id) AS total_pagu \
-         FROM pengawas p WHERE p.id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await?;
-    let Some(r) = row else { return Ok(None) };
-    let created: Option<DateTime<Utc>> = r.try_get("created_at")?;
-    let updated: Option<DateTime<Utc>> = r.try_get("updated_at")?;
-    let total: f64 = r.try_get::<f64, _>("total_pagu").unwrap_or(0.0);
-    Ok(Some(json!({
-        "id": r.try_get::<u64, _>("id")?,
-        "nama": r.try_get::<Option<String>, _>("nama")?,
-        "nip": r.try_get::<Option<String>, _>("nip")?,
-        "jabatan": r.try_get::<Option<String>, _>("jabatan")?,
-        "telepon": r.try_get::<Option<String>, _>("telepon")?,
-        "jumlah_lokasi": r.try_get::<i64, _>("jumlah_lokasi")?,
-        "total_pagu": number_like_php(total),
-        "created_at": carbon_json(created),
-        "updated_at": carbon_json(updated),
-    })))
+         FROM pengawas p WHERE p.id IN ({})",
+        crate::pekerjaan_rel::in_placeholders(ids.len())
+    );
+    let mut q = sqlx::query(&sql);
+    for id in ids {
+        q = q.bind(id);
+    }
+    for r in &q.fetch_all(pool).await? {
+        let created: Option<DateTime<Utc>> = r.try_get("created_at")?;
+        let updated: Option<DateTime<Utc>> = r.try_get("updated_at")?;
+        let total: f64 = r.try_get::<f64, _>("total_pagu").unwrap_or(0.0);
+        let id: u64 = r.try_get("id")?;
+        out.insert(
+            id,
+            json!({
+                "id": id,
+                "nama": r.try_get::<Option<String>, _>("nama")?,
+                "nip": r.try_get::<Option<String>, _>("nip")?,
+                "jabatan": r.try_get::<Option<String>, _>("jabatan")?,
+                "telepon": r.try_get::<Option<String>, _>("telepon")?,
+                "jumlah_lokasi": r.try_get::<i64, _>("jumlah_lokasi")?,
+                "total_pagu": number_like_php(total),
+                "created_at": carbon_json(created),
+                "updated_at": carbon_json(updated),
+            }),
+        );
+    }
+    Ok(out)
 }
 
 /// `PekerjaanResource` untuk index dan show. Bagian yang belum dipindah dikirim sebagai null/kosong.
