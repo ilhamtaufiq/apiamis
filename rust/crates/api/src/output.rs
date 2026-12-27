@@ -172,6 +172,110 @@ fn set_string(input: &mut Input, key: &str, value: Option<String>) {
     }
 }
 
+/// Ejaan baku komponen output (AMS, PKP, Bangtah), selaras daftar pilihan di frontend arumanis
+/// (`output-bidang.ts`) ditambah komponen sah di luar daftar AMS: Jamban, Bilik Toilet, IPAL.
+/// "MCK" generik sengaja tidak ada di sini: ia alias ke "MCK Individu" (lihat `ALIAS_KOMPONEN`).
+const KOMPONEN_BAKU: &[&str] = &[
+    // AMS
+    "Sambungan Rumah",
+    "MCK Individu",
+    "MCK Komunal",
+    "Pipa",
+    "Kran Umum",
+    "Hidran Umum",
+    "Broncaptering",
+    "Reservoir",
+    "Tangki Septik Individu",
+    "Tangki Septik Komunal",
+    "Sumur Bor",
+    "Pompa",
+    "Jamban",
+    "Bilik Toilet",
+    "IPAL",
+    // PKP
+    "Rumah Layak Huni",
+    "Rehabilitasi Rumah",
+    "Jalan Lingkungan",
+    "Drainase Lingkungan",
+    "Jembatan Lingkungan",
+    "Tembok Penahan Tanah",
+    "Ruang Terbuka Hijau",
+    "Sarana Air Bersih Lingkungan",
+    "MCK Lingkungan",
+    "Penerangan Jalan Lingkungan",
+    // Bangtah
+    "Bangunan Gedung",
+    "Rehabilitasi Bangunan Gedung",
+    "Sertifikat Tanah",
+    "Pengukuran Bidang Tanah",
+    "Patok Batas Tanah",
+    "Dokumen Perizinan Bangunan",
+    "Prasarana Bangunan Gedung",
+];
+
+/// Varian/salah ketik yang pernah masuk data live, dipetakan ke ejaan baku.
+/// Kunci dibandingkan case-insensitive sesudah spasi dirapatkan, dan hanya cocok untuk
+/// nama persis itu: "mck" menjadi "MCK Individu" (keputusan pengguna mengikuti bukti
+/// nama paket/flag individu), tanpa mengganggu "MCK Komunal"/"MCK Individu"/"MCK Lingkungan".
+const ALIAS_KOMPONEN: &[(&str, &str)] = &[
+    ("mck", "MCK Individu"),
+    ("sumur bur", "Sumur Bor"),
+    ("tangki septik inividu", "Tangki Septik Individu"),
+    ("sumur bor 6 inch", "Sumur Bor"),
+    ("mck 3 pintu + tempat wudhu", "MCK Komunal"),
+];
+
+/// Ejaan baku satuan output, gabungan daftar satuan per bidang di frontend arumanis
+/// ditambah "SR" dan "Liter/Detik" yang dipakai data existing.
+const SATUAN_BAKU: &[&str] = &[
+    "Unit",
+    "Meter",
+    "Meter Persegi",
+    "Meter Kubik",
+    "Kilometer",
+    "Bidang",
+    "Dokumen",
+    "SR",
+    "Liter/Detik",
+];
+
+/// Trim dan rapatkan spasi berlebih (termasuk tab/baris baru) menjadi satu spasi.
+fn rapatkan_spasi(v: &str) -> String {
+    v.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Normalisasi komponen saat store/update: alias dan nama baku disimpan dengan ejaan bakunya;
+/// nama di luar daftar/alias (komponen manual) diterima apa adanya sesudah trim/rapat spasi.
+/// Data existing tidak diubah oleh normalisasi ini.
+fn normalisasi_komponen(v: &str) -> String {
+    let rapat = rapatkan_spasi(v);
+    if let Some((_, baku)) = ALIAS_KOMPONEN
+        .iter()
+        .find(|(alias, _)| rapat.eq_ignore_ascii_case(alias))
+    {
+        return (*baku).to_string();
+    }
+    if let Some(baku) = KOMPONEN_BAKU
+        .iter()
+        .find(|baku| rapat.eq_ignore_ascii_case(baku))
+    {
+        return (*baku).to_string();
+    }
+    rapat
+}
+
+/// Normalisasi satuan saat store/update, sama seperti komponen tanpa alias.
+fn normalisasi_satuan(v: &str) -> String {
+    let rapat = rapatkan_spasi(v);
+    if let Some(baku) = SATUAN_BAKU
+        .iter()
+        .find(|baku| rapat.eq_ignore_ascii_case(baku))
+    {
+        return (*baku).to_string();
+    }
+    rapat
+}
+
 /// `numeric|min:0` untuk JSON: angka, atau string yang bisa dibaca sebagai angka.
 fn as_numeric(v: &Value) -> Option<f64> {
     let n = match v {
@@ -230,7 +334,13 @@ fn parse_input(body: &Value, store: bool) -> Result<Input, ApiError> {
         } else if obj.contains_key(key) {
             match get(key) {
                 Value::Null => set_string(&mut input, key, None),
+                // Validasi panjang memakai nilai asli; yang disimpan (dan diaudit) nilai ternormalisasi.
                 Value::String(v) if v.chars().count() <= 255 => {
+                    let v = if key == "komponen" {
+                        normalisasi_komponen(&v)
+                    } else {
+                        normalisasi_satuan(&v)
+                    };
                     set_string(&mut input, key, Some(v))
                 }
                 Value::String(_) => foto::add(
@@ -767,6 +877,92 @@ mod tests {
         );
         assert_eq!(resolve_label("Sambungan Rumah", None), "Sambungan Rumah");
         assert_eq!(resolve_label("Pipa", Some("Air Minum")), "Pipa");
+    }
+
+    #[test]
+    fn komponen_baku_dinormalisasi_ke_ejaan_baku() {
+        // Kapital dan spasi berlebih tidak membuat label baru.
+        assert_eq!(normalisasi_komponen("sambungan Rumah"), "Sambungan Rumah");
+        assert_eq!(
+            normalisasi_komponen("  SAMBUNGAN   RUMAH "),
+            "Sambungan Rumah"
+        );
+        assert_eq!(normalisasi_komponen("\tjamban\n"), "Jamban");
+        assert_eq!(normalisasi_komponen("bilik toilet"), "Bilik Toilet");
+        assert_eq!(normalisasi_komponen("ipal"), "IPAL");
+        assert_eq!(normalisasi_komponen("jalan lingkungan"), "Jalan Lingkungan");
+        assert_eq!(normalisasi_komponen("sertifikat tanah"), "Sertifikat Tanah");
+    }
+
+    #[test]
+    fn alias_komponen_dipetakan_ke_baku() {
+        assert_eq!(normalisasi_komponen("Sumur Bur"), "Sumur Bor");
+        assert_eq!(normalisasi_komponen("sumur bor 6 inch"), "Sumur Bor");
+        assert_eq!(
+            normalisasi_komponen("Tangki Septik Inividu"),
+            "Tangki Septik Individu"
+        );
+        assert_eq!(
+            normalisasi_komponen("MCK 3 pintu + Tempat Wudhu"),
+            "MCK Komunal"
+        );
+        assert_eq!(
+            normalisasi_komponen("  mck   3 pintu  +  tempat wudhu "),
+            "MCK Komunal"
+        );
+    }
+
+    #[test]
+    fn mck_generik_dialiaskan_ke_individu() {
+        // Keputusan pengguna: "MCK" generik adalah MCK Individu, bukan Komunal.
+        assert_eq!(normalisasi_komponen("MCK"), "MCK Individu");
+        assert_eq!(normalisasi_komponen("mck"), "MCK Individu");
+        assert_eq!(normalisasi_komponen(" Mck "), "MCK Individu");
+        // Alias hanya untuk nama persis "mck".
+        assert_eq!(normalisasi_komponen("MCK Komunal"), "MCK Komunal");
+        assert_eq!(normalisasi_komponen("mck individu"), "MCK Individu");
+        assert_eq!(normalisasi_komponen("MCK Lingkungan"), "MCK Lingkungan");
+    }
+
+    #[test]
+    fn komponen_manual_tetap_diterima() {
+        assert_eq!(
+            normalisasi_komponen("  Sumur   Gali  Dalam "),
+            "Sumur Gali Dalam"
+        );
+        assert_eq!(normalisasi_komponen("Bak Penampung"), "Bak Penampung");
+    }
+
+    #[test]
+    fn satuan_baku_dinormalisasi() {
+        assert_eq!(normalisasi_satuan("unit"), "Unit");
+        assert_eq!(normalisasi_satuan(" METER   PERSEGI "), "Meter Persegi");
+        assert_eq!(normalisasi_satuan("kilometer"), "Kilometer");
+        assert_eq!(normalisasi_satuan("Dokumen"), "Dokumen");
+        assert_eq!(normalisasi_satuan("sr"), "SR");
+        assert_eq!(normalisasi_satuan(" Sr "), "SR");
+        assert_eq!(normalisasi_satuan("liter/detik"), "Liter/Detik");
+        assert_eq!(normalisasi_satuan(" LITER/DETIK "), "Liter/Detik");
+        // Satuan manual tetap diterima apa adanya sesudah trim/rapat spasi.
+        assert_eq!(normalisasi_satuan("  Paket "), "Paket");
+    }
+
+    #[test]
+    fn parse_input_menyimpan_nilai_ternormalisasi() {
+        let input = parse_input(
+            &json!({"pekerjaan_id": 1, "komponen": " sumur   bur ", "satuan": " unit ", "volume": 1}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(input.komponen, Some(Some("Sumur Bor".to_string())));
+        assert_eq!(input.satuan, Some(Some("Unit".to_string())));
+        // Validasi panjang 255 karakter tetap memakai nilai asli.
+        let panjang = "a".repeat(256);
+        let err = parse_input(
+            &json!({"pekerjaan_id": 1, "komponen": panjang, "satuan": "Unit", "volume": 1}),
+            true,
+        );
+        assert!(err.is_err());
     }
 
     #[test]
