@@ -167,7 +167,7 @@ async fn stats_totals_sub_kegiatan_and_types() {
     for (jiwa, komunal) in [(2, 1), (3, 0), (4, 0)] {
         exec(&pool, "INSERT INTO tbl_penerima (pekerjaan_id, nama, jumlah_jiwa, is_komunal, created_at, updated_at) VALUES (?, 'uji r', ?, ?, NOW(), NOW())", vec![json!(p1), json!(jiwa), json!(komunal)]).await;
     }
-    // Realisasi fisik P1: Jan 10% dan Mar 30%. `keyBy` Laravel memakai yang paling lama (Jan).
+    // Realisasi fisik P1: Jan 10% dan Mar 30%. Yang dipakai entri terbaru (Mar).
     for (tgl, persen) in [("9101-01-10", 10.0), ("9101-03-10", 30.0)] {
         exec(&pool, "INSERT INTO pekerjaan_progress_estimasi_history (pekerjaan_id, tahun_anggaran, jenis, tipe, tanggal, persen, created_at, updated_at) VALUES (?, 9101, 'fisik', 'realisasi', ?, ?, NOW(), NOW())", vec![json!(p1), json!(tgl), json!(persen)]).await;
     }
@@ -226,12 +226,12 @@ async fn stats_totals_sub_kegiatan_and_types() {
     let sub = by_name(&d["subKegiatanStats"], "uji-sub");
     assert_eq!(sub["count"], 2);
     assert_eq!(sub["paguM"], json!(0.0));
-    assert_eq!(sub["progress"], json!(10.0), "keyBy Laravel: realisasi fisik tertua (Jan)");
+    assert_eq!(sub["progress"], json!(30.0), "realisasi fisik estimasi terbaru (Mar)");
     assert_eq!(sub["hasProgress"], true);
     assert_eq!(sub["sp2dTotal"], json!(1250.0));
     assert_eq!(sub["kontrakTotal"], json!(1500.0));
     assert_eq!(sub["batal"], 1);
-    assert_eq!(sub["belumBerkontrak"], 1, "whereDoesntHave('kontraks') hanya pivot: P1 dihitung belum");
+    assert_eq!(sub["belumBerkontrak"], 0, "kontrak legacy (P1) dan pivot (P3) sama-sama berkontrak");
 
     // Tanpa token: 401.
     let (status, _) = get(&pool, "/api/dashboard/stats", None).await;
