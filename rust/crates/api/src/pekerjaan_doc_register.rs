@@ -485,178 +485,275 @@ async fn count(pool: &MySqlPool, where_sql: &str, binds: &[String]) -> Result<u6
     Ok(q.fetch_one(pool).await.map_err(internal)? as u64)
 }
 
-async fn penyedia_json(pool: &MySqlPool, id: Option<i64>) -> Result<Value, ApiError> {
-    let Some(id) = id else {
-        return Ok(Value::Null);
-    };
-    let sql = format!(
-        "SELECT {} FROM tbl_penyedia WHERE id = ?",
-        select_list("", PENYEDIA_COLS)
-    );
-    let row = sqlx::query(&sql)
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(internal)?;
-    match row {
-        Some(r) => Ok(Value::Object(read(&r, PENYEDIA_COLS).map_err(internal)?)),
-        None => Ok(Value::Null),
+/// Satu halaman paket dengan relasi `documentRegisterEagerLoads()`, dimuat
+/// batch per halaman: kontrak pivot, penyedia, registers (+ tipe dokumen
+/// master dimuat sekali jadi map), kegiatan, berita acara, output, dan
+/// berkas masing-masing satu query `IN (...)` per chunk 1000 id, bukan per
+/// paket/kontrak/register. Urutan kunci dan urutan relasi sama seperti
+/// pemuatan per paket sebelumnya.
+async fn items(
+    pool: &MySqlPool,
+    rows: Vec<(i64, Map<String, Value>)>,
+) -> Result<Vec<Value>, ApiError> {
+    let pekerjaan_ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+
+    // Kontrak lewat pivot per pekerjaan, urut id kontrak di dalam kelompok.
+    #[derive(Clone)]
+    struct KontrakEntry {
+        kontrak_id: i64,
+        penyedia_id: Option<i64>,
+        attrs: Map<String, Value>,
     }
-}
+    let mut kontrak_map: HashMap<i64, Vec<KontrakEntry>> = HashMap::new();
+    for chunk in pekerjaan_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {}, CAST(kp.pekerjaan_id AS SIGNED) AS pivot_pekerjaan_id, \
+             CAST(kp.kontrak_id AS SIGNED) AS pivot_kontrak_id, kp.created_at AS pivot_created_at, \
+             kp.updated_at AS pivot_updated_at \
+             FROM kontrak_pekerjaan kp INNER JOIN tbl_kontrak k ON k.id = kp.kontrak_id \
+             WHERE kp.pekerjaan_id IN ({}) ORDER BY kp.pekerjaan_id, k.id",
+            select_list("k", KONTRAK_COLS),
+            placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let mut m = read(r, KONTRAK_COLS).map_err(internal)?;
+            let pekerjaan_id: i64 = r.try_get("pivot_pekerjaan_id").map_err(internal)?;
+            m.insert(
+                "pivot".into(),
+                json!({
+                    "pekerjaan_id": pekerjaan_id,
+                    "kontrak_id": r.try_get::<i64, _>("pivot_kontrak_id").map_err(internal)?,
+                    "created_at": carbon_json(r.try_get("pivot_created_at").map_err(internal)?),
+                    "updated_at": carbon_json(r.try_get("pivot_updated_at").map_err(internal)?),
+                }),
+            );
+            let kontrak_id = m.get("id").and_then(Value::as_i64).unwrap_or_default();
+            let penyedia_id = m.get("id_penyedia").and_then(Value::as_i64);
+            kontrak_map.entry(pekerjaan_id).or_default().push(KontrakEntry {
+                kontrak_id,
+                penyedia_id,
+                attrs: m,
+            });
+        }
+    }
 
-/// `DocumentType` untuk `register.type`; null bila baris tipe tidak ada.
-async fn type_json(pool: &MySqlPool, id: Option<i64>) -> Result<Value, ApiError> {
-    let Some(id) = id else {
-        return Ok(Value::Null);
-    };
-    let row = sqlx::query(
-        "SELECT CAST(id AS SIGNED) AS id, name, code, format_template, created_at, updated_at \
-         FROM tbl_document_types WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .map_err(internal)?;
-    let Some(r) = row else {
-        return Ok(Value::Null);
-    };
-    let t = DocumentTypeRow {
-        id: r.try_get::<i64, _>("id").map_err(internal)? as u64,
-        name: r.try_get("name").map_err(internal)?,
-        code: r.try_get("code").map_err(internal)?,
-        format_template: r.try_get("format_template").map_err(internal)?,
-        created_at: r.try_get("created_at").map_err(internal)?,
-        updated_at: r.try_get("updated_at").map_err(internal)?,
-    };
-    Ok(document_type_json(&t))
-}
+    // Penyedia semua kontrak di halaman.
+    let mut penyedia_ids: Vec<i64> = kontrak_map
+        .values()
+        .flat_map(|list| list.iter().filter_map(|e| e.penyedia_id))
+        .collect();
+    penyedia_ids.sort_unstable();
+    penyedia_ids.dedup();
+    let mut penyedia_map: HashMap<i64, Value> = HashMap::new();
+    for chunk in penyedia_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {} FROM tbl_penyedia WHERE id IN ({})",
+            select_list("", PENYEDIA_COLS),
+            placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let m = read(r, PENYEDIA_COLS).map_err(internal)?;
+            if let Some(id) = m.get("id").and_then(Value::as_i64) {
+                penyedia_map.insert(id, Value::Object(m));
+            }
+        }
+    }
 
-async fn registers_json(pool: &MySqlPool, kontrak_id: i64) -> Result<Vec<Value>, ApiError> {
-    let sql = format!(
-        "SELECT {} FROM tbl_document_registers r WHERE r.kontrak_id = ? ORDER BY r.id",
-        select_list("r", REGISTER_COLS)
-    );
-    let rows = sqlx::query(&sql)
-        .bind(kontrak_id)
+    // Registers semua kontrak di halaman, urut id register per kontrak.
+    let mut kontrak_ids: Vec<i64> = kontrak_map
+        .values()
+        .flat_map(|list| list.iter().map(|e| e.kontrak_id))
+        .collect();
+    kontrak_ids.sort_unstable();
+    kontrak_ids.dedup();
+    let mut registers_map: HashMap<i64, Vec<Map<String, Value>>> = HashMap::new();
+    for chunk in kontrak_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {} FROM tbl_document_registers r WHERE r.kontrak_id IN ({}) \
+             ORDER BY r.kontrak_id, r.id",
+            select_list("r", REGISTER_COLS),
+            placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let m = read(r, REGISTER_COLS).map_err(internal)?;
+            let kontrak_id = m.get("kontrak_id").and_then(Value::as_i64).unwrap_or_default();
+            registers_map.entry(kontrak_id).or_default().push(m);
+        }
+    }
+    // Tipe dokumen master kecil: dimuat sekali jadi map, bukan per register.
+    if !registers_map.is_empty() {
+        let type_rows = sqlx::query(
+            "SELECT CAST(id AS SIGNED) AS id, name, code, format_template, created_at, updated_at \
+             FROM tbl_document_types",
+        )
         .fetch_all(pool)
         .await
         .map_err(internal)?;
+        let mut type_map: HashMap<i64, Value> = HashMap::with_capacity(type_rows.len());
+        for r in &type_rows {
+            let t = DocumentTypeRow {
+                id: r.try_get::<i64, _>("id").map_err(internal)? as u64,
+                name: r.try_get("name").map_err(internal)?,
+                code: r.try_get("code").map_err(internal)?,
+                format_template: r.try_get("format_template").map_err(internal)?,
+                created_at: r.try_get("created_at").map_err(internal)?,
+                updated_at: r.try_get("updated_at").map_err(internal)?,
+            };
+            type_map.insert(t.id as i64, document_type_json(&t));
+        }
+        for list in registers_map.values_mut() {
+            for m in list.iter_mut() {
+                let ty = m
+                    .get("type_id")
+                    .and_then(Value::as_i64)
+                    .and_then(|id| type_map.get(&id).cloned())
+                    .unwrap_or(Value::Null);
+                m.insert("type".into(), ty);
+            }
+        }
+    }
+
+    // Kegiatan semua paket di halaman.
+    let kegiatan_ids: Vec<u64> = rows
+        .iter()
+        .filter_map(|(_, attrs)| attrs.get("kegiatan_id").and_then(Value::as_i64))
+        .map(|id| id as u64)
+        .collect();
+    let kegiatan_map = kegiatan_write::attributes_many(pool, &kegiatan_ids).await?;
+
+    // Berita acara (baris pertama per pekerjaan, seperti LIMIT 1 sebelumnya).
+    let mut berita_map: HashMap<i64, Value> = HashMap::new();
+    for chunk in pekerjaan_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {} FROM tbl_berita_acara WHERE pekerjaan_id IN ({}) ORDER BY pekerjaan_id",
+            select_list("", BERITA_COLS),
+            placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let m = read(r, BERITA_COLS).map_err(internal)?;
+            if let Some(pid) = m.get("pekerjaan_id").and_then(Value::as_i64) {
+                berita_map.entry(pid).or_insert(Value::Object(m));
+            }
+        }
+    }
+
+    // Output dan berkas per pekerjaan, urut id di dalam kelompok.
+    let mut output_map: HashMap<i64, Vec<Value>> = HashMap::new();
+    for chunk in pekerjaan_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {} FROM tbl_output WHERE pekerjaan_id IN ({}) ORDER BY pekerjaan_id, id",
+            select_list("", OUTPUT_COLS),
+            placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let m = read(r, OUTPUT_COLS).map_err(internal)?;
+            if let Some(pid) = m.get("pekerjaan_id").and_then(Value::as_i64) {
+                output_map.entry(pid).or_default().push(Value::Object(m));
+            }
+        }
+    }
+    let mut berkas_map: HashMap<i64, Vec<Value>> = HashMap::new();
+    for chunk in pekerjaan_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT {} FROM tbl_berkas WHERE pekerjaan_id IN ({}) ORDER BY pekerjaan_id, id",
+            select_list("", BERKAS_COLS),
+            placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let m = read(r, BERKAS_COLS).map_err(internal)?;
+            if let Some(pid) = m.get("pekerjaan_id").and_then(Value::as_i64) {
+                berkas_map.entry(pid).or_default().push(Value::Object(m));
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let mut m = read(r, REGISTER_COLS).map_err(internal)?;
-        let type_id = m.get("type_id").and_then(Value::as_i64);
-        let ty = type_json(pool, type_id).await?;
-        m.insert("type".into(), ty);
+    for (id, attrs) in rows {
+        let kegiatan = attrs
+            .get("kegiatan_id")
+            .and_then(Value::as_i64)
+            .and_then(|k| kegiatan_map.get(&(k as u64)).cloned())
+            .map_or(Value::Null, Value::Object);
+        let kontrak_list: Vec<Value> = kontrak_map
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mut e| {
+                e.attrs.insert(
+                    "penyedia".into(),
+                    e.penyedia_id
+                        .and_then(|pid| penyedia_map.get(&pid).cloned())
+                        .unwrap_or(Value::Null),
+                );
+                let registers: Vec<Value> = registers_map
+                    .get(&e.kontrak_id)
+                    .map(|list| list.iter().cloned().map(Value::Object).collect())
+                    .unwrap_or_default();
+                e.attrs.insert("registers".into(), Value::Array(registers));
+                Value::Object(e.attrs)
+            })
+            .collect();
+        let mut m = attrs;
+        m.insert("kontrak".into(), Value::Array(kontrak_list));
+        m.insert("kegiatan".into(), kegiatan);
+        m.insert(
+            "beritaAcara".into(),
+            berita_map.get(&id).cloned().unwrap_or(Value::Null),
+        );
+        m.insert(
+            "output".into(),
+            Value::Array(output_map.get(&id).cloned().unwrap_or_default()),
+        );
+        m.insert(
+            "berkas".into(),
+            Value::Array(berkas_map.get(&id).cloned().unwrap_or_default()),
+        );
         out.push(Value::Object(m));
     }
     Ok(out)
-}
-
-/// `pekerjaan.kontrak`: kontrak lewat pivot, dengan `pivot`, `penyedia`, dan `registers.type`.
-async fn kontrak_list(pool: &MySqlPool, pekerjaan_id: i64) -> Result<Vec<Value>, ApiError> {
-    let sql = format!(
-        "SELECT {}, CAST(kp.pekerjaan_id AS SIGNED) AS pivot_pekerjaan_id, \
-         CAST(kp.kontrak_id AS SIGNED) AS pivot_kontrak_id, kp.created_at AS pivot_created_at, \
-         kp.updated_at AS pivot_updated_at \
-         FROM kontrak_pekerjaan kp INNER JOIN tbl_kontrak k ON k.id = kp.kontrak_id \
-         WHERE kp.pekerjaan_id = ? ORDER BY k.id",
-        select_list("k", KONTRAK_COLS)
-    );
-    let rows = sqlx::query(&sql)
-        .bind(pekerjaan_id)
-        .fetch_all(pool)
-        .await
-        .map_err(internal)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let mut m = read(r, KONTRAK_COLS).map_err(internal)?;
-        m.insert(
-            "pivot".into(),
-            json!({
-                "pekerjaan_id": r.try_get::<i64, _>("pivot_pekerjaan_id").map_err(internal)?,
-                "kontrak_id": r.try_get::<i64, _>("pivot_kontrak_id").map_err(internal)?,
-                "created_at": carbon_json(r.try_get("pivot_created_at").map_err(internal)?),
-                "updated_at": carbon_json(r.try_get("pivot_updated_at").map_err(internal)?),
-            }),
-        );
-        let penyedia_id = m.get("id_penyedia").and_then(Value::as_i64);
-        let kontrak_id = m.get("id").and_then(Value::as_i64).unwrap_or_default();
-        m.insert("penyedia".into(), penyedia_json(pool, penyedia_id).await?);
-        m.insert(
-            "registers".into(),
-            Value::Array(registers_json(pool, kontrak_id).await?),
-        );
-        out.push(Value::Object(m));
-    }
-    Ok(out)
-}
-
-async fn berita_acara_json(pool: &MySqlPool, pekerjaan_id: i64) -> Result<Value, ApiError> {
-    let sql = format!(
-        "SELECT {} FROM tbl_berita_acara WHERE pekerjaan_id = ? LIMIT 1",
-        select_list("", BERITA_COLS)
-    );
-    let row = sqlx::query(&sql)
-        .bind(pekerjaan_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(internal)?;
-    match row {
-        Some(r) => Ok(Value::Object(read(&r, BERITA_COLS).map_err(internal)?)),
-        None => Ok(Value::Null),
-    }
-}
-
-async fn output_list(pool: &MySqlPool, pekerjaan_id: i64) -> Result<Vec<Value>, ApiError> {
-    let sql = format!(
-        "SELECT {} FROM tbl_output WHERE pekerjaan_id = ? ORDER BY id",
-        select_list("", OUTPUT_COLS)
-    );
-    let rows = sqlx::query(&sql)
-        .bind(pekerjaan_id)
-        .fetch_all(pool)
-        .await
-        .map_err(internal)?;
-    rows.iter()
-        .map(|r| read(r, OUTPUT_COLS).map(Value::Object).map_err(internal))
-        .collect()
-}
-
-async fn berkas_list(pool: &MySqlPool, pekerjaan_id: i64) -> Result<Vec<Value>, ApiError> {
-    let sql = format!(
-        "SELECT {} FROM tbl_berkas WHERE pekerjaan_id = ? ORDER BY id",
-        select_list("", BERKAS_COLS)
-    );
-    let rows = sqlx::query(&sql)
-        .bind(pekerjaan_id)
-        .fetch_all(pool)
-        .await
-        .map_err(internal)?;
-    rows.iter()
-        .map(|r| read(r, BERKAS_COLS).map(Value::Object).map_err(internal))
-        .collect()
-}
-
-/// Satu paket dengan relasi yang dimuat `documentRegisterEagerLoads()`, urutan kunci seperti Laravel.
-async fn item(pool: &MySqlPool, attrs: Map<String, Value>) -> Result<Value, ApiError> {
-    let id = attrs.get("id").and_then(Value::as_i64).unwrap_or_default();
-    let kegiatan_id = attrs.get("kegiatan_id").and_then(Value::as_i64);
-    let kegiatan = match kegiatan_id {
-        Some(k) => kegiatan_write::attributes(pool, k as u64)
-            .await?
-            .map_or(Value::Null, Value::Object),
-        None => Value::Null,
-    };
-    let mut m = attrs;
-    m.insert(
-        "kontrak".into(),
-        Value::Array(kontrak_list(pool, id).await?),
-    );
-    m.insert("kegiatan".into(), kegiatan);
-    m.insert("beritaAcara".into(), berita_acara_json(pool, id).await?);
-    m.insert("output".into(), Value::Array(output_list(pool, id).await?));
-    m.insert("berkas".into(), Value::Array(berkas_list(pool, id).await?));
-    Ok(Value::Object(m))
 }
 
 /// `kontrak[].id` dari satu paket, untuk konsolidasi.
@@ -702,10 +799,7 @@ pub async fn index(
         )
         .await?;
         let total = rows.len();
-        let mut data = Vec::with_capacity(total);
-        for (_, attrs) in rows {
-            data.push(item(pool, attrs).await?);
-        }
+        let data = items(pool, rows).await?;
         return Ok(Json(json!({
             "data": data,
             "meta": { "total": total, "summary": summary },
@@ -749,10 +843,7 @@ pub async fn index(
         .await?
     };
     let page_ids: Vec<i64> = page_rows.iter().map(|(id, _)| *id).collect();
-    let mut items = Vec::with_capacity(page_rows.len());
-    for (_, attrs) in page_rows {
-        items.push(item(pool, attrs).await?);
-    }
+    let mut items = self::items(pool, page_rows).await?;
     let page_count = items.len() as i64;
 
     // Konsolidasi: paket lain yang berbagi kontrak dengan halaman ini ikut ditambahkan di akhir,
@@ -775,9 +866,8 @@ pub async fn index(
         }
         extra_sql.push_str(&scope.sql);
         extra_binds.extend(scope.binds.iter().map(u64::to_string));
-        for (_, attrs) in fetch_rows(pool, &extra_sql, &extra_binds, None).await? {
-            items.push(item(pool, attrs).await?);
-        }
+        let extra_rows = fetch_rows(pool, &extra_sql, &extra_binds, None).await?;
+        items.extend(self::items(pool, extra_rows).await?);
     }
 
     // `LengthAwarePaginator`: last_page = max(ceil(total / perPage), 1). Dengan perPage negatif hasilnya 1.

@@ -660,15 +660,17 @@ pub async fn index(
         .fetch_all(&state.pool)
         .await
         .map_err(internal)?;
-    let mut data = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(v) = users::resource(&state.pool, &state.app_url, id as u64)
-            .await
-            .map_err(internal)?
-        {
-            data.push(list_item(v));
-        }
-    }
+    // Satu halaman dimuat batch (users/roles/permissions/bidang/avatar),
+    // bukan lima query per user. Urutan mengikuti query id di atas.
+    let user_ids: Vec<u64> = ids.iter().map(|id| *id as u64).collect();
+    let mut by_id = users::resources_many(&state.pool, &state.app_url, &user_ids)
+        .await
+        .map_err(internal)?;
+    let data: Vec<Value> = user_ids
+        .iter()
+        .filter_map(|id| by_id.remove(id))
+        .map(list_item)
+        .collect();
     let base = format!("{}/api/users", state.app_url.trim_end_matches('/'));
     Ok(Json(crate::pagination::paginate_with_query(
         data,

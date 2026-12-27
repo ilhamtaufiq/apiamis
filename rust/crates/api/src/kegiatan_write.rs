@@ -3,7 +3,7 @@
 //! Mengikuti `KegiatanController` dan model `Kegiatan` (`Auditable`, `NotifiesAdminsOnChanges`).
 //! Angka `pagu` dibaca dari DB sebagai teks desimal (`decimal(15,2)`), seperti cast Laravel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     extract::{Path, State},
@@ -219,23 +219,54 @@ async fn guard_tulis_kegiatan(
     Ok(tujuan)
 }
 
+const ATTRIBUTES_SELECT: &str = "SELECT CAST(id AS SIGNED), nama_program, sub_bidang, nama_kegiatan, nama_sub_kegiatan, tahun_anggaran, sumber_dana, \
+     CAST(pagu AS CHAR), CAST(kode_rekening AS CHAR), nama_pptk, nip_pptk, CAST(sipd_id_sub_bl AS SIGNED), kode_sub_giat, \
+     created_at, updated_at FROM tbl_kegiatan";
+
 /// Atribut untuk audit, dibaca dari DB supaya format `pagu` dan JSON sama dengan Laravel.
 pub(crate) async fn attributes<'e, E>(exec: E, id: u64) -> Result<Option<Map<String, Value>>, ApiError>
 where
     E: sqlx::Executor<'e, Database = MySql>,
 {
-    let row = sqlx::query(
-        "SELECT CAST(id AS SIGNED), nama_program, sub_bidang, nama_kegiatan, nama_sub_kegiatan, tahun_anggaran, sumber_dana, \
-         CAST(pagu AS CHAR), CAST(kode_rekening AS CHAR), nama_pptk, nip_pptk, CAST(sipd_id_sub_bl AS SIGNED), kode_sub_giat, \
-         created_at, updated_at FROM tbl_kegiatan WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(exec)
-    .await
-    .map_err(internal)?;
+    let row = sqlx::query(&format!("{ATTRIBUTES_SELECT} WHERE id = ?"))
+        .bind(id)
+        .fetch_optional(exec)
+        .await
+        .map_err(internal)?;
     let Some(r) = row else {
         return Ok(None);
     };
+    attributes_from_row(&r).map(Some)
+}
+
+/// Atribut banyak kegiatan sekaligus (satu query per chunk 1000 id) untuk
+/// preload halaman. Id yang tidak ditemukan tidak ada di hasil.
+pub(crate) async fn attributes_many(
+    pool: &sqlx::MySqlPool,
+    ids: &[u64],
+) -> Result<HashMap<u64, Map<String, Value>>, ApiError> {
+    let mut uniq: Vec<u64> = ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out = HashMap::with_capacity(uniq.len());
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "{ATTRIBUTES_SELECT} WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let id: i64 = r.try_get(0).map_err(internal)?;
+            out.insert(id as u64, attributes_from_row(r)?);
+        }
+    }
+    Ok(out)
+}
+
+fn attributes_from_row(r: &sqlx::mysql::MySqlRow) -> Result<Map<String, Value>, ApiError> {
     let text_at = |i: usize| -> Result<Option<String>, ApiError> { r.try_get(i).map_err(internal) };
     let kode: Option<String> = text_at(8)?;
     let kode_value = kode
@@ -265,7 +296,7 @@ where
     m.insert("kode_sub_giat".into(), json!(text_at(12)?));
     m.insert("created_at".into(), crate::lookup::carbon_json(created));
     m.insert("updated_at".into(), crate::lookup::carbon_json(updated));
-    Ok(Some(m))
+    Ok(m)
 }
 
 fn diff(

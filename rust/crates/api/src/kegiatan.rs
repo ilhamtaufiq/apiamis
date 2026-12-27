@@ -138,6 +138,37 @@ pub async fn find(pool: &MySqlPool, id: u64) -> Result<Option<KegiatanRow>, sqlx
     row.map(|r| map_row(&r)).transpose()
 }
 
+/// Banyak kegiatan sekaligus berdasarkan id (satu query per chunk 1000 id),
+/// untuk preload satu halaman. Id yang tidak ditemukan tidak ada di hasil
+/// (pemanggil mengirim null, seperti `find`).
+pub async fn find_many(
+    pool: &MySqlPool,
+    ids: &[u64],
+) -> Result<HashMap<u64, KegiatanRow>, sqlx::Error> {
+    let mut uniq: Vec<u64> = ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out = HashMap::with_capacity(uniq.len());
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT id, nama_program, sub_bidang, nama_kegiatan, nama_sub_kegiatan, tahun_anggaran, \
+             sumber_dana, CAST(pagu AS CHAR) AS pagu, CAST(kode_rekening AS CHAR) AS kode_rekening, \
+             nama_pptk, nip_pptk, sipd_id_sub_bl, kode_sub_giat, created_at, updated_at \
+             FROM tbl_kegiatan WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await? {
+            let row = map_row(r)?;
+            out.insert(row.id, row);
+        }
+    }
+    Ok(out)
+}
+
 fn map_row(r: &sqlx::mysql::MySqlRow) -> Result<KegiatanRow, sqlx::Error> {
     let raw_kode: Option<String> = r.try_get("kode_rekening")?;
     let kode_rekening = raw_kode.map(|s| serde_json::from_str::<Value>(&s).unwrap_or(Value::Null));

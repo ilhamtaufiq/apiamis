@@ -56,33 +56,58 @@ const SELECT_ROLE: &str = "SELECT CAST(id AS SIGNED) AS id, name, guard_name, cr
 
 /// Izin satu peran beserta `pivot`-nya.
 async fn permissions_of(pool: &MySqlPool, role_id: i64) -> Result<Vec<Value>, ApiError> {
-    let rows = sqlx::query(
-        "SELECT CAST(p.id AS SIGNED) AS id, p.name, p.guard_name, p.created_at, p.updated_at, \
-         CAST(rhp.role_id AS SIGNED) AS role_id, CAST(rhp.permission_id AS SIGNED) AS permission_id \
-         FROM role_has_permissions rhp JOIN permissions p ON p.id = rhp.permission_id \
-         WHERE rhp.role_id = ? ORDER BY p.id",
-    )
-    .bind(role_id)
-    .fetch_all(pool)
-    .await
-    .map_err(internal)?;
-    rows.iter()
-        .map(|r| {
-            let created: Option<DateTime<Utc>> = r.try_get("created_at").map_err(internal)?;
-            let updated: Option<DateTime<Utc>> = r.try_get("updated_at").map_err(internal)?;
-            Ok(json!({
-                "id": r.try_get::<i64, _>("id").map_err(internal)?,
-                "name": r.try_get::<String, _>("name").map_err(internal)?,
-                "guard_name": r.try_get::<String, _>("guard_name").map_err(internal)?,
-                "created_at": carbon_json(created),
-                "updated_at": carbon_json(updated),
-                "pivot": {
-                    "role_id": r.try_get::<i64, _>("role_id").map_err(internal)?,
-                    "permission_id": r.try_get::<i64, _>("permission_id").map_err(internal)?,
-                },
-            }))
-        })
-        .collect()
+    Ok(permissions_of_many(pool, &[role_id])
+        .await?
+        .remove(&role_id)
+        .unwrap_or_default())
+}
+
+/// Izin banyak peran sekaligus (satu query per chunk 1000 id), dikelompokkan
+/// per peran, urut id permission di dalam kelompoknya.
+async fn permissions_of_many(
+    pool: &MySqlPool,
+    role_ids: &[i64],
+) -> Result<HashMap<i64, Vec<Value>>, ApiError> {
+    let mut uniq: Vec<i64> = role_ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out: HashMap<i64, Vec<Value>> = uniq.iter().map(|id| (*id, Vec::new())).collect();
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(p.id AS SIGNED) AS id, p.name, p.guard_name, p.created_at, p.updated_at, \
+             CAST(rhp.role_id AS SIGNED) AS role_id, CAST(rhp.permission_id AS SIGNED) AS permission_id \
+             FROM role_has_permissions rhp JOIN permissions p ON p.id = rhp.permission_id \
+             WHERE rhp.role_id IN ({}) ORDER BY rhp.role_id, p.id",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let role_id: i64 = r.try_get("role_id").map_err(internal)?;
+            if let Some(list) = out.get_mut(&role_id) {
+                list.push(permission_json(r)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn permission_json(r: &sqlx::mysql::MySqlRow) -> Result<Value, ApiError> {
+    let created: Option<DateTime<Utc>> = r.try_get("created_at").map_err(internal)?;
+    let updated: Option<DateTime<Utc>> = r.try_get("updated_at").map_err(internal)?;
+    Ok(json!({
+        "id": r.try_get::<i64, _>("id").map_err(internal)?,
+        "name": r.try_get::<String, _>("name").map_err(internal)?,
+        "guard_name": r.try_get::<String, _>("guard_name").map_err(internal)?,
+        "created_at": carbon_json(created),
+        "updated_at": carbon_json(updated),
+        "pivot": {
+            "role_id": r.try_get::<i64, _>("role_id").map_err(internal)?,
+            "permission_id": r.try_get::<i64, _>("permission_id").map_err(internal)?,
+        },
+    }))
 }
 
 fn role_json(r: &RoleRow, permissions: Vec<Value>) -> Value {
@@ -219,12 +244,16 @@ pub async fn index(
     }
     let rows = q.fetch_all(&state.pool).await.map_err(internal)?;
 
-    let mut data = Vec::with_capacity(rows.len());
-    for row in &rows {
-        let role = map_role(row).map_err(internal)?;
-        let perms = permissions_of(&state.pool, role.id).await?;
-        data.push(role_json(&role, perms));
-    }
+    let roles: Vec<RoleRow> = rows
+        .iter()
+        .map(|row| map_role(row).map_err(internal))
+        .collect::<Result<_, _>>()?;
+    let role_ids: Vec<i64> = roles.iter().map(|r| r.id).collect();
+    let mut perms_map = permissions_of_many(&state.pool, &role_ids).await?;
+    let data: Vec<Value> = roles
+        .iter()
+        .map(|role| role_json(role, perms_map.remove(&role.id).unwrap_or_default()))
+        .collect();
     let base = format!("{}/api/roles", state.app_url.trim_end_matches('/'));
     Ok(Json(pagination::paginate(data, total as u64, params, &base)).into_response())
 }

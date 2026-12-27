@@ -188,26 +188,45 @@ pub(crate) async fn checklist_complete(
     pool: &MySqlPool,
     pekerjaan_id: u64,
 ) -> Result<bool, ApiError> {
-    let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pekerjaan_checklist pc JOIN tbl_checklist_items ci ON ci.id = pc.checklist_item_id \
-         WHERE pc.pekerjaan_id = ?",
-    )
-    .bind(pekerjaan_id)
-    .fetch_one(pool)
-    .await
-    .map_err(internal)?;
-    if total == 0 {
-        return Ok(false);
+    Ok(checklist_complete_many(pool, &[pekerjaan_id])
+        .await?
+        .remove(&pekerjaan_id)
+        .unwrap_or(false))
+}
+
+/// `isChecklistComplete()` banyak pekerjaan sekaligus: satu query agregat
+/// `GROUP BY pekerjaan_id` per chunk 1000 id, bukan dua COUNT per pekerjaan.
+/// Pekerjaan tanpa item checklist hasilnya `false`, sama seperti per id.
+pub(crate) async fn checklist_complete_many(
+    pool: &MySqlPool,
+    pekerjaan_ids: &[u64],
+) -> Result<std::collections::HashMap<u64, bool>, ApiError> {
+    let mut uniq: Vec<u64> = pekerjaan_ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out: std::collections::HashMap<u64, bool> =
+        uniq.iter().map(|id| (*id, false)).collect();
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(pc.pekerjaan_id AS SIGNED) AS pekerjaan_id, COUNT(*) AS total, \
+             CAST(SUM(pc.is_checked = 1) AS SIGNED) AS checked \
+             FROM pekerjaan_checklist pc JOIN tbl_checklist_items ci ON ci.id = pc.checklist_item_id \
+             WHERE pc.pekerjaan_id IN ({}) GROUP BY pc.pekerjaan_id",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let id: i64 = r.try_get("pekerjaan_id").map_err(internal)?;
+            let total: i64 = r.try_get("total").map_err(internal)?;
+            let checked: Option<i64> = r.try_get("checked").map_err(internal)?;
+            let checked = checked.unwrap_or(0);
+            out.insert(id as u64, total > 0 && checked == total);
+        }
     }
-    let checked: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pekerjaan_checklist pc JOIN tbl_checklist_items ci ON ci.id = pc.checklist_item_id \
-         WHERE pc.pekerjaan_id = ? AND pc.is_checked = 1",
-    )
-    .bind(pekerjaan_id)
-    .fetch_one(pool)
-    .await
-    .map_err(internal)?;
-    Ok(checked == total)
+    Ok(out)
 }
 
 /// `KontrakResource` dengan `penyedia` (relasi `kontrak.penyedia`). Tanpa `kegiatan` dan `pekerjaans`.
@@ -227,36 +246,65 @@ async fn kontrak(state: &AppState, pekerjaan_id: u64) -> Result<Vec<Value>, ApiE
     .await
     .map_err(internal)?;
 
+    // Preload semua kontrak terkait sekaligus: pivot, kelengkapan checklist,
+    // penyedia+dokumen, dan registers masing-masing batch IN (...), bukan
+    // per kontrak.
+    let kontrak_ids: Vec<i64> = rows
+        .iter()
+        .map(|r| r.try_get::<i64, _>("id").map_err(internal))
+        .collect::<Result<_, _>>()?;
+    let mut pivot_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for chunk in kontrak_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT CAST(kontrak_id AS SIGNED) AS kontrak_id, CAST(pekerjaan_id AS SIGNED) AS pekerjaan_id \
+             FROM kontrak_pekerjaan WHERE kontrak_id IN ({}) ORDER BY kontrak_id, pekerjaan_id",
+            pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let kid: i64 = r.try_get("kontrak_id").map_err(internal)?;
+            let pid: i64 = r.try_get("pekerjaan_id").map_err(internal)?;
+            pivot_map.entry(kid).or_default().push(pid);
+        }
+    }
+    let all_pekerjaan: Vec<u64> = pivot_map
+        .values()
+        .flat_map(|list| list.iter().map(|id| *id as u64))
+        .collect();
+    let checklist_map = checklist_complete_many(pool, &all_pekerjaan).await?;
+    let penyedia_ids: Vec<u64> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<Option<i64>, _>("id_penyedia").ok().flatten())
+        .map(|id| id as u64)
+        .collect();
+    let penyedia_map = penyedia::with_dokumen_many(state, &penyedia_ids)
+        .await
+        .map_err(internal)?;
+    let kontrak_u64: Vec<u64> = kontrak_ids.iter().map(|id| *id as u64).collect();
+    let registers_map = pekerjaan_rel::registers_for_many(pool, &kontrak_u64)
+        .await
+        .map_err(internal)?;
+
     let fmt = |d: Option<NaiveDate>| d.map(|d| d.format("%Y-%m-%d").to_string());
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {
         let kid: i64 = r.try_get("id").map_err(internal)?;
-        let ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT CAST(pekerjaan_id AS SIGNED) FROM kontrak_pekerjaan WHERE kontrak_id = ? ORDER BY pekerjaan_id",
-        )
-        .bind(kid)
-        .fetch_all(pool)
-        .await
-        .map_err(internal)?;
+        let ids: Vec<i64> = pivot_map.get(&kid).cloned().unwrap_or_default();
         // `$this->pekerjaans->every(...)`: koleksi kosong dianggap lengkap.
-        let mut complete = true;
-        for id in &ids {
-            if !checklist_complete(pool, *id as u64).await? {
-                complete = false;
-                break;
-            }
-        }
+        let complete = ids
+            .iter()
+            .all(|id| checklist_map.get(&(*id as u64)).copied().unwrap_or(false));
 
         let id_penyedia: Option<i64> = r.try_get("id_penyedia").map_err(internal)?;
-        let penyedia_json = match id_penyedia {
-            Some(p) => match penyedia::find(pool, p as u64).await.map_err(internal)? {
-                Some(row) => penyedia::with_dokumen(state, &row)
-                    .await
-                    .map_err(internal)?,
-                None => Value::Null,
-            },
-            None => Value::Null,
-        };
+        let penyedia_json = id_penyedia
+            .and_then(|p| penyedia_map.get(&(p as u64)).cloned())
+            .unwrap_or(Value::Null);
 
         let nilai: Option<f64> = r.try_get("nilai_kontrak").map_err(internal)?;
         let spse_pushed: Option<DateTime<Utc>> = r.try_get("spse_pushed_at").map_err(internal)?;
@@ -292,7 +340,7 @@ async fn kontrak(state: &AppState, pekerjaan_id: u64) -> Result<Vec<Value>, ApiE
             "id_penyedia": id_penyedia,
             "penyedia": penyedia_json,
             // Register dokumen dibutuhkan halaman NPHD untuk memakai ulang nomor yang sudah tercatat.
-            "registers": crate::pekerjaan_rel::registers_for(pool, kid as u64).await.map_err(internal)?,
+            "registers": registers_map.get(&(kid as u64)).cloned().unwrap_or_else(|| json!([])),
             "is_checklist_complete": complete,
             "created_at": iso8601_utc(created),
             "updated_at": iso8601_utc(updated),

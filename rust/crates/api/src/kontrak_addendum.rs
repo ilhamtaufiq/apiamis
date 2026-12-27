@@ -424,99 +424,182 @@ struct Include {
     kontrak: bool,
 }
 
-async fn user_summary(pool: &MySqlPool, id: Option<i64>) -> Result<Value, ApiError> {
-    let Some(id) = id else {
-        return Ok(Value::Null);
-    };
-    let row = sqlx::query("SELECT CAST(id AS SIGNED), name FROM users WHERE id = ?")
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .map_err(internal)?;
-    Ok(match row {
-        Some(r) => json!({
-            "id": r.try_get::<i64, _>(0).map_err(internal)?,
-            "name": r.try_get::<String, _>(1).map_err(internal)?,
-        }),
-        None => Value::Null,
-    })
-}
-
-async fn pekerjaan_summary(pool: &MySqlPool, id: Option<i64>) -> Result<Value, ApiError> {
-    let Some(id) = id else {
-        return Ok(Value::Null);
-    };
-    let row = sqlx::query(
-        "SELECT CAST(id AS SIGNED), nama_paket, kode_rekening FROM tbl_pekerjaan WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(pool)
-    .await
-    .map_err(internal)?;
-    Ok(match row {
-        Some(r) => json!({
-            "id": r.try_get::<i64, _>(0).map_err(internal)?,
-            "nama_paket": r.try_get::<Option<String>, _>(1).map_err(internal)?,
-            "kode_rekening": r.try_get::<Option<String>, _>(2).map_err(internal)?,
-        }),
-        None => Value::Null,
-    })
+/// Ringkasan banyak user sekaligus (satu query per chunk 1000 id).
+/// User yang tidak ada tidak masuk map (pemanggil mengirim null).
+async fn user_summaries(
+    pool: &MySqlPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, Value>, ApiError> {
+    let mut uniq: Vec<i64> = ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out = HashMap::with_capacity(uniq.len());
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, name FROM users WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let id: i64 = r.try_get("id").map_err(internal)?;
+            out.insert(
+                id,
+                json!({
+                    "id": id,
+                    "name": r.try_get::<String, _>("name").map_err(internal)?,
+                }),
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Ringkasan kontrak untuk `KontrakAddendumResource` (`kontrak` pada index `all` dan `show`).
 async fn kontrak_summary(pool: &MySqlPool, kontrak_id: i64) -> Result<Value, ApiError> {
-    let Some(k) = kontrak::find_row(pool, kontrak_id)
-        .await
-        .map_err(internal)?
-    else {
-        return Ok(Value::Null);
-    };
-    let pekerjaans = sqlx::query(
-        "SELECT CAST(p.id AS SIGNED), p.nama_paket, p.kode_rekening FROM kontrak_pekerjaan kp \
-         JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id WHERE kp.kontrak_id = ? ORDER BY p.id",
-    )
-    .bind(kontrak_id)
-    .fetch_all(pool)
-    .await
-    .map_err(internal)?;
-    let mut list = Vec::with_capacity(pekerjaans.len());
-    for r in &pekerjaans {
-        list.push(json!({
-            "id": r.try_get::<i64, _>(0).map_err(internal)?,
-            "nama_paket": r.try_get::<Option<String>, _>(1).map_err(internal)?,
-            "kode_rekening": r.try_get::<Option<String>, _>(2).map_err(internal)?,
-        }));
+    Ok(kontrak_summaries(pool, &[kontrak_id])
+        .await?
+        .remove(&kontrak_id)
+        .unwrap_or(Value::Null))
+}
+
+/// Ringkasan banyak kontrak sekaligus untuk satu halaman addendum: baris
+/// kontrak, pekerjaan pivot, pekerjaan utama, penyedia, dan nilai berjalan
+/// masing-masing dimuat batch `IN (...)`, bukan ±6 query per addendum.
+/// Kontrak yang tidak ada tidak masuk map (pemanggil mengirim null).
+async fn kontrak_summaries(
+    pool: &MySqlPool,
+    kontrak_ids: &[i64],
+) -> Result<HashMap<i64, Value>, ApiError> {
+    let kontrak_map = kontrak::find_rows_many(pool, kontrak_ids).await?;
+    if kontrak_map.is_empty() {
+        return Ok(HashMap::new());
     }
-    let penyedia = match k.id_penyedia {
-        None => Value::Null,
-        Some(pid) => {
-            let row = sqlx::query("SELECT CAST(id AS SIGNED), nama FROM tbl_penyedia WHERE id = ?")
-                .bind(pid)
-                .fetch_optional(pool)
-                .await
-                .map_err(internal)?;
-            match row {
-                Some(r) => json!({
-                    "id": r.try_get::<i64, _>(0).map_err(internal)?,
-                    "nama": r.try_get::<Option<String>, _>(1).map_err(internal)?,
-                }),
-                None => Value::Null,
+    let found_ids: Vec<i64> = kontrak_map.keys().copied().collect();
+
+    // Pekerjaan pivot per kontrak, urut id pekerjaan.
+    let mut pivot_map: HashMap<i64, Vec<Value>> =
+        found_ids.iter().map(|id| (*id, Vec::new())).collect();
+    for chunk in found_ids.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(kp.kontrak_id AS SIGNED) AS kontrak_id, CAST(p.id AS SIGNED) AS id, \
+             p.nama_paket, p.kode_rekening FROM kontrak_pekerjaan kp \
+             JOIN tbl_pekerjaan p ON p.id = kp.pekerjaan_id \
+             WHERE kp.kontrak_id IN ({}) ORDER BY kp.kontrak_id, p.id",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let kid: i64 = r.try_get("kontrak_id").map_err(internal)?;
+            if let Some(list) = pivot_map.get_mut(&kid) {
+                list.push(json!({
+                    "id": r.try_get::<i64, _>("id").map_err(internal)?,
+                    "nama_paket": r.try_get::<Option<String>, _>("nama_paket").map_err(internal)?,
+                    "kode_rekening": r.try_get::<Option<String>, _>("kode_rekening").map_err(internal)?,
+                }));
             }
         }
-    };
-    let (nilai_berjalan, tgl_berjalan) = kontrak::nilai_berjalan(pool, &k).await?;
-    Ok(json!({
-        "id": k.id,
-        "spk": k.spk,
-        "kode_paket": k.kode_paket,
-        "nilai_kontrak": k.nilai_kontrak.map_or(Value::Null, number_like_php),
-        "nilai_kontrak_berjalan": nilai_berjalan.map_or(Value::Null, number_like_php),
-        "tgl_selesai": fmt_date(k.tgl_selesai),
-        "tgl_selesai_berjalan": fmt_date(tgl_berjalan),
-        "pekerjaan": pekerjaan_summary(pool, k.id_pekerjaan).await?,
-        "pekerjaans": list,
-        "penyedia": penyedia,
-    }))
+    }
+
+    // Pekerjaan utama (id_pekerjaan) semua kontrak.
+    let utama_ids: Vec<i64> = kontrak_map
+        .values()
+        .filter_map(|k| k.id_pekerjaan)
+        .collect();
+    let mut utama_map: HashMap<i64, Value> = HashMap::new();
+    for chunk in utama_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, nama_paket, kode_rekening FROM tbl_pekerjaan \
+             WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let id: i64 = r.try_get("id").map_err(internal)?;
+            utama_map.insert(
+                id,
+                json!({
+                    "id": id,
+                    "nama_paket": r.try_get::<Option<String>, _>("nama_paket").map_err(internal)?,
+                    "kode_rekening": r.try_get::<Option<String>, _>("kode_rekening").map_err(internal)?,
+                }),
+            );
+        }
+    }
+
+    // Penyedia semua kontrak.
+    let penyedia_ids: Vec<i64> = kontrak_map
+        .values()
+        .filter_map(|k| k.id_penyedia)
+        .collect();
+    let mut penyedia_map: HashMap<i64, Value> = HashMap::new();
+    for chunk in penyedia_ids.chunks(1000) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, nama FROM tbl_penyedia WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await.map_err(internal)? {
+            let id: i64 = r.try_get("id").map_err(internal)?;
+            penyedia_map.insert(
+                id,
+                json!({
+                    "id": id,
+                    "nama": r.try_get::<Option<String>, _>("nama").map_err(internal)?,
+                }),
+            );
+        }
+    }
+
+    let kontrak_rows: Vec<kontrak::KontrakRow> = kontrak_map.values().cloned().collect();
+    let berjalan_map = kontrak::nilai_berjalan_many(pool, &kontrak_rows).await?;
+
+    let mut out = HashMap::with_capacity(kontrak_map.len());
+    for (kid, k) in &kontrak_map {
+        let (nilai_berjalan, tgl_berjalan) = berjalan_map
+            .get(kid)
+            .copied()
+            .unwrap_or((k.nilai_kontrak, k.tgl_selesai));
+        out.insert(
+            *kid,
+            json!({
+                "id": k.id,
+                "spk": k.spk,
+                "kode_paket": k.kode_paket,
+                "nilai_kontrak": k.nilai_kontrak.map_or(Value::Null, number_like_php),
+                "nilai_kontrak_berjalan": nilai_berjalan.map_or(Value::Null, number_like_php),
+                "tgl_selesai": fmt_date(k.tgl_selesai),
+                "tgl_selesai_berjalan": fmt_date(tgl_berjalan),
+                "pekerjaan": k
+                    .id_pekerjaan
+                    .and_then(|id| utama_map.get(&id).cloned())
+                    .unwrap_or(Value::Null),
+                "pekerjaans": pivot_map.remove(kid).unwrap_or_default(),
+                "penyedia": k
+                    .id_penyedia
+                    .and_then(|id| penyedia_map.get(&id).cloned())
+                    .unwrap_or(Value::Null),
+            }),
+        );
+    }
+    Ok(out)
 }
 
 /// `KontrakAddendumResource` dengan relasi yang dimuat sesuai aksi.
@@ -526,49 +609,104 @@ async fn resource(
     inc: Include,
     actor: Option<&Actor>,
 ) -> Result<Value, ApiError> {
-    let mut out = kontrak::addendum_json(state, row, inc.items).await?;
-    let obj = out
-        .as_object_mut()
-        .ok_or_else(|| internal("resource addendum bukan objek"))?;
-    // can_* dihitung server dari status + role aktor. Tanpa aktor (mis. dari
-    // detail kontrak) nilai berbasis status dari addendum_json yang dipakai.
-    if let Some(a) = actor {
-        let editable = row.status == "draft" || row.status == "ditolak";
-        let pelaku = a.is_admin() || a.is_pengawas();
-        obj.insert("can_submit".into(), json!(editable && pelaku));
-        obj.insert("can_edit".into(), json!(editable && pelaku));
-        obj.insert(
-            "can_process".into(),
-            json!(a.is_admin() && row.status == "diajukan"),
+    Ok(resources(state, std::slice::from_ref(row), inc, actor)
+        .await?
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null))
+}
+
+/// `KontrakAddendumResource` satu halaman sekaligus: items, attachments,
+/// creator/approver, dan ringkasan kontrak dimuat batch `IN (...)` per
+/// halaman, bukan per addendum. Lampiran tidak lagi diambil dua kali
+/// (sebelumnya `addendum_json` dan `resource` sama-sama query media).
+/// Bentuk dan urutan respons sama seperti per baris sebelumnya.
+async fn resources(
+    state: &AppState,
+    rows: &[kontrak::AddendumRow],
+    inc: Include,
+    actor: Option<&Actor>,
+) -> Result<Vec<Value>, ApiError> {
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut items_map = if inc.items {
+        kontrak::addendum_items_many(&state.pool, &ids).await?
+    } else {
+        HashMap::new()
+    };
+    let mut atts_map = kontrak::attachments_many(state, &ids).await?;
+    let users_map = if inc.people {
+        let user_ids: Vec<i64> = rows
+            .iter()
+            .flat_map(|r| [r.created_by, r.approved_by])
+            .flatten()
+            .collect();
+        user_summaries(&state.pool, &user_ids).await?
+    } else {
+        HashMap::new()
+    };
+    let kontrak_map = if inc.kontrak {
+        let kontrak_ids: Vec<i64> = rows.iter().map(|r| r.kontrak_id).collect();
+        kontrak_summaries(&state.pool, &kontrak_ids).await?
+    } else {
+        HashMap::new()
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let items = if inc.items {
+            Some(items_map.remove(&row.id).unwrap_or_default())
+        } else {
+            None
+        };
+        let mut value = kontrak::addendum_json_with(
+            row,
+            items,
+            atts_map.remove(&row.id).unwrap_or_default(),
         );
-        obj.insert(
-            "can_approve".into(),
-            json!(a.is_admin() && row.status == "diproses"),
-        );
-        obj.insert(
-            "can_reject".into(),
-            json!(a.is_admin() && (row.status == "diajukan" || row.status == "diproses")),
-        );
-    }
-    obj.insert(
-        "attachments".into(),
-        Value::Array(kontrak::attachments(state, row.id).await?),
-    );
-    if inc.people {
-        obj.insert(
-            "creator".into(),
-            user_summary(&state.pool, row.created_by).await?,
-        );
-        obj.insert(
-            "approver".into(),
-            user_summary(&state.pool, row.approved_by).await?,
-        );
-    }
-    if inc.kontrak {
-        obj.insert(
-            "kontrak".into(),
-            kontrak_summary(&state.pool, row.kontrak_id).await?,
-        );
+        let obj = value
+            .as_object_mut()
+            .ok_or_else(|| internal("resource addendum bukan objek"))?;
+        // can_* dihitung server dari status + role aktor. Tanpa aktor (mis. dari
+        // detail kontrak) nilai berbasis status dari addendum_json yang dipakai.
+        if let Some(a) = actor {
+            let editable = row.status == "draft" || row.status == "ditolak";
+            let pelaku = a.is_admin() || a.is_pengawas();
+            obj.insert("can_submit".into(), json!(editable && pelaku));
+            obj.insert("can_edit".into(), json!(editable && pelaku));
+            obj.insert(
+                "can_process".into(),
+                json!(a.is_admin() && row.status == "diajukan"),
+            );
+            obj.insert(
+                "can_approve".into(),
+                json!(a.is_admin() && row.status == "diproses"),
+            );
+            obj.insert(
+                "can_reject".into(),
+                json!(a.is_admin() && (row.status == "diajukan" || row.status == "diproses")),
+            );
+        }
+        if inc.people {
+            obj.insert(
+                "creator".into(),
+                row.created_by
+                    .and_then(|id| users_map.get(&id).cloned())
+                    .unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "approver".into(),
+                row.approved_by
+                    .and_then(|id| users_map.get(&id).cloned())
+                    .unwrap_or(Value::Null),
+            );
+        }
+        if inc.kontrak {
+            obj.insert(
+                "kontrak".into(),
+                kontrak_map.get(&row.kontrak_id).cloned().unwrap_or(Value::Null),
+            );
+        }
+        out.push(value);
     }
     Ok(out)
 }
@@ -1598,23 +1736,21 @@ pub async fn all(
         .fetch_all(&state.pool)
         .await
         .map_err(internal)?;
-    let mut data = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let row = kontrak::map_addendum(r).map_err(internal)?;
-        data.push(
-            resource(
-                &state,
-                &row,
-                Include {
-                    items: true,
-                    people: true,
-                    kontrak: true,
-                },
-                Some(&a),
-            )
-            .await?,
-        );
-    }
+    let addendum_rows: Vec<kontrak::AddendumRow> = rows
+        .iter()
+        .map(|r| kontrak::map_addendum(r).map_err(internal))
+        .collect::<Result<_, _>>()?;
+    let data = resources(
+        &state,
+        &addendum_rows,
+        Include {
+            items: true,
+            people: true,
+            kontrak: true,
+        },
+        Some(&a),
+    )
+    .await?;
     let mut body = pagination::paginate_with_query(
         data,
         total as u64,
@@ -1935,23 +2071,21 @@ pub async fn index(
         .fetch_all(&state.pool)
         .await
         .map_err(internal)?;
-    let mut data = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let row = kontrak::map_addendum(r).map_err(internal)?;
-        data.push(
-            resource(
-                &state,
-                &row,
-                Include {
-                    items: true,
-                    people: true,
-                    kontrak: false,
-                },
-                Some(&a),
-            )
-            .await?,
-        );
-    }
+    let addendum_rows: Vec<kontrak::AddendumRow> = rows
+        .iter()
+        .map(|r| kontrak::map_addendum(r).map_err(internal))
+        .collect::<Result<_, _>>()?;
+    let data = resources(
+        &state,
+        &addendum_rows,
+        Include {
+            items: true,
+            people: true,
+            kontrak: false,
+        },
+        Some(&a),
+    )
+    .await?;
     Ok(Json(json!({ "data": data })).into_response())
 }
 

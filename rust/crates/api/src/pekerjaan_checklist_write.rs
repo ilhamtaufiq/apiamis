@@ -20,8 +20,8 @@ use sqlx::{MySql, MySqlPool, QueryBuilder, Row};
 
 use crate::{
     checklist::{
-        checks_for, items_in_context, pekerjaan_page, require_full_access, user_name, CheckRow,
-        ItemRow, PekerjaanFilter,
+        checks_for, checks_for_many, items_in_context, pekerjaan_page, require_full_access,
+        user_name, user_names, CheckRow, ItemRow, PekerjaanFilter,
     },
     disclaimer::{dengan_footer_cetak, tulis_catatan},
     require_auth,
@@ -366,24 +366,22 @@ pub(crate) struct SelChecklist {
 }
 
 /// Sel untuk tiap item, teks sama persis dengan ekspor checklist yang sudah ada.
-async fn sel_checklist(
-    pool: &MySqlPool,
+/// Nama pengubah diambil dari map preload, bukan query per sel.
+fn sel_checklist(
     checks: &[CheckRow],
     columns: &[ItemRow],
-) -> Result<Vec<SelChecklist>, ApiError> {
+    names: &HashMap<u64, String>,
+) -> Vec<SelChecklist> {
     let mut hasil = Vec::with_capacity(columns.len());
     for item in columns {
         let data = checks.iter().find(|c| c.item_id == item.id);
         let (tercentang, teks) = match data {
             Some(d) if d.is_checked => {
                 let at = d.updated_at.clone().or_else(|| d.checked_at.clone());
-                let by = match d.checked_by {
-                    Some(uid) => user_name(pool, uid)
-                        .await
-                        .map_err(internal)?
-                        .unwrap_or_else(|| "-".into()),
-                    None => "-".into(),
-                };
+                let by = d
+                    .checked_by
+                    .and_then(|uid| names.get(&uid).cloned())
+                    .unwrap_or_else(|| "-".into());
                 let teks = match at {
                     Some(at) => {
                         let suffix = if by != "-" {
@@ -401,27 +399,24 @@ async fn sel_checklist(
         };
         hasil.push(SelChecklist { tercentang, teks });
     }
-    Ok(hasil)
+    hasil
 }
 
 /// Tanggal dan pengubah pembaruan terakhir dari semua baris checklist satu pekerjaan.
-async fn pembaruan_terakhir(
-    pool: &MySqlPool,
+fn pembaruan_terakhir(
     checks: &[CheckRow],
-) -> Result<(String, String), ApiError> {
+    names: &HashMap<u64, String>,
+) -> (String, String) {
     let latest = checks
         .iter()
         .max_by_key(|c| c.updated_at.clone().or_else(|| c.checked_at.clone()));
     let at = latest.and_then(|c| c.updated_at.clone().or_else(|| c.checked_at.clone()));
     let tanggal = at.as_deref().map(fmt_dt).unwrap_or_else(|| "-".into());
-    let diubah = match latest.and_then(|c| c.checked_by) {
-        Some(uid) => user_name(pool, uid)
-            .await
-            .map_err(internal)?
-            .unwrap_or_else(|| "-".into()),
-        None => "-".into(),
-    };
-    Ok((tanggal, diubah))
+    let diubah = latest
+        .and_then(|c| c.checked_by)
+        .and_then(|uid| names.get(&uid).cloned())
+        .unwrap_or_else(|| "-".into());
+    (tanggal, diubah)
 }
 
 /// Susun tabel checklist dengan filter sama dengan daftar (`tahun`, `kegiatan_id`, `search`).
@@ -443,20 +438,32 @@ pub(crate) async fn checklist_table(
     headings.push("Tanggal Update Terakhir".into());
     headings.push("Diubah Oleh".into());
 
+    // Preload checks dan nama pengubah untuk semua baris ekspor sekaligus
+    // (query IN per chunk), bukan per baris dan per sel.
+    let baris_ids: Vec<u64> = baris.iter().map(|p| p.id).collect();
+    let checks_map = checks_for_many(pool, &baris_ids)
+        .await
+        .map_err(internal)?;
+    let user_ids: Vec<u64> = checks_map
+        .values()
+        .flat_map(|list| list.iter().filter_map(|c| c.checked_by))
+        .collect();
+    let names = user_names(pool, &user_ids).await.map_err(internal)?;
+
     let mut rows = Vec::with_capacity(baris.len());
     for (i, p) in baris.iter().enumerate() {
-        let checks = checks_for(pool, p.id).await.map_err(internal)?;
+        let checks: &[CheckRow] = checks_map.get(&p.id).map(Vec::as_slice).unwrap_or(&[]);
         let mut row = vec![
             (i + 1).to_string(),
             p.nama_paket.clone(),
             p.kegiatan.clone(),
         ];
 
-        for sel in sel_checklist(pool, &checks, &columns).await? {
+        for sel in sel_checklist(checks, &columns, &names) {
             row.push(sel.teks);
         }
 
-        let (tanggal, diubah) = pembaruan_terakhir(pool, &checks).await?;
+        let (tanggal, diubah) = pembaruan_terakhir(checks, &names);
         row.push(tanggal);
         row.push(diubah);
         rows.push(row);
@@ -817,11 +824,23 @@ pub(crate) async fn tabel_gabungan(
     qb.push(" ORDER BY p.id");
     let rows = qb.build().fetch_all(pool).await.map_err(internal)?;
 
+    // Preload checks dan nama pengubah semua baris sekaligus (query IN).
+    let all_ids: Vec<u64> = rows
+        .iter()
+        .map(|r| r.try_get::<u64, _>("id").map_err(internal))
+        .collect::<Result<_, _>>()?;
+    let checks_map = checks_for_many(pool, &all_ids).await.map_err(internal)?;
+    let user_ids: Vec<u64> = checks_map
+        .values()
+        .flat_map(|list| list.iter().filter_map(|c| c.checked_by))
+        .collect();
+    let names = user_names(pool, &user_ids).await.map_err(internal)?;
+
     let mut mentah = Vec::with_capacity(rows.len());
     for r in &rows {
         let pid: u64 = r.try_get("id").map_err(internal)?;
-        let checks = checks_for(pool, pid).await.map_err(internal)?;
-        let (tanggal_update, diubah_oleh) = pembaruan_terakhir(pool, &checks).await?;
+        let checks: &[CheckRow] = checks_map.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+        let (tanggal_update, diubah_oleh) = pembaruan_terakhir(checks, &names);
         mentah.push(BarisGabunganMentah {
             nama_paket: r
                 .try_get::<Option<String>, _>("nama_paket")
@@ -841,8 +860,8 @@ pub(crate) async fn tabel_gabungan(
             sub_bidang: r
                 .try_get::<Option<String>, _>("sub_bidang")
                 .map_err(internal)?,
-            checklist: sel_checklist(pool, &checks, &item_checklist).await?,
-            post: sel_checklist(pool, &checks, &item_post).await?,
+            checklist: sel_checklist(checks, &item_checklist, &names),
+            post: sel_checklist(checks, &item_post, &names),
             tanggal_update,
             diubah_oleh,
         });

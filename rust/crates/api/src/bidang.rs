@@ -15,7 +15,7 @@
 //! `bidang_user` (migrasi `0022_bidang`), dan user tanpa penugasan ditolak 403 di
 //! endpoint plus. Penugasan diatur admin lewat `PUT /api/users/{id}/bidangs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     extract::{Path, State},
@@ -223,6 +223,53 @@ pub async fn bidangs_of_user(
     .fetch_all(pool)
     .await?;
     bidang_rows_to_info(&rows)
+}
+
+/// Bidang efektif banyak user sekaligus untuk daftar user: bidang aktif
+/// dimuat sekali bila ada admin, penugasan non-admin satu query
+/// `user_id IN (...)`. Hasil per user sama seperti `bidangs_of_user`.
+pub async fn bidangs_of_users(
+    pool: &MySqlPool,
+    users: &[(u64, Vec<(u64, String)>)],
+) -> Result<HashMap<u64, Vec<BidangInfo>>, sqlx::Error> {
+    let mut out: HashMap<u64, Vec<BidangInfo>> =
+        users.iter().map(|(id, _)| (*id, Vec::new())).collect();
+    if users.iter().any(|(_, roles)| is_admin_roles(roles)) {
+        let semua = semua_bidang(pool).await?;
+        for (id, roles) in users {
+            if is_admin_roles(roles) {
+                out.insert(*id, semua.clone());
+            }
+        }
+    }
+    let non_admin: Vec<u64> = users
+        .iter()
+        .filter(|(_, roles)| !is_admin_roles(roles))
+        .map(|(id, _)| *id)
+        .collect();
+    for chunk in non_admin.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(bu.user_id AS UNSIGNED) AS user_id, b.id, b.kode, b.nama FROM bidang b \
+             INNER JOIN bidang_user bu ON bu.bidang_id = b.id \
+             WHERE bu.user_id IN ({}) AND b.is_active = 1 ORDER BY bu.user_id, b.urutan, b.id",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await? {
+            let user_id: u64 = r.try_get("user_id")?;
+            if let Some(list) = out.get_mut(&user_id) {
+                list.push(BidangInfo {
+                    id: u64::from(r.try_get::<u8, _>("id")?),
+                    kode: r.try_get("kode")?,
+                    nama: r.try_get("nama")?,
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Muat hak bidang user dari roles + pivot `bidang_user`.

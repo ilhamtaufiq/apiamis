@@ -453,7 +453,7 @@ pub(crate) async fn registers_for(pool: &MySqlPool, kontrak_id: u64) -> Result<V
 
 /// Register dokumen banyak kontrak sekaligus (satu query), dikelompokkan per kontrak,
 /// urut id register di dalam kelompoknya.
-async fn registers_for_many(
+pub(crate) async fn registers_for_many(
     pool: &MySqlPool,
     kontrak_ids: &[u64],
 ) -> Result<HashMap<u64, Value>, sqlx::Error> {

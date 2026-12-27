@@ -1,5 +1,13 @@
 //! `GET /api/search?q=&tahun=` (`SearchController::index`): pencarian global.
 //!
+//! Parameter opsional `types=` (mis. `types=pekerjaan` atau
+//! `types=pekerjaan,kontrak`, juga `types[]=...`) membatasi sumber yang
+//! dicari supaya pemanggil yang hanya butuh satu tipe (mis. Alt+A yang
+//! hanya menampilkan paket pekerjaan) tidak membayar query delapan sumber
+//! lain. Tanpa parameter itu perilaku sama persis seperti sebelumnya:
+//! kesembilan sumber dicari. Nama tipe tidak peka huruf besar/kecil;
+//! `foto` adalah alias `dokumentasi`, `penerima` alias `penerima manfaat`.
+//!
 //! Urutan dan bentuk hasil mengikuti Laravel: sembilan sumber (Pekerjaan, Kontrak, Penyedia,
 //! Kegiatan, Desa, Dokumentasi, Penerima Manfaat, Output, Progress), lalu di-sort stabil
 //! berdasarkan `type`. Yang ditiru:
@@ -109,6 +117,55 @@ impl Ctx<'_> {
     }
 }
 
+/// Filter sumber dari parameter `types=`. `None` = parameter tidak dikirim
+/// atau kosong, artinya semua sumber dicari (perilaku lama). `Some(set)` =
+/// hanya tipe di set yang dicari; nama yang tidak dikenal diabaikan, jadi
+/// `types=tidakdikenal` menghasilkan data kosong tanpa query sumber mana pun.
+struct Types(Option<std::collections::HashSet<&'static str>>);
+
+impl Types {
+    fn allows(&self, type_name: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|set| set.contains(type_name))
+    }
+}
+
+fn parse_types(p: &php::Params) -> Types {
+    let mut raw: Vec<String> = Vec::new();
+    if let Some(v) = p.get("types") {
+        raw.extend(v.split(',').map(str::to_string));
+    }
+    raw.extend(p.array("types"));
+    let names: Vec<String> = raw
+        .iter()
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Types(None);
+    }
+    let mut set = std::collections::HashSet::new();
+    for name in &names {
+        let canonical = match name.as_str() {
+            "pekerjaan" => Some("Pekerjaan"),
+            "kontrak" => Some("Kontrak"),
+            "penyedia" => Some("Penyedia"),
+            "kegiatan" => Some("Kegiatan"),
+            "desa" => Some("Desa"),
+            "dokumentasi" | "foto" => Some("Dokumentasi"),
+            "penerima" | "penerima manfaat" | "penerima_manfaat" => Some("Penerima Manfaat"),
+            "output" => Some("Output"),
+            "progress" | "progres" => Some("Progress"),
+            _ => None,
+        };
+        if let Some(c) = canonical {
+            set.insert(c);
+        }
+    }
+    Types(Some(set))
+}
+
 /// `GET /api/search`.
 pub async fn index(
     State(state): State<AppState>,
@@ -142,16 +199,35 @@ pub async fn index(
         tahun,
     };
 
+    let types = parse_types(&p);
     let mut results: Vec<(&'static str, Value)> = Vec::new();
-    results.extend(search_pekerjaan(&ctx).await.map_err(internal)?);
-    results.extend(search_kontrak(&ctx).await.map_err(internal)?);
-    results.extend(search_penyedia(&ctx).await.map_err(internal)?);
-    results.extend(search_kegiatan(&ctx).await.map_err(internal)?);
-    results.extend(search_desa(&ctx).await.map_err(internal)?);
-    results.extend(search_foto(&ctx).await.map_err(internal)?);
-    results.extend(search_penerima(&ctx).await?);
-    results.extend(search_output(&ctx).await.map_err(internal)?);
-    results.extend(search_progress(&ctx).await.map_err(internal)?);
+    if types.allows("Pekerjaan") {
+        results.extend(search_pekerjaan(&ctx).await.map_err(internal)?);
+    }
+    if types.allows("Kontrak") {
+        results.extend(search_kontrak(&ctx).await.map_err(internal)?);
+    }
+    if types.allows("Penyedia") {
+        results.extend(search_penyedia(&ctx).await.map_err(internal)?);
+    }
+    if types.allows("Kegiatan") {
+        results.extend(search_kegiatan(&ctx).await.map_err(internal)?);
+    }
+    if types.allows("Desa") {
+        results.extend(search_desa(&ctx).await.map_err(internal)?);
+    }
+    if types.allows("Dokumentasi") {
+        results.extend(search_foto(&ctx).await.map_err(internal)?);
+    }
+    if types.allows("Penerima Manfaat") {
+        results.extend(search_penerima(&ctx).await?);
+    }
+    if types.allows("Output") {
+        results.extend(search_output(&ctx).await.map_err(internal)?);
+    }
+    if types.allows("Progress") {
+        results.extend(search_progress(&ctx).await.map_err(internal)?);
+    }
 
     // `sortBy('type')` pada Collection: stabil, urut byte string.
     results.sort_by(|a, b| a.0.cmp(b.0));
@@ -465,15 +541,22 @@ async fn search_foto(ctx: &Ctx<'_>) -> Result<Vec<(&'static str, Value)>, sqlx::
         r.sql
     );
 
+    let foto_rows = rows(ctx.pool, &sql, &binds).await?;
+    // URL media pertama semua hasil sekaligus (satu query IN), bukan per foto.
+    let foto_ids: Vec<u64> = foto_rows
+        .iter()
+        .map(|row| row.try_get::<i64, _>("id").map(|id| id as u64))
+        .collect::<Result<_, _>>()?;
+    let mut urls = media::first_urls_map(ctx.pool, ctx.app_url, FOTO_MODEL, &foto_ids, FOTO_COLLECTION)
+        .await?;
     let mut out = Vec::new();
-    for row in rows(ctx.pool, &sql, &binds).await? {
+    for row in &foto_rows {
         let id: i64 = row.try_get("id")?;
         let keterangan: Option<String> = row.try_get("keterangan")?;
         let pekerjaan_id: Option<i64> = row.try_get("pekerjaan_id")?;
         let nama_paket: Option<String> = row.try_get("nama_paket")?;
         let tahun_row: Option<String> = row.try_get("tahun")?;
-        let (image_url, _thumb) =
-            media::first_urls(ctx.pool, ctx.app_url, FOTO_MODEL, id as u64, FOTO_COLLECTION).await?;
+        let (image_url, _thumb) = urls.remove(&(id as u64)).unwrap_or_default();
         let image_url = storage_guard::sign_storage_url(&image_url);
         out.push((
             "Dokumentasi",
@@ -658,6 +741,49 @@ mod tests {
     fn escape_bool_replaces_operators_with_space() {
         assert_eq!(escape_bool("a+b-c(d)\"e\"@f*"), "a b c d  e  f ");
         assert_eq!(escape_bool("plain words"), "plain words");
+    }
+
+    #[test]
+    fn types_absent_or_empty_allows_all_sources() {
+        for raw in [None, Some("q=x"), Some("q=x&types="), Some("q=x&types=,")] {
+            let t = parse_types(&php::Params::parse(raw));
+            assert!(t.allows("Pekerjaan"));
+            assert!(t.allows("Kontrak"));
+            assert!(t.allows("Dokumentasi"));
+        }
+    }
+
+    #[test]
+    fn types_pekerjaan_only_allows_pekerjaan() {
+        let t = parse_types(&php::Params::parse(Some("q=x&types=pekerjaan")));
+        assert!(t.allows("Pekerjaan"));
+        assert!(!t.allows("Kontrak"));
+        assert!(!t.allows("Penyedia"));
+        assert!(!t.allows("Progress"));
+    }
+
+    #[test]
+    fn types_list_alias_and_case() {
+        let t = parse_types(&php::Params::parse(Some(
+            "q=x&types=Pekerjaan,%20foto,penerima",
+        )));
+        assert!(t.allows("Pekerjaan"));
+        assert!(t.allows("Dokumentasi"));
+        assert!(t.allows("Penerima Manfaat"));
+        assert!(!t.allows("Desa"));
+        let t = parse_types(&php::Params::parse(Some(
+            "q=x&types[]=kontrak&types[]=output",
+        )));
+        assert!(t.allows("Kontrak"));
+        assert!(t.allows("Output"));
+        assert!(!t.allows("Pekerjaan"));
+    }
+
+    #[test]
+    fn types_unknown_allows_nothing() {
+        let t = parse_types(&php::Params::parse(Some("q=x&types=tidakdikenal")));
+        assert!(!t.allows("Pekerjaan"));
+        assert!(!t.allows("Kontrak"));
     }
 
     #[test]
