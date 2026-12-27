@@ -135,20 +135,20 @@ pub async fn build(
     };
     out.insert("usulan_penyedia".into(), usulan_penyedia);
 
-    let mut fotos = Vec::new();
-    for f in foto::rows_for_pekerjaan(pool, row.id as i64).await? {
-        fotos.push(foto::nested_resource(pool, &state.app_url, &f).await?);
-    }
+    let foto_rows = foto::rows_for_pekerjaan(pool, row.id as i64).await?;
+    let fotos = foto::nested_resources(pool, &state.app_url, &foto_rows).await?;
     out.insert("foto".into(), Value::Array(fotos));
 
-    let mut berkas_list = Vec::new();
-    for b in berkas::rows_for_pekerjaan(pool, row.id as i64).await? {
-        // Mirror berkas kontrak: baris yang pekerjaan primernya pekerjaan
-        // anggota lain ditandai `mirror=true`, pekerjaan sumber tetap terbaca
-        // dari `pekerjaan_id` pada resource.
-        let mirror = b.pekerjaan_id != row.id as i64;
-        berkas_list.push(berkas::nested_resource(pool, &state.app_url, &b, mirror).await?);
-    }
+    let berkas_rows = berkas::rows_for_pekerjaan(pool, row.id as i64).await?;
+    // Mirror berkas kontrak: baris yang pekerjaan primernya pekerjaan
+    // anggota lain ditandai `mirror=true`, pekerjaan sumber tetap terbaca
+    // dari `pekerjaan_id` pada resource.
+    let mirrors: Vec<bool> = berkas_rows
+        .iter()
+        .map(|b| b.pekerjaan_id != row.id as i64)
+        .collect();
+    let berkas_list =
+        berkas::nested_resources(pool, &state.app_url, &berkas_rows, &mirrors).await?;
     out.insert("berkas".into(), Value::Array(berkas_list));
 
     out.insert(

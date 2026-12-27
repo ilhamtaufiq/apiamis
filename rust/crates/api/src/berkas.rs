@@ -304,6 +304,79 @@ pub(crate) fn attributes(row: &BerkasRow) -> Map<String, Value> {
     m
 }
 
+/// Preload `id -> {id, nama_paket}` pekerjaan untuk sekumpulan berkas,
+/// satu query per chunk 1.000 id. Id yang tidak ditemukan tidak ada di map.
+async fn pekerjaan_map(
+    pool: &MySqlPool,
+    rows: &[BerkasRow],
+) -> Result<HashMap<i64, Value>, ApiError> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|r| r.pekerjaan_id)
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(1000) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, nama_paket FROM tbl_pekerjaan WHERE id IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        for r in q.fetch_all(pool).await.map_err(internal)? {
+            let id: i64 = r.try_get("id").map_err(internal)?;
+            out.insert(
+                id,
+                json!({
+                    "id": id,
+                    "nama_paket": r.try_get::<Option<String>, _>("nama_paket").map_err(internal)?,
+                }),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Preload `id -> {id, name, email}` uploader untuk sekumpulan berkas,
+/// satu query per chunk 1.000 id. Id yang tidak ditemukan tidak ada di map.
+async fn uploader_map(
+    pool: &MySqlPool,
+    rows: &[BerkasRow],
+) -> Result<HashMap<i64, Value>, ApiError> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.uploaded_by)
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(1000) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, name, email FROM users WHERE id IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        for r in q.fetch_all(pool).await.map_err(internal)? {
+            let id: i64 = r.try_get("id").map_err(internal)?;
+            out.insert(
+                id,
+                json!({
+                    "id": id,
+                    "name": r.try_get::<Option<String>, _>("name").map_err(internal)?,
+                    "email": r.try_get::<Option<String>, _>("email").map_err(internal)?,
+                }),
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// `BerkasResource`. `uploader` hanya ada bila relasi dimuat (daftar dan store, bukan show dan update).
 /// Field aditif mirror satu sumber: `kontrak_id`, `dari_kontrak`, `mirror` (kontekstual,
 /// di sini selalu `false`), dan `sumber`. Field lama utuh.
@@ -325,83 +398,106 @@ pub(crate) async fn resource_mirror(
     with_uploader: bool,
     mirror: bool,
 ) -> Result<Value, ApiError> {
+    Ok(resources_mirror(
+        pool,
+        app_url,
+        std::slice::from_ref(row),
+        with_uploader,
+        true,
+        &[mirror],
+    )
+    .await?
+    .pop()
+    .unwrap_or(Value::Null))
+}
+
+/// `BerkasResource` untuk daftar berkas: media pertama, pekerjaan, dan
+/// uploader di-preload batch (`IN (...)`), bukan tiga query per berkas.
+/// `mirrors` sejajar dengan `rows`. Bila `with_pekerjaan` false, field
+/// `pekerjaan` tidak dimuat sama sekali (relasi nested pada detail) dan
+/// query pekerjaannya tidak dijalankan. Bentuk, urutan item, dan nilai
+/// null sama dengan `resource_mirror` per baris.
+pub(crate) async fn resources_mirror(
+    pool: &MySqlPool,
+    app_url: &str,
+    rows: &[BerkasRow],
+    with_uploader: bool,
+    with_pekerjaan: bool,
+    mirrors: &[bool],
+) -> Result<Vec<Value>, ApiError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let base = app_url.trim_end_matches('/');
-    let media = media::first_media(pool, MODEL, row.id as u64, COLLECTION)
+    let berkas_ids: Vec<u64> = rows.iter().map(|r| r.id as u64).collect();
+    let media_map = media::first_media_map(pool, MODEL, &berkas_ids, COLLECTION)
         .await
         .map_err(internal)?;
-    // `getFirstMediaUrl` mengembalikan string kosong bila tidak ada media.
-    let berkas_url = media
-        .as_ref()
-        .map(|m| format!("{base}/storage/{}/{}", m.id, m.file_name))
-        .unwrap_or_default();
+    let pekerjaan = if with_pekerjaan {
+        pekerjaan_map(pool, rows).await?
+    } else {
+        HashMap::new()
+    };
+    let uploader = if with_uploader {
+        uploader_map(pool, rows).await?
+    } else {
+        HashMap::new()
+    };
 
-    let pekerjaan =
-        sqlx::query("SELECT CAST(id AS SIGNED) AS id, nama_paket FROM tbl_pekerjaan WHERE id = ?")
-            .bind(row.pekerjaan_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(internal)?
-            .map(|r| -> Result<Value, sqlx::Error> {
-                Ok(json!({
-                    "id": r.try_get::<i64, _>("id")?,
-                    "nama_paket": r.try_get::<Option<String>, _>("nama_paket")?,
-                }))
-            })
-            .transpose()
-            .map_err(internal)?
-            .unwrap_or(Value::Null);
+    let mut data = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let media = media_map.get(&(row.id as u64));
+        // `getFirstMediaUrl` mengembalikan string kosong bila tidak ada media.
+        let berkas_url = media
+            .map(|m| format!("{base}/storage/{}/{}", m.id, m.file_name))
+            .unwrap_or_default();
 
-    let mut out = Map::new();
-    out.insert("id".into(), json!(row.id));
-    out.insert("jenis_dokumen".into(), json!(row.jenis_dokumen));
-    out.insert("pekerjaan_id".into(), json!(row.pekerjaan_id));
-    out.insert("kontrak_id".into(), json!(row.kontrak_id));
-    out.insert("dari_kontrak".into(), json!(dari_kontrak(row.kontrak_id)));
-    out.insert("mirror".into(), json!(mirror));
-    out.insert("sumber".into(), json!(sumber(row.kontrak_id)));
-    out.insert("uploaded_by".into(), json!(row.uploaded_by));
-    out.insert("berkas_url".into(), json!(berkas_url));
-    out.insert(
-        "file_name".into(),
-        json!(media.as_ref().map(|m| m.file_name.clone())),
-    );
-    out.insert(
-        "original_name".into(),
-        json!(media.as_ref().map(|m| m.name.clone())),
-    );
-    out.insert(
-        "mime_type".into(),
-        json!(media.as_ref().map(|m| m.mime_type.clone())),
-    );
-    out.insert("size".into(), json!(media.as_ref().map(|m| m.size)));
-    out.insert("media_id".into(), json!(media.as_ref().map(|m| m.id)));
-    out.insert("pekerjaan".into(), pekerjaan);
-    if with_uploader {
-        let uploader = match row.uploaded_by {
-            Some(u) => {
-                sqlx::query("SELECT CAST(id AS SIGNED) AS id, name, email FROM users WHERE id = ?")
-                    .bind(u)
-                    .fetch_optional(pool)
-                    .await
-                    .map_err(internal)?
-                    .map(|r| -> Result<Value, sqlx::Error> {
-                        Ok(json!({
-                            "id": r.try_get::<i64, _>("id")?,
-                            "name": r.try_get::<Option<String>, _>("name")?,
-                            "email": r.try_get::<Option<String>, _>("email")?,
-                        }))
-                    })
-                    .transpose()
-                    .map_err(internal)?
-                    .unwrap_or(Value::Null)
-            }
-            None => Value::Null,
-        };
-        out.insert("uploader".into(), uploader);
+        let mut out = Map::new();
+        out.insert("id".into(), json!(row.id));
+        out.insert("jenis_dokumen".into(), json!(row.jenis_dokumen));
+        out.insert("pekerjaan_id".into(), json!(row.pekerjaan_id));
+        out.insert("kontrak_id".into(), json!(row.kontrak_id));
+        out.insert("dari_kontrak".into(), json!(dari_kontrak(row.kontrak_id)));
+        out.insert(
+            "mirror".into(),
+            json!(mirrors.get(i).copied().unwrap_or(false)),
+        );
+        out.insert("sumber".into(), json!(sumber(row.kontrak_id)));
+        out.insert("uploaded_by".into(), json!(row.uploaded_by));
+        out.insert("berkas_url".into(), json!(berkas_url));
+        out.insert(
+            "file_name".into(),
+            json!(media.map(|m| m.file_name.clone())),
+        );
+        out.insert("original_name".into(), json!(media.map(|m| m.name.clone())));
+        out.insert(
+            "mime_type".into(),
+            json!(media.map(|m| m.mime_type.clone())),
+        );
+        out.insert("size".into(), json!(media.map(|m| m.size)));
+        out.insert("media_id".into(), json!(media.map(|m| m.id)));
+        if with_pekerjaan {
+            out.insert(
+                "pekerjaan".into(),
+                pekerjaan
+                    .get(&row.pekerjaan_id)
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
+        if with_uploader {
+            out.insert(
+                "uploader".into(),
+                row.uploaded_by
+                    .and_then(|id| uploader.get(&id).cloned())
+                    .unwrap_or(Value::Null),
+            );
+        }
+        out.insert("created_at".into(), iso8601_utc(row.created_at));
+        out.insert("updated_at".into(), iso8601_utc(row.updated_at));
+        data.push(Value::Object(out));
     }
-    out.insert("created_at".into(), iso8601_utc(row.created_at));
-    out.insert("updated_at".into(), iso8601_utc(row.updated_at));
-    Ok(Value::Object(out))
+    Ok(data)
 }
 
 /// `(int)` PHP untuk string: awalan angka, selain itu 0.
@@ -714,19 +810,17 @@ pub(crate) async fn rows_for_pekerjaan(
         .map_err(internal)
 }
 
-/// `BerkasResource` dengan `uploader`, tanpa `pekerjaan` (sama dengan relasi yang dimuat pada detail).
-/// `mirror` menandai baris mirror kontrak untuk pekerjaan yang sedang dibuka.
-pub(crate) async fn nested_resource(
+/// `BerkasResource` dengan `uploader`, tanpa `pekerjaan` (sama dengan relasi yang dimuat pada detail),
+/// untuk sekumpulan berkas sekaligus. `mirrors` sejajar dengan `rows` dan
+/// menandai baris mirror kontrak untuk pekerjaan yang sedang dibuka.
+/// Query pekerjaan tidak dijalankan karena hasilnya memang tidak dikirim.
+pub(crate) async fn nested_resources(
     pool: &MySqlPool,
     app_url: &str,
-    row: &BerkasRow,
-    mirror: bool,
-) -> Result<Value, ApiError> {
-    let mut v = resource_mirror(pool, app_url, row, true, mirror).await?;
-    if let Some(o) = v.as_object_mut() {
-        o.remove("pekerjaan");
-    }
-    Ok(v)
+    rows: &[BerkasRow],
+    mirrors: &[bool],
+) -> Result<Vec<Value>, ApiError> {
+    resources_mirror(pool, app_url, rows, true, false, mirrors).await
 }
 
 /// Berkas terlihat untuk pengawas: milik sendiri, atau berjudul bersama yang aktif (sama dengan daftar).
@@ -906,13 +1000,13 @@ pub async fn index(
         .map(map_row)
         .collect::<Result<Vec<_>, _>>()
         .map_err(internal)?;
-    let mut data = Vec::with_capacity(rows.len());
-    for row in &rows {
-        // Daftar kontrak adalah rumahnya (`mirror=false`); mirror hanya
-        // kontekstual pada daftar satu pekerjaan.
-        let mirror = kontrak_id.is_none() && is_mirror(row.pekerjaan_id, pekerjaan_id);
-        data.push(resource_mirror(&state.pool, &state.app_url, row, true, mirror).await?);
-    }
+    // Daftar kontrak adalah rumahnya (`mirror=false`); mirror hanya
+    // kontekstual pada daftar satu pekerjaan.
+    let mirrors: Vec<bool> = rows
+        .iter()
+        .map(|row| kontrak_id.is_none() && is_mirror(row.pekerjaan_id, pekerjaan_id))
+        .collect();
+    let data = resources_mirror(&state.pool, &state.app_url, &rows, true, true, &mirrors).await?;
     // Total ukuran berkas (field aditif `meta.total_size`): jumlah ukuran
     // media pertama tiap berkas dalam lingkup yang diminta, tanpa
     // dipengaruhi pencarian dan pagination. Untuk satu pekerjaan hanya
