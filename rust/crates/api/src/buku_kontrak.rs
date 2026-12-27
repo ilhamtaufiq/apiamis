@@ -263,11 +263,14 @@ struct BerkasKelengkapan {
 }
 
 /// Kelengkapan satu kontrak: jumlah berkas per kategori (urutan
-/// `KATEGORI_KELENGKAPAN`) dan buku kontrak shared-nya bila ada
+/// `KATEGORI_KELENGKAPAN`), tanggal tiap berkas sumber berkategori
+/// (indeks kategori, tanggal) untuk deteksi berkas yang lebih baru
+/// dari buku kontrak, dan buku kontrak shared-nya bila ada
 /// (id berkas, tanggal, ukuran byte).
 #[derive(Default)]
 struct KelengkapanKontrak {
     jumlah: [i64; 9],
+    tanggal_sumber: Vec<(usize, Option<DateTime<Utc>>)>,
     buku_kontrak: Option<(i64, Option<DateTime<Utc>>, Option<i64>)>,
 }
 
@@ -303,19 +306,83 @@ impl KelengkapanKontrak {
         })
     }
 
+    /// Ringkasan berkas sumber berkategori yang tanggalnya lebih baru
+    /// dari buku kontrak shared: jumlah per kategori (urutan
+    /// `KATEGORI_KELENGKAPAN`), jumlah totalnya, dan berkas pemicu
+    /// terbaru (indeks kategori, tanggal). Tanpa buku kontrak, buku
+    /// tanpa tanggal, atau tidak ada berkas sumber yang lebih baru
+    /// berarti semuanya kosong. Perbandingan dilakukan terhadap
+    /// tanggal buku final, jadi urutan baris berkas/buku tidak
+    /// berpengaruh.
+    fn ringkasan_lebih_baru(&self) -> ([i64; 9], i64, Option<(usize, DateTime<Utc>)>) {
+        let mut per_kategori = [0i64; 9];
+        let mut total = 0i64;
+        let mut terbaru: Option<(usize, DateTime<Utc>)> = None;
+        let Some((_, Some(tanggal_buku), _)) = &self.buku_kontrak else {
+            return (per_kategori, total, terbaru);
+        };
+        for (indeks, tanggal) in &self.tanggal_sumber {
+            let Some(tanggal) = tanggal else { continue };
+            if tanggal > tanggal_buku {
+                per_kategori[*indeks] += 1;
+                total += 1;
+                if terbaru.is_none_or(|(_, t)| *tanggal > t) {
+                    terbaru = Some((*indeks, *tanggal));
+                }
+            }
+        }
+        (per_kategori, total, terbaru)
+    }
+
+    /// Buku kontrak sudah ada tetapi ada berkas sumber berkategori
+    /// yang lebih baru darinya, jadi isinya ketinggalan dan perlu
+    /// di-generate ulang.
+    fn perlu_generate_ulang(&self) -> bool {
+        self.ringkasan_lebih_baru().1 > 0
+    }
+
     fn buku_kontrak_json(&self) -> Value {
+        let (per_kategori, jumlah_lebih_baru, terbaru) = self.ringkasan_lebih_baru();
+        let kategori_lebih_baru: Vec<Value> = KATEGORI_KELENGKAPAN
+            .iter()
+            .zip(per_kategori)
+            .filter(|(_, jumlah)| *jumlah > 0)
+            .map(|(k, jumlah)| {
+                json!({
+                    "kunci": k.kunci,
+                    "label": k.label,
+                    "jumlah": jumlah,
+                })
+            })
+            .collect();
+        let berkas_terbaru = match terbaru {
+            Some((indeks, tanggal)) => json!({
+                "kunci": KATEGORI_KELENGKAPAN[indeks].kunci,
+                "label": KATEGORI_KELENGKAPAN[indeks].label,
+                "tanggal": iso8601_utc(Some(tanggal)),
+            }),
+            None => Value::Null,
+        };
         match &self.buku_kontrak {
             Some((berkas_id, tanggal, ukuran_byte)) => json!({
                 "ada": true,
                 "berkas_id": berkas_id,
                 "tanggal": iso8601_utc(*tanggal),
                 "ukuran_byte": ukuran_byte,
+                "perlu_generate_ulang": jumlah_lebih_baru > 0,
+                "jumlah_berkas_lebih_baru": jumlah_lebih_baru,
+                "kategori_lebih_baru": kategori_lebih_baru,
+                "berkas_lebih_baru_terbaru": berkas_terbaru,
             }),
             None => json!({
                 "ada": false,
                 "berkas_id": null,
                 "tanggal": null,
                 "ukuran_byte": null,
+                "perlu_generate_ulang": false,
+                "jumlah_berkas_lebih_baru": 0,
+                "kategori_lebih_baru": [],
+                "berkas_lebih_baru_terbaru": null,
             }),
         }
     }
@@ -361,6 +428,7 @@ fn hitung_kelengkapan(
             berkas.file_name.as_deref(),
         ) {
             entri.jumlah[i] += 1;
+            entri.tanggal_sumber.push((i, berkas.tanggal));
         }
     }
     hasil
@@ -369,21 +437,25 @@ fn hitung_kelengkapan(
 /// Kontrak lolos filter kelengkapan: `hanya_spk` berarti kategori SPK
 /// kelengkapan ada berkasnya (aturan yang sama dengan badge, bukan
 /// hitungan longgar nama mengandung "spk"), `hanya_kumplit` berarti
-/// skor 9/9, `hanya_belum_buku` berarti belum ada buku kontrak shared.
-/// Kontrak tanpa berkas sama sekali skornya 0 dan belum ada buku
-/// kontraknya.
+/// skor 9/9, `hanya_belum_buku` berarti belum ada buku kontrak shared,
+/// `hanya_perlu_generate_ulang` berarti buku kontraknya ada tetapi
+/// ada berkas sumber berkategori yang lebih baru darinya. Kontrak
+/// tanpa berkas sama sekali skornya 0 dan belum ada buku kontraknya.
 fn lolos_filter_kelengkapan(
     kelengkapan: Option<&KelengkapanKontrak>,
     hanya_spk: bool,
     hanya_kumplit: bool,
     hanya_belum_buku: bool,
+    hanya_perlu_generate_ulang: bool,
 ) -> bool {
     let skor = kelengkapan.map_or(0, KelengkapanKontrak::skor);
     let jumlah_spk = kelengkapan.map_or(0, KelengkapanKontrak::jumlah_spk);
     let ada_buku = kelengkapan.is_some_and(|k| k.buku_kontrak.is_some());
+    let perlu_generate_ulang = kelengkapan.is_some_and(KelengkapanKontrak::perlu_generate_ulang);
     (!hanya_spk || jumlah_spk > 0)
         && (!hanya_kumplit || skor == KATEGORI_KELENGKAPAN.len() as i64)
         && (!hanya_belum_buku || !ada_buku)
+        && (!hanya_perlu_generate_ulang || perlu_generate_ulang)
 }
 
 /// Kelengkapan dan status buku kontrak untuk sekumpulan kontrak dalam
@@ -656,7 +728,7 @@ pub async fn konsolidasi(
     daftar_kontrak(state, headers, query, ModeDaftarKontrak::Konsolidasi).await
 }
 
-/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&hanya_kumplit=&hanya_belum_buku=&page=&per_page=`:
+/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&hanya_kumplit=&hanya_belum_buku=&hanya_perlu_generate_ulang=&page=&per_page=`:
 /// semua kontrak yang punya minimal satu pekerjaan anggota (utama
 /// `tbl_kontrak.id_pekerjaan` atau pivot `kontrak_pekerjaan`), termasuk
 /// kontrak satu pekerjaan, untuk picker/tabel buku kontrak berbasis
@@ -664,9 +736,12 @@ pub async fn konsolidasi(
 /// `jumlah_paket` jumlah anggota gabungan itu. Tiap item ditambah
 /// `kelengkapan` (skor dari 9 kategori susun otomatis beserta jumlah
 /// berkas per kategori) dan `buku_kontrak` (status buku kontrak shared
-/// kontrak itu). Filter `hanya_kumplit=1` hanya menampilkan skor 9/9 dan
-/// `hanya_belum_buku=1` hanya yang belum ada buku kontrak shared-nya;
-/// keduanya bergabung dengan pencarian dan ceklis SPK yang sudah ada.
+/// kontrak itu, termasuk `perlu_generate_ulang` bila ada berkas sumber
+/// berkategori yang tanggalnya lebih baru dari buku kontraknya).
+/// Filter `hanya_kumplit=1` hanya menampilkan skor 9/9,
+/// `hanya_belum_buku=1` hanya yang belum ada buku kontrak shared-nya,
+/// dan `hanya_perlu_generate_ulang=1` hanya yang perlu di-generate
+/// ulang; semuanya bergabung dengan pencarian dan ceklis SPK.
 pub async fn kontrak(
     state: State<AppState>,
     headers: HeaderMap,
@@ -696,12 +771,12 @@ pub async fn kontrak(
 /// dan `buku_kontrak` per item, dihitung server dari berkas shared
 /// kontrak dan semua pekerjaan anggotanya dengan aturan susun otomatis
 /// frontend yang sama persis (lihat `KATEGORI_KELENGKAPAN`), dedupe per
-/// id berkas. Filter `hanya_kumplit`/`hanya_belum_buku` disaring dari
-/// hitungan itu sebelum `limit` dan sebelum `meta.total`/`terpotong`,
-/// jadi kandidat yang lolos filter lain diambil dulu lalu kelengkapannya
-/// dihitung batch untuk semuanya; tanpa kedua filter itu kelengkapan
-/// hanya dihitung untuk halaman hasil. Daftar konsolidasi lama tidak
-/// berubah.
+/// id berkas. Filter `hanya_kumplit`/`hanya_belum_buku`/
+/// `hanya_perlu_generate_ulang` disaring dari hitungan itu sebelum
+/// `limit` dan sebelum `meta.total`/`terpotong`, jadi kandidat yang
+/// lolos filter lain diambil dulu lalu kelengkapannya dihitung batch
+/// untuk semuanya; tanpa filter itu kelengkapan hanya dihitung untuk
+/// halaman hasil. Daftar konsolidasi lama tidak berubah.
 async fn daftar_kontrak(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -727,11 +802,14 @@ async fn daftar_kontrak(
         && parse_filter_aktif(query.get("hanya_kumplit").map(String::as_str));
     let hanya_belum_buku = mode == ModeDaftarKontrak::Semua
         && parse_filter_aktif(query.get("hanya_belum_buku").map(String::as_str));
+    let hanya_perlu_generate_ulang = mode == ModeDaftarKontrak::Semua
+        && parse_filter_aktif(query.get("hanya_perlu_generate_ulang").map(String::as_str));
     // Filter SPK disaring eksak dari kategori kelengkapan, jadi sama
     // seperti filter kelengkapan lain ia butuh hitungan semua kandidat
     // sebelum paginasi/total. Klausa SQL di `kontrak_clauses` hanya
     // pra-saring longgar (superset kategori SPK).
-    let saring_kelengkapan = hanya_spk || hanya_kumplit || hanya_belum_buku;
+    let saring_kelengkapan =
+        hanya_spk || hanya_kumplit || hanya_belum_buku || hanya_perlu_generate_ulang;
 
     // Total sesudah filter kelengkapan baru diketahui setelah hitungan
     // batch-nya, jadi query total dilewati bila filter itu aktif.
@@ -800,6 +878,7 @@ async fn daftar_kontrak(
                 hanya_spk,
                 hanya_kumplit,
                 hanya_belum_buku,
+                hanya_perlu_generate_ulang,
             ));
         }
         let mut i = 0;
@@ -934,6 +1013,7 @@ async fn daftar_kontrak(
             "hanya_spk": hanya_spk,
             "hanya_kumplit": hanya_kumplit,
             "hanya_belum_buku": hanya_belum_buku,
+            "hanya_perlu_generate_ulang": hanya_perlu_generate_ulang,
             "terpotong": total > offset as i64 + data.len() as i64,
         },
     }))
@@ -1612,12 +1692,14 @@ mod tests {
             Some(&hasil[&1]),
             true,
             false,
+            false,
             false
         ));
         assert_eq!(hasil[&2].jumlah_spk(), 2);
         assert!(lolos_filter_kelengkapan(
             Some(&hasil[&2]),
             true,
+            false,
             false,
             false
         ));
@@ -1689,19 +1771,150 @@ mod tests {
 
         let kumplit = KelengkapanKontrak {
             jumlah: [1; 9],
+            tanggal_sumber: Vec::new(),
             buku_kontrak: None,
         };
-        assert!(lolos_filter_kelengkapan(Some(&kumplit), false, true, false));
-        assert!(lolos_filter_kelengkapan(Some(&kumplit), true, true, true));
+        assert!(lolos_filter_kelengkapan(
+            Some(&kumplit),
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(lolos_filter_kelengkapan(
+            Some(&kumplit),
+            true,
+            true,
+            true,
+            false
+        ));
         let kurang = KelengkapanKontrak {
             jumlah: [1, 1, 1, 1, 1, 1, 1, 1, 0],
+            tanggal_sumber: Vec::new(),
             buku_kontrak: Some((5, None, Some(10))),
         };
-        assert!(!lolos_filter_kelengkapan(Some(&kurang), false, true, false));
-        assert!(!lolos_filter_kelengkapan(Some(&kurang), false, false, true));
-        assert!(lolos_filter_kelengkapan(Some(&kurang), true, false, false));
-        assert!(!lolos_filter_kelengkapan(None, true, false, false));
-        assert!(lolos_filter_kelengkapan(None, false, false, true));
+        assert!(!lolos_filter_kelengkapan(
+            Some(&kurang),
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!lolos_filter_kelengkapan(
+            Some(&kurang),
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(lolos_filter_kelengkapan(
+            Some(&kurang),
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!lolos_filter_kelengkapan(None, true, false, false, false));
+        assert!(lolos_filter_kelengkapan(None, false, false, true, false));
+        // Tanpa berkas sumber yang lebih baru, filter perlu generate
+        // ulang tidak meloloskan siapa pun.
+        assert!(!lolos_filter_kelengkapan(
+            Some(&kurang),
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!lolos_filter_kelengkapan(None, false, false, false, true));
+    }
+
+    fn berkas_bertanggal(
+        id: i64,
+        jenis_dokumen: &str,
+        original_name: Option<&str>,
+        kontrak_id: Option<i64>,
+        detik: i64,
+    ) -> BerkasKelengkapan {
+        let mut berkas = berkas_contoh(id, jenis_dokumen, original_name, kontrak_id);
+        berkas.tanggal = DateTime::from_timestamp(detik, 0);
+        berkas
+    }
+
+    #[test]
+    fn perlu_generate_ulang_dari_berkas_kategori_lebih_baru() {
+        // Buku di detik 1000. Gambar (2000) dan Nego (3000) sesudahnya
+        // memicu; SPK lama (500) dan berkas non-kategori baru (4000)
+        // tidak. Gambar yang sama muncul dua kali (mirror) tetap
+        // dihitung sekali.
+        let baris = |buku_duluan: bool| {
+            let buku = berkas_bertanggal(10, "Buku Kontrak", Some("buku.pdf"), Some(1), 1000);
+            let sumber = [
+                berkas_bertanggal(2, "SPK", None, None, 500),
+                berkas_bertanggal(3, "Gambar", None, None, 2000),
+                berkas_bertanggal(3, "Gambar", None, None, 2000),
+                berkas_bertanggal(4, "Nego", None, None, 3000),
+                berkas_bertanggal(5, "Lainnya", Some("catatan rapat.pdf"), None, 4000),
+            ];
+            let mut semua: Vec<(i64, BerkasKelengkapan)> =
+                sumber.into_iter().map(|b| (1, b)).collect();
+            if buku_duluan {
+                semua.insert(0, (1, buku));
+            } else {
+                semua.push((1, buku));
+            }
+            semua
+        };
+        // Urutan baris buku pertama maupun terakhir hasilnya sama.
+        for buku_duluan in [true, false] {
+            let hasil = hitung_kelengkapan(baris(buku_duluan));
+            let k = &hasil[&1];
+            assert!(k.perlu_generate_ulang());
+            let buku = k.buku_kontrak_json();
+            assert_eq!(buku["perlu_generate_ulang"], true);
+            assert_eq!(buku["jumlah_berkas_lebih_baru"], 2);
+            let kategori: Vec<(&str, i64)> = buku["kategori_lebih_baru"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| (x["kunci"].as_str().unwrap(), x["jumlah"].as_i64().unwrap()))
+                .collect();
+            // Urutan kategori tetap: Nego sebelum Gambar.
+            assert_eq!(kategori, [("nego", 1), ("gambar", 1)]);
+            assert_eq!(buku["berkas_lebih_baru_terbaru"]["kunci"], "nego");
+            assert_eq!(buku["berkas_lebih_baru_terbaru"]["label"], "Nego");
+            assert!(buku["berkas_lebih_baru_terbaru"]["tanggal"].is_string());
+            assert!(lolos_filter_kelengkapan(Some(k), false, false, false, true));
+        }
+
+        // Semua berkas kategori sebelum buku: tidak perlu generate ulang.
+        let hasil = hitung_kelengkapan([
+            (1, berkas_bertanggal(2, "SPK", None, None, 500)),
+            (1, berkas_bertanggal(3, "Gambar", None, None, 999)),
+            (
+                1,
+                berkas_bertanggal(10, "Buku Kontrak", Some("buku.pdf"), Some(1), 1000),
+            ),
+        ]);
+        let buku = hasil[&1].buku_kontrak_json();
+        assert_eq!(buku["perlu_generate_ulang"], false);
+        assert_eq!(buku["jumlah_berkas_lebih_baru"], 0);
+        assert_eq!(buku["kategori_lebih_baru"].as_array().unwrap().len(), 0);
+        assert_eq!(buku["berkas_lebih_baru_terbaru"], Value::Null);
+
+        // Tanpa buku shared (buku lama menempel pekerjaan tidak
+        // dihitung ada): tidak perlu generate ulang walau ada berkas baru.
+        let hasil = hitung_kelengkapan([
+            (1, berkas_bertanggal(3, "Gambar", None, None, 2000)),
+            (
+                1,
+                berkas_bertanggal(11, "Buku Kontrak", Some("lama.pdf"), None, 1000),
+            ),
+        ]);
+        let buku = hasil[&1].buku_kontrak_json();
+        assert_eq!(buku["ada"], false);
+        assert_eq!(buku["perlu_generate_ulang"], false);
+        assert_eq!(buku["jumlah_berkas_lebih_baru"], 0);
+        assert_eq!(buku["berkas_lebih_baru_terbaru"], Value::Null);
     }
 
     #[test]
