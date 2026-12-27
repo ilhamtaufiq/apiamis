@@ -239,7 +239,8 @@ fn kategori_berkas(
         .position(|k| k.mengandung.iter().any(|kata| teks.contains(kata)))
 }
 
-/// Filter kelengkapan (`hanya_kumplit`/`hanya_belum_buku`): mati secara
+/// Filter kelengkapan (`hanya_belum_spk`/`hanya_kumplit`/
+/// `hanya_belum_buku`/`hanya_perlu_generate_ulang`): mati secara
 /// default, aktif hanya bila klien mengirim `1`/`true`/`ya`/`on`.
 fn parse_filter_aktif(nilai: Option<&str>) -> bool {
     matches!(
@@ -436,7 +437,10 @@ fn hitung_kelengkapan(
 
 /// Kontrak lolos filter kelengkapan: `hanya_spk` berarti kategori SPK
 /// kelengkapan ada berkasnya (aturan yang sama dengan badge, bukan
-/// hitungan longgar nama mengandung "spk"), `hanya_kumplit` berarti
+/// hitungan longgar nama mengandung "spk"), `hanya_belum_spk` berarti
+/// kategori SPK kelengkapan belum ada berkasnya (persis kebalikan
+/// `hanya_spk`, aturan kategori yang sama; kontrak tanpa berkas sama
+/// sekali terhitung belum SPK), `hanya_kumplit` berarti
 /// skor 9/9, `hanya_belum_buku` berarti belum ada buku kontrak shared,
 /// `hanya_perlu_generate_ulang` berarti buku kontraknya ada tetapi
 /// ada berkas sumber berkategori yang lebih baru darinya. Kontrak
@@ -444,6 +448,7 @@ fn hitung_kelengkapan(
 fn lolos_filter_kelengkapan(
     kelengkapan: Option<&KelengkapanKontrak>,
     hanya_spk: bool,
+    hanya_belum_spk: bool,
     hanya_kumplit: bool,
     hanya_belum_buku: bool,
     hanya_perlu_generate_ulang: bool,
@@ -453,6 +458,7 @@ fn lolos_filter_kelengkapan(
     let ada_buku = kelengkapan.is_some_and(|k| k.buku_kontrak.is_some());
     let perlu_generate_ulang = kelengkapan.is_some_and(KelengkapanKontrak::perlu_generate_ulang);
     (!hanya_spk || jumlah_spk > 0)
+        && (!hanya_belum_spk || jumlah_spk == 0)
         && (!hanya_kumplit || skor == KATEGORI_KELENGKAPAN.len() as i64)
         && (!hanya_belum_buku || !ada_buku)
         && (!hanya_perlu_generate_ulang || perlu_generate_ulang)
@@ -643,7 +649,7 @@ fn jumlah_anggota_kontrak_sql() -> &'static str {
 fn kontrak_clauses(
     query: &HashMap<String, String>,
     mode: ModeDaftarKontrak,
-) -> Result<(String, Vec<String>, bool, u64), ApiError> {
+) -> Result<(String, Vec<String>, bool, bool, u64), ApiError> {
     let mut clauses: Vec<String> = vec![match mode {
         ModeDaftarKontrak::Konsolidasi => {
             "(SELECT COUNT(*) FROM kontrak_pekerjaan kp WHERE kp.kontrak_id = k.id) > 1".into()
@@ -698,7 +704,21 @@ fn kontrak_clauses(
             }
         }
     }
-    let hanya_spk = parse_hanya_spk(query.get("hanya_spk").map(String::as_str));
+    // Filter belum ada SPK hanya daftar berbasis kontrak; daftar
+    // konsolidasi lama dipertahankan apa adanya.
+    let hanya_belum_spk = mode == ModeDaftarKontrak::Semua
+        && parse_filter_aktif(query.get("hanya_belum_spk").map(String::as_str));
+    // `hanya_spk` aktif secara default, tetapi filter belum SPK yang
+    // dikirim tanpa `hanya_spk` eksplisit mematikan default itu —
+    // kalau tidak, pra-saring SQL di bawah membuang semua kontrak
+    // yang justru dicari. Bila keduanya eksplisit aktif, keduanya
+    // berlaku dan hasilnya kosong; frontend mencegah kombinasi itu
+    // dengan saling meniadakan kedua ceklisnya.
+    let hanya_spk = if query.contains_key("hanya_spk") {
+        parse_hanya_spk(query.get("hanya_spk").map(String::as_str))
+    } else {
+        !hanya_belum_spk
+    };
     if hanya_spk {
         // Pra-saring longgar saja: berkas kategori SPK selalu mengandung
         // "spk"/"surat perjanjian" di jenis atau nama file, jadi lolos
@@ -712,6 +732,7 @@ fn kontrak_clauses(
         format!(" WHERE {}", clauses.join(" AND ")),
         binds,
         hanya_spk,
+        hanya_belum_spk,
         limit,
     ))
 }
@@ -728,7 +749,7 @@ pub async fn konsolidasi(
     daftar_kontrak(state, headers, query, ModeDaftarKontrak::Konsolidasi).await
 }
 
-/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&hanya_kumplit=&hanya_belum_buku=&hanya_perlu_generate_ulang=&page=&per_page=`:
+/// `GET /api/buku-kontrak/kontrak?tahun=&search=&hanya_spk=1&hanya_belum_spk=&hanya_kumplit=&hanya_belum_buku=&hanya_perlu_generate_ulang=&page=&per_page=`:
 /// semua kontrak yang punya minimal satu pekerjaan anggota (utama
 /// `tbl_kontrak.id_pekerjaan` atau pivot `kontrak_pekerjaan`), termasuk
 /// kontrak satu pekerjaan, untuk picker/tabel buku kontrak berbasis
@@ -738,7 +759,11 @@ pub async fn konsolidasi(
 /// berkas per kategori) dan `buku_kontrak` (status buku kontrak shared
 /// kontrak itu, termasuk `perlu_generate_ulang` bila ada berkas sumber
 /// berkategori yang tanggalnya lebih baru dari buku kontraknya).
-/// Filter `hanya_kumplit=1` hanya menampilkan skor 9/9,
+/// Filter `hanya_belum_spk=1` hanya menampilkan yang kategori SPK
+/// kelengkapannya belum ada berkasnya (kebalikan `hanya_spk`, aturan
+/// yang sama dengan badge; tanpa `hanya_spk` eksplisit ia mematikan
+/// default ceklis SPK, bila keduanya eksplisit aktif hasilnya
+/// kosong), `hanya_kumplit=1` hanya menampilkan skor 9/9,
 /// `hanya_belum_buku=1` hanya yang belum ada buku kontrak shared-nya,
 /// dan `hanya_perlu_generate_ulang=1` hanya yang perlu di-generate
 /// ulang; semuanya bergabung dengan pencarian dan ceklis SPK.
@@ -771,8 +796,9 @@ pub async fn kontrak(
 /// dan `buku_kontrak` per item, dihitung server dari berkas shared
 /// kontrak dan semua pekerjaan anggotanya dengan aturan susun otomatis
 /// frontend yang sama persis (lihat `KATEGORI_KELENGKAPAN`), dedupe per
-/// id berkas. Filter `hanya_kumplit`/`hanya_belum_buku`/
-/// `hanya_perlu_generate_ulang` disaring dari hitungan itu sebelum
+/// id berkas. Filter `hanya_belum_spk`/`hanya_kumplit`/
+/// `hanya_belum_buku`/`hanya_perlu_generate_ulang` disaring dari
+/// hitungan itu sebelum
 /// `limit` dan sebelum `meta.total`/`terpotong`, jadi kandidat yang
 /// lolos filter lain diambil dulu lalu kelengkapannya dihitung batch
 /// untuk semuanya; tanpa filter itu kelengkapan hanya dihitung untuk
@@ -786,7 +812,8 @@ async fn daftar_kontrak(
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
 
-    let (where_sql, binds, hanya_spk, limit_lama) = kontrak_clauses(&query, mode)?;
+    let (where_sql, binds, hanya_spk, hanya_belum_spk, limit_lama) =
+        kontrak_clauses(&query, mode)?;
     // Paginasi hanya daftar berbasis kontrak; konsolidasi lama tetap
     // memakai limit seperti sebelumnya (page 1, per_page = limit).
     let (page, per_page) = if mode == ModeDaftarKontrak::Semua {
@@ -808,8 +835,11 @@ async fn daftar_kontrak(
     // seperti filter kelengkapan lain ia butuh hitungan semua kandidat
     // sebelum paginasi/total. Klausa SQL di `kontrak_clauses` hanya
     // pra-saring longgar (superset kategori SPK).
-    let saring_kelengkapan =
-        hanya_spk || hanya_kumplit || hanya_belum_buku || hanya_perlu_generate_ulang;
+    let saring_kelengkapan = hanya_spk
+        || hanya_belum_spk
+        || hanya_kumplit
+        || hanya_belum_buku
+        || hanya_perlu_generate_ulang;
 
     // Total sesudah filter kelengkapan baru diketahui setelah hitungan
     // batch-nya, jadi query total dilewati bila filter itu aktif.
@@ -876,6 +906,7 @@ async fn daftar_kontrak(
             lolos.push(lolos_filter_kelengkapan(
                 kelengkapan.get(id),
                 hanya_spk,
+                hanya_belum_spk,
                 hanya_kumplit,
                 hanya_belum_buku,
                 hanya_perlu_generate_ulang,
@@ -1011,6 +1042,7 @@ async fn daftar_kontrak(
             "per_page": per_page,
             "total_pages": total_pages,
             "hanya_spk": hanya_spk,
+            "hanya_belum_spk": hanya_belum_spk,
             "hanya_kumplit": hanya_kumplit,
             "hanya_belum_buku": hanya_belum_buku,
             "hanya_perlu_generate_ulang": hanya_perlu_generate_ulang,
@@ -1393,7 +1425,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (where_sql, binds, hanya_spk, limit) =
+        let (where_sql, binds, hanya_spk, hanya_belum_spk, limit) =
             kontrak_clauses(&query, ModeDaftarKontrak::Konsolidasi).unwrap();
         // Konsolidasi: lebih dari satu pekerjaan pada pivot.
         assert!(where_sql.contains("kontrak_pekerjaan kp"), "{where_sql}");
@@ -1402,6 +1434,7 @@ mod tests {
         assert!(where_sql.contains("tahun_anggaran = ?"), "{where_sql}");
         // Default hanya yang sudah ada berkas SPK.
         assert!(hanya_spk);
+        assert!(!hanya_belum_spk);
         assert!(where_sql.contains("tbl_berkas b"), "{where_sql}");
         assert_eq!(limit, BATAS_KONSOLIDASI);
         // Garis bawah pada pencarian di-escape agar bukan wildcard LIKE.
@@ -1410,9 +1443,10 @@ mod tests {
 
         let query: HashMap<String, String> =
             [("hanya_spk".into(), "0".into())].into_iter().collect();
-        let (where_sql, binds, hanya_spk, _) =
+        let (where_sql, binds, hanya_spk, hanya_belum_spk, _) =
             kontrak_clauses(&query, ModeDaftarKontrak::Konsolidasi).unwrap();
         assert!(!hanya_spk);
+        assert!(!hanya_belum_spk);
         assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
         assert!(binds.is_empty());
     }
@@ -1425,7 +1459,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (where_sql, binds, hanya_spk, limit) =
+        let (where_sql, binds, hanya_spk, hanya_belum_spk, limit) =
             kontrak_clauses(&query, ModeDaftarKontrak::Semua).unwrap();
         // Semua kontrak beranggota, termasuk satu pekerjaan: >= 1 anggota
         // gabungan utama+pivot, bukan > 1 pivot seperti konsolidasi.
@@ -1447,6 +1481,7 @@ mod tests {
             "{where_sql}"
         );
         assert!(hanya_spk);
+        assert!(!hanya_belum_spk);
         assert!(where_sql.contains("tbl_berkas b"), "{where_sql}");
         assert_eq!(limit, BATAS_KONSOLIDASI);
         assert_eq!(binds[0], "2026");
@@ -1457,9 +1492,10 @@ mod tests {
 
         let query: HashMap<String, String> =
             [("hanya_spk".into(), "0".into())].into_iter().collect();
-        let (where_sql, binds, hanya_spk, _) =
+        let (where_sql, binds, hanya_spk, hanya_belum_spk, _) =
             kontrak_clauses(&query, ModeDaftarKontrak::Semua).unwrap();
         assert!(!hanya_spk);
+        assert!(!hanya_belum_spk);
         assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
         assert!(where_sql.contains(">= 1"), "{where_sql}");
         assert!(binds.is_empty());
@@ -1693,12 +1729,14 @@ mod tests {
             true,
             false,
             false,
+            false,
             false
         ));
         assert_eq!(hasil[&2].jumlah_spk(), 2);
         assert!(lolos_filter_kelengkapan(
             Some(&hasil[&2]),
             true,
+            false,
             false,
             false,
             false
@@ -1777,6 +1815,7 @@ mod tests {
         assert!(lolos_filter_kelengkapan(
             Some(&kumplit),
             false,
+            false,
             true,
             false,
             false
@@ -1784,6 +1823,7 @@ mod tests {
         assert!(lolos_filter_kelengkapan(
             Some(&kumplit),
             true,
+            false,
             true,
             true,
             false
@@ -1796,12 +1836,14 @@ mod tests {
         assert!(!lolos_filter_kelengkapan(
             Some(&kurang),
             false,
+            false,
             true,
             false,
             false
         ));
         assert!(!lolos_filter_kelengkapan(
             Some(&kurang),
+            false,
             false,
             false,
             true,
@@ -1812,10 +1854,15 @@ mod tests {
             true,
             false,
             false,
+            false,
             false
         ));
-        assert!(!lolos_filter_kelengkapan(None, true, false, false, false));
-        assert!(lolos_filter_kelengkapan(None, false, false, true, false));
+        assert!(!lolos_filter_kelengkapan(
+            None, true, false, false, false, false
+        ));
+        assert!(lolos_filter_kelengkapan(
+            None, false, false, false, true, false
+        ));
         // Tanpa berkas sumber yang lebih baru, filter perlu generate
         // ulang tidak meloloskan siapa pun.
         assert!(!lolos_filter_kelengkapan(
@@ -1823,9 +1870,134 @@ mod tests {
             false,
             false,
             false,
+            false,
             true
         ));
-        assert!(!lolos_filter_kelengkapan(None, false, false, false, true));
+        assert!(!lolos_filter_kelengkapan(
+            None, false, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn filter_belum_spk_kebalikan_hanya_spk() {
+        // Urutan jumlah: Cover, SPK, Nego, SPSE, Penawaran, Gambar,
+        // NPHD, Suket Desa, Uji Kualitas.
+        let belum_spk = KelengkapanKontrak {
+            jumlah: [1, 0, 1, 0, 0, 0, 0, 0, 0],
+            tanggal_sumber: Vec::new(),
+            buku_kontrak: None,
+        };
+        let ada_spk = KelengkapanKontrak {
+            jumlah: [0, 2, 0, 0, 0, 0, 0, 0, 0],
+            tanggal_sumber: Vec::new(),
+            buku_kontrak: Some((5, None, Some(10))),
+        };
+        // Belum SPK lolos hanya_belum_spk, tidak lolos hanya_spk;
+        // ada SPK sebaliknya.
+        assert!(lolos_filter_kelengkapan(
+            Some(&belum_spk),
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!lolos_filter_kelengkapan(
+            Some(&belum_spk),
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!lolos_filter_kelengkapan(
+            Some(&ada_spk),
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(lolos_filter_kelengkapan(
+            Some(&ada_spk),
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        // Kontrak tanpa berkas sama sekali terhitung belum SPK.
+        assert!(lolos_filter_kelengkapan(
+            None, false, true, false, false, false
+        ));
+        assert!(!lolos_filter_kelengkapan(
+            None, true, false, false, false, false
+        ));
+        // Keduanya aktif sekaligus: tidak ada yang lolos.
+        assert!(!lolos_filter_kelengkapan(
+            Some(&belum_spk),
+            true,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!lolos_filter_kelengkapan(
+            Some(&ada_spk),
+            true,
+            true,
+            false,
+            false,
+            false
+        ));
+        // Gabung filter lain: belum SPK + belum buku.
+        assert!(lolos_filter_kelengkapan(
+            Some(&belum_spk),
+            false,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(!lolos_filter_kelengkapan(
+            Some(&ada_spk),
+            false,
+            true,
+            false,
+            true,
+            false
+        ));
+
+        // Klausa: hanya_belum_spk=1 tanpa hanya_spk eksplisit
+        // mematikan default hanya_spk dan pra-saring SQL-nya, supaya
+        // kontrak belum SPK tidak terbuang sebelum penyaringan eksak.
+        let query: HashMap<String, String> = [("hanya_belum_spk".into(), "1".into())]
+            .into_iter()
+            .collect();
+        let (where_sql, _, hanya_spk, hanya_belum_spk, _) =
+            kontrak_clauses(&query, ModeDaftarKontrak::Semua).unwrap();
+        assert!(hanya_belum_spk);
+        assert!(!hanya_spk);
+        assert!(!where_sql.contains("tbl_berkas"), "{where_sql}");
+        // Keduanya eksplisit aktif: keduanya berlaku (hasil kosong).
+        let query: HashMap<String, String> = [
+            ("hanya_spk".into(), "1".into()),
+            ("hanya_belum_spk".into(), "1".into()),
+        ]
+        .into_iter()
+        .collect();
+        let (_, _, hanya_spk, hanya_belum_spk, _) =
+            kontrak_clauses(&query, ModeDaftarKontrak::Semua).unwrap();
+        assert!(hanya_spk);
+        assert!(hanya_belum_spk);
+        // Daftar konsolidasi lama tidak mengenal filter ini.
+        let query: HashMap<String, String> = [("hanya_belum_spk".into(), "1".into())]
+            .into_iter()
+            .collect();
+        let (_, _, hanya_spk, hanya_belum_spk, _) =
+            kontrak_clauses(&query, ModeDaftarKontrak::Konsolidasi).unwrap();
+        assert!(!hanya_belum_spk);
+        assert!(hanya_spk);
     }
 
     fn berkas_bertanggal(
@@ -1883,7 +2055,14 @@ mod tests {
             assert_eq!(buku["berkas_lebih_baru_terbaru"]["kunci"], "nego");
             assert_eq!(buku["berkas_lebih_baru_terbaru"]["label"], "Nego");
             assert!(buku["berkas_lebih_baru_terbaru"]["tanggal"].is_string());
-            assert!(lolos_filter_kelengkapan(Some(k), false, false, false, true));
+            assert!(lolos_filter_kelengkapan(
+                Some(k),
+                false,
+                false,
+                false,
+                false,
+                true
+            ));
         }
 
         // Semua berkas kategori sebelum buku: tidak perlu generate ulang.
