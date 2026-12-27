@@ -77,7 +77,6 @@ pub mod kontrak_xlsx;
 pub mod koordinat;
 pub mod lookup;
 pub mod mailer;
-pub mod master_fase;
 pub mod maintenance;
 pub mod media;
 pub mod notifications;
@@ -766,17 +765,6 @@ pub fn app(config: &Config, state: AppState) -> Router {
                 .put(route_permissions::update)
                 .patch(route_permissions::update)
                 .delete(route_permissions::destroy),
-        )
-        .route(
-            "/api/master-fase-pekerjaan",
-            get(master_fase::index).post(master_fase::store),
-        )
-        .route(
-            "/api/master-fase-pekerjaan/{id}",
-            get(master_fase::show)
-                .put(master_fase::update)
-                .patch(master_fase::update)
-                .delete(master_fase::destroy),
         )
         .route("/api/auth/logout", post(auth_routes::logout))
         .route("/api/auth/sync-token", post(auth_routes::sync_token))
@@ -1883,6 +1871,13 @@ mod tests {
     /// berhasil dibangun tanpa rute tersebut (sudah digantikan Lounge).
     #[tokio::test]
     async fn router_tanpa_posting_lapangan_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Penghapusan fitur Master Fase Pekerjaan: router produksi harus
+    /// tetap berhasil dibangun tanpa rute `/api/master-fase-pekerjaan`.
+    #[tokio::test]
+    async fn router_tanpa_master_fase_builds() {
         let _router = app(&test_config(), test_state());
     }
 

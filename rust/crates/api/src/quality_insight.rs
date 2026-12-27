@@ -12,8 +12,8 @@
 //! - `ip_address` diambil dari `X-Forwarded-For` (sama dengan `audit::client_info`). Tanpa header itu
 //!   Laravel menyimpan IP socket, sedangkan Rust menyimpan NULL karena router tidak membaca `ConnectInfo`.
 //! - Body form-encoded tidak didukung di `POST /api/client-error-reports`, hanya JSON.
-//! - `pagu` dibaca sebagai `FLOAT` (single precision, T9), lalu ditulis ulang seperti `float_json` di
-//!   `master_fase.rs`.
+//! - `pagu` dibaca sebagai `FLOAT` (single precision, T9), lalu ditulis ulang lewat
+//!   `float_json` lokal.
 //! - Pengecekan `Schema::hasTable('tbl_tiket')` tidak dibuat. Tabel itu diasumsikan ada.
 //! - `now()` di Laravel memakai zona `UTC` (`config/app.php`), jadi tanggal kontrak "berakhir ≤ 30 hari"
 //!   dihitung dari tanggal UTC.
