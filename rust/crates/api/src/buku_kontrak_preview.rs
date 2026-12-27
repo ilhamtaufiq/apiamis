@@ -6,6 +6,8 @@
 //! `berkas_id` urut gabung + halaman terpilih), server membaca file
 //! langsung dari storage media, mengonversi non-PDF (ONLYOFFICE untuk
 //! dokumen/spreadsheet, tanam gambar untuk jpg/png/webp/gif/bmp),
+//! meluruskan halaman scan miring kecil pada PDF sumber (deskew,
+//! bawaan aktif, bisa dimatikan lewat field manifest `deskew`),
 //! menggabungkan dengan lopdf, mengompres preset `less` yang sama dengan
 //! jalur simpan lama, lalu menyimpan hasil sebagai preview sementara
 //! bertoken di direktori non-publik. Simpan mempromosikan file preview
@@ -48,6 +50,7 @@ use tokio::sync::Semaphore;
 use crate::{
     berkas,
     buku_kontrak::{adalah_pdf, kompres_untuk_simpan, JENIS_BUKU_KONTRAK},
+    deskew_pdf::deskew_pdf,
     media,
     notifications::require_admin,
     onlyoffice, require_auth, AppState,
@@ -93,6 +96,11 @@ pub struct PreviewRequest {
     #[serde(default)]
     pub pekerjaan_id: Option<i64>,
     pub items: Vec<ItemManifest>,
+    /// Luruskan halaman scan miring kecil pada PDF sumber sebelum
+    /// digabung. Tidak dikirim berarti aktif (frontend lama tetap
+    /// mendapat deskew); kirim `false` untuk mematikan.
+    #[serde(default)]
+    pub deskew: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +125,15 @@ pub struct BuatSimpanRequest {
     /// Nama file hasil. Jenis dokumen tetap dari server.
     #[serde(default)]
     pub nama_file: Option<String>,
+    /// Luruskan halaman scan miring kecil pada PDF sumber sebelum
+    /// digabung. Tidak dikirim berarti aktif.
+    #[serde(default)]
+    pub deskew: Option<bool>,
+}
+
+/// Deskew aktif kecuali manifest eksplisit mengirim `false`.
+fn deskew_aktif(deskew: Option<bool>) -> bool {
+    deskew.unwrap_or(true)
 }
 
 /// Tujuan buku kontrak dari request: kontrak adalah jalur utama;
@@ -364,6 +381,10 @@ struct SumberSiap {
     nama: String,
     pdf: Vec<u8>,
     halaman: Option<Vec<u32>>,
+    /// Deskew halaman scan berkas ini sebelum digabung. Hanya untuk
+    /// PDF sumber yang sudah ada; hasil konversi ONLYOFFICE dan gambar
+    /// yang ditanam adalah halaman digital/gambar utuh, tidak dideskew.
+    deskew: bool,
 }
 
 /// Atribut halaman yang bisa diwarisi dari node Pages induk. Dimaterialkan
@@ -410,18 +431,35 @@ fn materialkan_warisan(doc: &mut Document, page_id: ObjectId) {
 }
 
 /// Gabungkan halaman terpilih semua sumber sesuai urutan manifest.
-/// Sumber yang gagal dibaca (rusak, terkunci password, halaman di luar
+/// Sumber PDF yang ditandai deskew diluruskan dulu per berkas (halaman
+/// terpilihnya saja) sebelum digabung, supaya peringatan deskew bisa
+/// per berkas; kegagalan deskew tidak menggagalkan gabungan. Sumber
+/// yang gagal dibaca (rusak, terkunci password, halaman di luar
 /// rentang) jadi peringatan dan dilewati; galat hanya bila tidak ada satu
 /// halaman pun yang berhasil atau total halaman melewati batas.
+/// Mengembalikan (bytes, total halaman, peringatan, halaman dideskew).
 fn gabungkan_pdf(
     sumber: Vec<SumberSiap>,
-) -> Result<(Vec<u8>, usize, Vec<PeringatanBerkas>), String> {
+) -> Result<(Vec<u8>, usize, Vec<PeringatanBerkas>, usize), String> {
     let mut hasil = Document::with_version("1.7");
     let mut max_id = 1u32;
     let mut halaman_ids: Vec<ObjectId> = Vec::new();
     let mut peringatan = Vec::new();
+    let mut halaman_dideskew = 0usize;
 
-    for satu in sumber {
+    for mut satu in sumber {
+        if satu.deskew {
+            let hasil_deskew = deskew_pdf(&satu.pdf, satu.halaman.as_deref());
+            halaman_dideskew += hasil_deskew.halaman_dideskew;
+            if let Some(alasan) = hasil_deskew.peringatan {
+                peringatan.push(PeringatanBerkas {
+                    berkas_id: satu.berkas_id,
+                    nama: satu.nama.clone(),
+                    alasan,
+                });
+            }
+            satu.pdf = hasil_deskew.pdf;
+        }
         // Password kosong membuka PDF yang hanya terkunci izin
         // (owner password); yang terkunci password buka akan gagal di sini.
         let opsi = LoadOptions {
@@ -522,7 +560,7 @@ fn gabungkan_pdf(
     hasil
         .save_to(&mut bytes)
         .map_err(|e| format!("hasil gabungan tidak bisa ditulis: {e}"))?;
-    Ok((bytes, total_halaman, peringatan))
+    Ok((bytes, total_halaman, peringatan, halaman_dideskew))
 }
 
 /// Satu preview sementara yang menunggu disimpan. Token terikat user
@@ -636,6 +674,7 @@ struct HasilGabungan {
     halaman: usize,
     ukuran: u64,
     warnings: Vec<PeringatanBerkas>,
+    halaman_dideskew: usize,
 }
 
 /// Pipeline bersama preview dan buat-simpan: validasi manifest dan lingkup
@@ -648,6 +687,7 @@ async fn gabung_dari_manifest(
     state: &AppState,
     tujuan: &TujuanTerselesaikan,
     items: &[ItemManifest],
+    deskew: bool,
 ) -> Result<HasilGabungan, ApiError> {
     validasi_manifest(items)?;
 
@@ -752,8 +792,10 @@ async fn gabung_dari_manifest(
                 continue;
             }
         };
+        let mut deskew_berkas = false;
         let pdf = if ext == "pdf" {
             if adalah_pdf(&isi) {
+                deskew_berkas = deskew;
                 Some(isi)
             } else {
                 peringatan.push(gagal("isi berkas bukan PDF".into()));
@@ -795,6 +837,7 @@ async fn gabung_dari_manifest(
                 nama,
                 pdf,
                 halaman: item.halaman.clone(),
+                deskew: deskew_berkas,
             });
         }
     }
@@ -812,7 +855,7 @@ async fn gabung_dari_manifest(
         ));
     }
 
-    let (gabungan, total_halaman, peringatan_gabung) =
+    let (gabungan, total_halaman, peringatan_gabung, halaman_dideskew) =
         tokio::task::spawn_blocking(move || gabungkan_pdf(siap))
             .await
             .map_err(|e| {
@@ -843,6 +886,7 @@ async fn gabung_dari_manifest(
         halaman: total_halaman,
         ukuran,
         warnings: peringatan,
+        halaman_dideskew,
     })
 }
 
@@ -896,7 +940,7 @@ pub async fn preview(
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
     let tujuan = selesaikan_tujuan(&state, tujuan_dari(req.kontrak_id, req.pekerjaan_id)?).await?;
-    let hasil = gabung_dari_manifest(&state, &tujuan, &req.items).await?;
+    let hasil = gabung_dari_manifest(&state, &tujuan, &req.items, deskew_aktif(req.deskew)).await?;
 
     let dir = dir_preview();
     tokio::fs::create_dir_all(&dir).await.map_err(|e| {
@@ -932,6 +976,7 @@ pub async fn preview(
             "halaman": hasil.halaman,
             "ukuran": hasil.ukuran,
             "warnings": hasil.warnings,
+            "halaman_dideskew": hasil.halaman_dideskew,
             "kedaluwarsa_unix": kedaluwarsa_unix,
         }
     }))
@@ -952,7 +997,7 @@ pub async fn buat_simpan(
     let user = require_auth(&state, &headers).await?;
     require_admin(&state.pool, user.user_id).await?;
     let tujuan = selesaikan_tujuan(&state, tujuan_dari(req.kontrak_id, req.pekerjaan_id)?).await?;
-    let hasil = gabung_dari_manifest(&state, &tujuan, &req.items).await?;
+    let hasil = gabung_dari_manifest(&state, &tujuan, &req.items, deskew_aktif(req.deskew)).await?;
 
     let nama_file = req
         .nama_file
@@ -972,6 +1017,7 @@ pub async fn buat_simpan(
         halaman = hasil.halaman,
         ukuran = hasil.ukuran,
         peringatan = hasil.warnings.len(),
+        halaman_dideskew = hasil.halaman_dideskew,
         "buku kontrak server-side dibuat dan langsung disimpan"
     );
     Ok(Json(json!({
@@ -979,6 +1025,7 @@ pub async fn buat_simpan(
         "halaman": hasil.halaman,
         "ukuran": hasil.ukuran,
         "warnings": hasil.warnings,
+        "halaman_dideskew": hasil.halaman_dideskew,
     }))
     .into_response())
 }
@@ -1138,17 +1185,19 @@ mod tests {
             nama: format!("berkas-{id}.pdf"),
             pdf,
             halaman,
+            deskew: false,
         }
     }
 
     #[test]
     fn gabung_urutan_dan_subset_halaman() {
-        let (hasil, total, peringatan) = gabungkan_pdf(vec![
+        let (hasil, total, peringatan, dideskew) = gabungkan_pdf(vec![
             sumber(1, pdf_contoh(3, None), Some(vec![2, 0])),
             sumber(2, pdf_contoh(2, None), None),
         ])
         .unwrap();
         assert_eq!(total, 4);
+        assert_eq!(dideskew, 0);
         assert!(peringatan.is_empty(), "{peringatan:?}");
         // Sumber 1 halaman 3 lalu 1 (lebar 300, 100), sumber 2 semua (100, 200).
         assert_eq!(lebar_halaman(&hasil), vec![300, 100, 100, 200]);
@@ -1157,7 +1206,7 @@ mod tests {
 
     #[test]
     fn gabung_rotasi_warisan_tetap() {
-        let (hasil, total, _) =
+        let (hasil, total, _, _) =
             gabungkan_pdf(vec![sumber(1, pdf_contoh(2, Some(90)), None)]).unwrap();
         assert_eq!(total, 2);
         let doc = Document::load_mem(&hasil).unwrap();
@@ -1169,12 +1218,13 @@ mod tests {
 
     #[test]
     fn gabung_pdf_rusak_jadi_peringatan_bukan_gagal_total() {
-        let (hasil, total, peringatan) = gabungkan_pdf(vec![
+        let (hasil, total, peringatan, dideskew) = gabungkan_pdf(vec![
             sumber(1, b"%PDF-1.7 ini bukan pdf beneran".to_vec(), None),
             sumber(2, pdf_contoh(1, None), None),
         ])
         .unwrap();
         assert_eq!(total, 1);
+        assert_eq!(dideskew, 0);
         assert_eq!(peringatan.len(), 1);
         assert_eq!(peringatan[0].berkas_id, 1);
         assert_eq!(lebar_halaman(&hasil), vec![100]);
@@ -1188,7 +1238,7 @@ mod tests {
 
     #[test]
     fn gabung_halaman_di_luar_rentang_jadi_peringatan() {
-        let (_, total, peringatan) = gabungkan_pdf(vec![
+        let (_, total, peringatan, _) = gabungkan_pdf(vec![
             sumber(1, pdf_contoh(2, None), Some(vec![5])),
             sumber(2, pdf_contoh(1, None), None),
         ])
@@ -1196,6 +1246,30 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(peringatan.len(), 1);
         assert!(peringatan[0].alasan.contains("di luar rentang"));
+    }
+
+    #[test]
+    fn gabung_deskew_scan_miring_dihitung_dan_bisa_dimatikan() {
+        let (scan_miring, jpeg) = crate::deskew_pdf::pdf_scan_contoh(2.0);
+        let mut aktif = sumber(1, scan_miring.clone(), None);
+        aktif.deskew = true;
+        let (hasil, total, peringatan, dideskew) =
+            gabungkan_pdf(vec![aktif, sumber(2, pdf_contoh(1, None), None)]).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(dideskew, 1);
+        assert!(peringatan.is_empty(), "{peringatan:?}");
+        assert!(adalah_pdf(&hasil));
+        // Byte gambar scan asli tetap utuh di hasil gabungan.
+        assert!(hasil
+            .windows(jpeg.len())
+            .any(|jendela| jendela == jpeg.as_slice()));
+
+        // Deskew mati: halaman scan digabung apa adanya.
+        let (_, total, peringatan, dideskew) =
+            gabungkan_pdf(vec![sumber(1, scan_miring, None)]).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(dideskew, 0);
+        assert!(peringatan.is_empty(), "{peringatan:?}");
     }
 
     #[test]
@@ -1251,6 +1325,25 @@ mod tests {
         assert_eq!(req.items[1].halaman, Some(vec![0, 2]));
         assert_eq!(req.nama_file.as_deref(), Some("Buku Kontrak.pdf"));
         assert!(validasi_manifest(&req.items).is_ok());
+        // Field deskew tidak dikirim (frontend lama): bawaan aktif.
+        assert_eq!(req.deskew, None);
+        assert!(deskew_aktif(req.deskew));
+        assert!(deskew_aktif(Some(true)));
+        assert!(!deskew_aktif(Some(false)));
+        let req_mati: BuatSimpanRequest = serde_json::from_value(json!({
+            "kontrak_id": 42,
+            "items": [{ "berkas_id": 7, "halaman": null }],
+            "deskew": false,
+        }))
+        .unwrap();
+        assert!(!deskew_aktif(req_mati.deskew));
+        let preview_mati: PreviewRequest = serde_json::from_value(json!({
+            "kontrak_id": 42,
+            "items": [{ "berkas_id": 7, "halaman": null }],
+            "deskew": false,
+        }))
+        .unwrap();
+        assert!(!deskew_aktif(preview_mati.deskew));
 
         let warnings = serde_json::to_value(vec![PeringatanBerkas {
             berkas_id: 7,
