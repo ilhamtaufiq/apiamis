@@ -7,9 +7,10 @@
 //! - Agregasi `SUM(pagu)` untuk kegiatan memakai `DECIMAL` (string), untuk pekerjaan `FLOAT` (float).
 //! - Filter `tahun` pada `stats` memakai bind string, sedangkan `executive-progress` memakai bind
 //!   integer (`(int)` di PHP), sehingga perbandingan pada `tahun_anggaran` (VARCHAR) ikut berbeda.
-//! - `latestFisik` pada `stats` memakai `keyBy()` sehingga yang terpakai adalah baris terakhir
-//!   dari urutan `tanggal DESC, id DESC`, yaitu realisasi fisik TERLAMA per paket. Ini diikuti apa
-//!   adanya (kemungkinan bug di Laravel, lihat laporan).
+//! - Progress fisik per sub kegiatan pada `stats` memakai realisasi fisik estimasi TERBARU per
+//!   paket (tanggal terbesar, lalu id terbesar), hanya paket fisik aktif yang sudah berkontrak.
+//!   SP2D per sub kegiatan hanya dari paket aktif yang sudah berkontrak (fisik dan konsultan);
+//!   paket batal dan belum berkontrak tidak masuk hitungan panel realisasi.
 //!
 //! Perbedaan yang diketahui:
 //! - Cache Laravel (`Cache::remember`, 30 menit, kunci versi) tidak ada. Respon selalu segar.
@@ -460,16 +461,15 @@ async fn build_stats(pool: &MySqlPool, s: &Scope) -> Result<Value, sqlx::Error> 
         }
     }
 
-    // Belum berkontrak per sub kegiatan: `whereDoesntHave('kontraks')` (pivot saja, join ke tbl_kontrak).
+    // Belum berkontrak per sub kegiatan: paket aktif tanpa tautan kontrak legacy maupun pivot.
     let belum_rows = rows(
         pool,
         &format!(
             "SELECT tbl_kegiatan.nama_sub_kegiatan AS name, COUNT(*) AS belum \
              FROM tbl_pekerjaan INNER JOIN tbl_kegiatan ON tbl_pekerjaan.kegiatan_id = tbl_kegiatan.id \
-             WHERE {} AND NOT EXISTS (SELECT * FROM tbl_kontrak INNER JOIN kontrak_pekerjaan \
-             ON tbl_kontrak.id = kontrak_pekerjaan.kontrak_id WHERE tbl_pekerjaan.id = kontrak_pekerjaan.pekerjaan_id) \
+             WHERE {} AND NOT {} \
              AND tbl_kegiatan.nama_sub_kegiatan IS NOT NULL GROUP BY tbl_kegiatan.nama_sub_kegiatan",
-            active_clause
+            active_clause, WITH_KONTRAK
         ),
         &active.binds,
     )
@@ -481,19 +481,31 @@ async fn build_stats(pool: &MySqlPool, s: &Scope) -> Result<Value, sqlx::Error> 
         }
     }
 
-    // Paket aktif beserta nama sub kegiatan (LEFT JOIN: kegiatan hilang berarti nama null).
+    // Paket aktif beserta nama sub kegiatan (LEFT JOIN: kegiatan hilang berarti nama null),
+    // penanda fisik (bukan konsultan), dan penanda sudah berkontrak (legacy atau pivot).
     let pekerjaan_sub_rows = rows(
         pool,
         &format!(
-            "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS id, tbl_kegiatan.nama_sub_kegiatan AS name FROM tbl_pekerjaan \
+            "SELECT CAST(tbl_pekerjaan.id AS SIGNED) AS id, tbl_kegiatan.nama_sub_kegiatan AS name, \
+             CAST(tbl_pekerjaan.is_konsultan AS SIGNED) AS is_konsultan, \
+             CASE WHEN {WITH_KONTRAK} THEN 1 ELSE 0 END AS berkontrak FROM tbl_pekerjaan \
              LEFT JOIN tbl_kegiatan ON tbl_kegiatan.id = tbl_pekerjaan.kegiatan_id WHERE {active_clause}"
         ),
         &active.binds,
     )
     .await?;
-    let mut pekerjaan_names: Vec<(i64, Option<String>)> = Vec::with_capacity(pekerjaan_sub_rows.len());
+    // (id, nama sub kegiatan, fisik, berkontrak)
+    let mut pekerjaan_names: Vec<(i64, Option<String>, bool, bool)> =
+        Vec::with_capacity(pekerjaan_sub_rows.len());
     for r in &pekerjaan_sub_rows {
-        pekerjaan_names.push((r.try_get::<i64, _>("id")?, r.try_get::<Option<String>, _>("name")?));
+        let is_konsultan: Option<i64> = r.try_get("is_konsultan")?;
+        let berkontrak: i64 = r.try_get("berkontrak")?;
+        pekerjaan_names.push((
+            r.try_get::<i64, _>("id")?,
+            r.try_get::<Option<String>, _>("name")?,
+            is_konsultan != Some(1),
+            berkontrak != 0,
+        ));
     }
 
     let mut progress_acc: HashMap<String, (f64, i64)> = HashMap::new();
@@ -501,15 +513,17 @@ async fn build_stats(pool: &MySqlPool, s: &Scope) -> Result<Value, sqlx::Error> 
     let mut kontrak_acc: HashMap<String, f64> = HashMap::new();
 
     if !pekerjaan_names.is_empty() {
-        // Realisasi fisik: `keyBy` memakai baris terakhir dari urutan tanggal DESC, id DESC,
-        // yaitu (tanggal, id) terkecil per paket.
+        // Realisasi fisik estimasi terbaru per paket, hanya paket fisik aktif yang sudah
+        // berkontrak: konsultan, batal, dan belum berkontrak tidak masuk rata-rata progress.
         let fisik_rows = rows(
             pool,
             &format!(
                 "SELECT CAST(h.pekerjaan_id AS SIGNED) AS pid, h.tanggal AS tgl, CAST(h.id AS SIGNED) AS hid, CAST(h.persen AS DOUBLE) AS persen \
                  FROM pekerjaan_progress_estimasi_history h \
                  WHERE h.tipe = 'realisasi' AND h.jenis = 'fisik' AND h.pekerjaan_id IN \
-                 (SELECT tbl_pekerjaan.id FROM tbl_pekerjaan WHERE {active_clause})"
+                 (SELECT tbl_pekerjaan.id FROM tbl_pekerjaan WHERE {active_clause} \
+                  AND (tbl_pekerjaan.is_konsultan = 0 OR tbl_pekerjaan.is_konsultan IS NULL) \
+                  AND {WITH_KONTRAK})"
             ),
             &active.binds,
         )
@@ -522,32 +536,41 @@ async fn build_stats(pool: &MySqlPool, s: &Scope) -> Result<Value, sqlx::Error> 
             let persen: f64 = r.try_get::<Option<f64>, _>("persen")?.unwrap_or(0.0);
             let keep_new = match latest_fisik.get(&pid) {
                 None => true,
-                Some((t, i, _)) => (tgl, hid) < (*t, *i),
+                Some((t, i, _)) => (tgl, hid) > (*t, *i),
             };
             if keep_new {
                 latest_fisik.insert(pid, (tgl, hid, persen));
             }
         }
 
-        // Total SP2D keuangan per paket, paket yang berbagi kontrak dihitung sekali.
-        let pids: Vec<i64> = pekerjaan_names.iter().map(|(pid, _)| *pid).collect();
+        // Total SP2D keuangan per paket aktif yang sudah berkontrak (fisik dan konsultan),
+        // paket yang berbagi kontrak dihitung sekali. Batal dan belum berkontrak tidak masuk.
+        let pids: Vec<i64> = pekerjaan_names
+            .iter()
+            .filter(|(_, _, _, berkontrak)| *berkontrak)
+            .map(|(pid, _, _, _)| *pid)
+            .collect();
         let mut sp2d_per_pekerjaan: HashMap<i64, f64> = HashMap::new();
         for e in realisasi_keuangan_unik(pool, &pids, None).await? {
             *sp2d_per_pekerjaan.entry(e.pid).or_insert(0.0) += e.nilai;
         }
 
-        for (pid, name) in &pekerjaan_names {
+        for (pid, name, fisik, berkontrak) in &pekerjaan_names {
             let Some(name) = name.as_ref().filter(|n| !n.is_empty() && n.as_str() != "0") else {
                 continue;
             };
-            if let Some((_, _, persen)) = latest_fisik.get(pid) {
-                let e = progress_acc.entry(name.clone()).or_insert((0.0, 0));
-                e.0 += persen;
-                e.1 += 1;
+            if *fisik && *berkontrak {
+                if let Some((_, _, persen)) = latest_fisik.get(pid) {
+                    let e = progress_acc.entry(name.clone()).or_insert((0.0, 0));
+                    e.0 += persen;
+                    e.1 += 1;
+                }
             }
-            let sp2d = sp2d_per_pekerjaan.get(pid).copied().unwrap_or(0.0);
-            if sp2d > 0.0 {
-                *sp2d_acc.entry(name.clone()).or_insert(0.0) += sp2d;
+            if *berkontrak {
+                let sp2d = sp2d_per_pekerjaan.get(pid).copied().unwrap_or(0.0);
+                if sp2d > 0.0 {
+                    *sp2d_acc.entry(name.clone()).or_insert(0.0) += sp2d;
+                }
             }
         }
 
