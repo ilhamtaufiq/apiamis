@@ -226,7 +226,23 @@ pub async fn bidangs_of_user(
 }
 
 /// Muat hak bidang user dari roles + pivot `bidang_user`.
+///
+/// Bila middleware sudah mengambil role user yang sama pada request ini,
+/// status adminnya dipakai ulang tanpa query role; daftar bidang tetap
+/// diambil dari database. Selain itu role diambil seperti sebelumnya.
 pub async fn access_for(pool: &MySqlPool, user_id: u64) -> Result<BidangAccess, ApiError> {
+    if let Some(ctx) = crate::request_context::current() {
+        if ctx.user.user_id == user_id {
+            let is_admin = ctx.is_admin();
+            let bidangs = if is_admin {
+                semua_bidang(pool).await
+            } else {
+                bidangs_of_user(pool, user_id, &[]).await
+            }
+            .map_err(internal)?;
+            return Ok(BidangAccess { is_admin, bidangs });
+        }
+    }
     let roles = auth::login::roles_of(pool, user_id).await.map_err(internal)?;
     let bidangs = bidangs_of_user(pool, user_id, &roles)
         .await

@@ -74,7 +74,23 @@ fn not_found_as_server_error() -> ApiError {
 }
 
 /// Admin: user yang memiliki role bernama `admin`.
+///
+/// Bila middleware sudah mengambil role user yang sama pada request ini,
+/// hasilnya dipakai ulang tanpa query; selain itu role diambil dari database
+/// seperti sebelumnya.
 pub async fn require_admin(pool: &MySqlPool, user_id: u64) -> Result<(), ApiError> {
+    if let Some(ctx) = crate::request_context::current() {
+        if ctx.user.user_id == user_id {
+            return if ctx.is_admin() {
+                Ok(())
+            } else {
+                Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Akses ditolak. Route ini hanya dapat diakses oleh admin.",
+                ))
+            };
+        }
+    }
     let roles = auth::login::roles_of(pool, user_id)
         .await
         .map_err(internal)?;

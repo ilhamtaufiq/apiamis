@@ -855,6 +855,9 @@ pub async fn store(State(state): State<AppState>, request: Request) -> Result<Re
         media::remove_dirs(&pending.new_dirs).await;
         return Err(internal(e));
     }
+    // Setting bisa mengubah flag maintenance; cache middleware dibuang agar
+    // perubahan langsung berlaku tanpa menunggu TTL.
+    state.baseline_cache.invalidate_maintenance();
     media::remove_dirs(&pending.old_dirs).await;
 
     lookup::index(State(state.clone()), headers.clone())
