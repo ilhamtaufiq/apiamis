@@ -2025,31 +2025,6 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
-        uri: "api/master-fase-pekerjaan",
-        methods: &["GET", "HEAD"],
-        name: Some("master-fase-pekerjaan.index"),
-    },
-    RouteEntry {
-        uri: "api/master-fase-pekerjaan",
-        methods: &["POST"],
-        name: Some("master-fase-pekerjaan.store"),
-    },
-    RouteEntry {
-        uri: "api/master-fase-pekerjaan/{master_fase_pekerjaan}",
-        methods: &["GET", "HEAD"],
-        name: Some("master-fase-pekerjaan.show"),
-    },
-    RouteEntry {
-        uri: "api/master-fase-pekerjaan/{master_fase_pekerjaan}",
-        methods: &["PUT", "PATCH"],
-        name: Some("master-fase-pekerjaan.update"),
-    },
-    RouteEntry {
-        uri: "api/master-fase-pekerjaan/{master_fase_pekerjaan}",
-        methods: &["DELETE"],
-        name: Some("master-fase-pekerjaan.destroy"),
-    },
-    RouteEntry {
         uri: "api/document-types",
         methods: &["GET", "HEAD"],
         name: None,

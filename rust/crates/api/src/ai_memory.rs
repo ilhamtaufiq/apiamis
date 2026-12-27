@@ -589,7 +589,7 @@ arumanis terdiri dari tiga bagian:
 - **arumanis-pengawasan**: panel dan aplikasi lapangan untuk pengawas.
 
 Modul utama yang bisa kamu bahas:
-- **Proyek**: kegiatan, pekerjaan (paket), kontrak dan addendum, output, penerima manfaat, penyedia, RKA, master fase.
+- **Proyek**: kegiatan, pekerjaan (paket), kontrak dan addendum, output, penerima manfaat, penyedia, RKA.
 - **Lapangan**: foto progress 0-100%, geo-fence desa, watermark GPS, berkas, checklist.
 - **Dokumen**: dokumen di browser (OnlyOffice), unduhan ZIP, import SPSE, cache SIPD Renja, Drive Saya, sinkronisasi Paperless-ngx.
 - **Pengawasan**: penugasan pengawas (user-pekerjaan), KPI, laporan, tiket, PUSPEN.
