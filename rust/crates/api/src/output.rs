@@ -106,16 +106,25 @@ async fn resource(pool: &MySqlPool, row: &OutRow) -> Result<Value, ApiError> {
         .await
         .map_err(internal)?
     {
-        Some(p) => pekerjaan::to_resource(
-            &p,
-            &pekerjaan::Loaded::empty(pekerjaan::Mode {
-                summary: false,
-                unbounded: false,
-            }),
-        ),
+        Some(p) => pekerjaan_resource(&p),
         None => Value::Null,
     };
-    Ok(json!({
+    Ok(resource_with(row, pekerjaan_json))
+}
+
+/// Relasi `pekerjaan` pada `OutputResource`: resource pekerjaan tanpa relasi turunan.
+fn pekerjaan_resource(p: &pekerjaan::PekerjaanRow) -> Value {
+    pekerjaan::to_resource(
+        p,
+        &pekerjaan::Loaded::empty(pekerjaan::Mode {
+            summary: false,
+            unbounded: false,
+        }),
+    )
+}
+
+fn resource_with(row: &OutRow, pekerjaan_json: Value) -> Value {
+    json!({
         "id": row.id,
         "pekerjaan_id": row.pekerjaan_id,
         "komponen": row.komponen,
@@ -125,7 +134,33 @@ async fn resource(pool: &MySqlPool, row: &OutRow) -> Result<Value, ApiError> {
         "pekerjaan": pekerjaan_json,
         "created_at": iso8601_utc(row.created_at),
         "updated_at": iso8601_utc(row.updated_at),
-    }))
+    })
+}
+
+/// `OutputResource` untuk satu halaman daftar: relasi `pekerjaan` diambil satu
+/// query untuk semua baris (id didedup), bukan `pekerjaan::find` per baris.
+/// Pekerjaan yang tidak ditemukan tetap null, urutan baris tidak berubah.
+async fn resources(pool: &MySqlPool, rows: &[OutRow]) -> Result<Vec<Value>, ApiError> {
+    let mut pekerjaan_ids: Vec<u64> = rows.iter().map(|r| r.pekerjaan_id as u64).collect();
+    pekerjaan_ids.sort_unstable();
+    pekerjaan_ids.dedup();
+    let found = pekerjaan::find_many(pool, &pekerjaan_ids)
+        .await
+        .map_err(internal)?;
+    let by_id: HashMap<u64, Value> = found
+        .values()
+        .map(|p| (p.id, pekerjaan_resource(p)))
+        .collect();
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let pekerjaan_json = by_id
+                .get(&(row.pekerjaan_id as u64))
+                .cloned()
+                .unwrap_or(Value::Null);
+            resource_with(row, pekerjaan_json)
+        })
+        .collect())
 }
 
 /// Pembatasan per pekerjaan (T36), sama dengan penerima dan berkas. `table` adalah nama tabel atau alias output di query.
@@ -464,10 +499,7 @@ pub async fn index(
         .collect::<Result<Vec<_>, _>>()
         .map_err(internal)?;
 
-    let mut data = Vec::with_capacity(rows.len());
-    for row in &rows {
-        data.push(resource(&state.pool, row).await?);
-    }
+    let data = resources(&state.pool, &rows).await?;
     if all {
         return Ok(Json(json!({ "data": data })).into_response());
     }
