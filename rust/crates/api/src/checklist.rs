@@ -212,26 +212,81 @@ pub(crate) struct CheckRow {
 }
 
 pub(crate) async fn checks_for(pool: &MySqlPool, pekerjaan_id: u64) -> Result<Vec<CheckRow>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT checklist_item_id, is_checked, CAST(checked_at AS CHAR) AS checked_at, \
-         CAST(updated_at AS CHAR) AS updated_at, checked_by, notes FROM pekerjaan_checklist \
-         WHERE pekerjaan_id = ?",
-    )
-    .bind(pekerjaan_id)
-    .fetch_all(pool)
-    .await?;
-    rows.iter()
-        .map(|r| {
-            Ok(CheckRow {
-                item_id: r.try_get("checklist_item_id")?,
-                is_checked: r.try_get("is_checked")?,
-                checked_at: r.try_get("checked_at")?,
-                updated_at: r.try_get("updated_at")?,
-                checked_by: r.try_get("checked_by")?,
-                notes: r.try_get("notes")?,
-            })
-        })
-        .collect()
+    Ok(checks_for_many(pool, &[pekerjaan_id])
+        .await?
+        .remove(&pekerjaan_id)
+        .unwrap_or_default())
+}
+
+/// Baris checklist banyak pekerjaan sekaligus (satu query per chunk 1000 id),
+/// dikelompokkan per pekerjaan. Urutan baris di dalam kelompok mengikuti
+/// urutan database seperti query per pekerjaan sebelumnya.
+pub(crate) async fn checks_for_many(
+    pool: &MySqlPool,
+    pekerjaan_ids: &[u64],
+) -> Result<HashMap<u64, Vec<CheckRow>>, sqlx::Error> {
+    let mut uniq: Vec<u64> = pekerjaan_ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out: HashMap<u64, Vec<CheckRow>> =
+        uniq.iter().map(|id| (*id, Vec::new())).collect();
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(pekerjaan_id AS UNSIGNED) AS pekerjaan_id, checklist_item_id, is_checked, \
+             CAST(checked_at AS CHAR) AS checked_at, CAST(updated_at AS CHAR) AS updated_at, \
+             checked_by, notes FROM pekerjaan_checklist WHERE pekerjaan_id IN ({}) \
+             ORDER BY pekerjaan_id",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await? {
+            let pid: u64 = r.try_get("pekerjaan_id")?;
+            if let Some(list) = out.get_mut(&pid) {
+                list.push(CheckRow {
+                    item_id: r.try_get("checklist_item_id")?,
+                    is_checked: r.try_get("is_checked")?,
+                    checked_at: r.try_get("checked_at")?,
+                    updated_at: r.try_get("updated_at")?,
+                    checked_by: r.try_get("checked_by")?,
+                    notes: r.try_get("notes")?,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Nama banyak user sekaligus (satu query per chunk 1000 id) jadi map.
+/// User yang tidak ada atau namanya null tidak masuk map (pemanggil
+/// mengirim null, seperti `user_name`).
+pub(crate) async fn user_names(
+    pool: &MySqlPool,
+    ids: &[u64],
+) -> Result<HashMap<u64, String>, sqlx::Error> {
+    let mut uniq: Vec<u64> = ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out = HashMap::with_capacity(uniq.len());
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(id AS UNSIGNED) AS id, name FROM users WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await? {
+            let id: u64 = r.try_get("id")?;
+            if let Some(name) = r.try_get::<Option<String>, _>("name")? {
+                out.insert(id, name);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) async fn user_name(pool: &MySqlPool, id: u64) -> Result<Option<String>, sqlx::Error> {
@@ -242,13 +297,42 @@ pub(crate) async fn user_name(pool: &MySqlPool, id: u64) -> Result<Option<String
         .map(Option::flatten)
 }
 
-/// Bentuk `pekerjaan-checklist` untuk satu pekerjaan, termasuk pencatatan pembaruan terakhir.
-pub async fn pekerjaan_entry(
+/// Bentuk `pekerjaan-checklist` satu halaman pekerjaan: checks satu query
+/// `pekerjaan_id IN (...)` dan nama pengubah satu query `id IN (...)`,
+/// bukan satu query per pekerjaan dan per item tercentang.
+pub async fn pekerjaan_entries(
     pool: &MySqlPool,
+    rows: &[PekerjaanRowLite],
+    items: &[ItemRow],
+) -> Result<Vec<Value>, sqlx::Error> {
+    let ids: Vec<u64> = rows.iter().map(|p| p.id).collect();
+    let checks_map = checks_for_many(pool, &ids).await?;
+    let user_ids: Vec<u64> = checks_map
+        .values()
+        .flat_map(|list| list.iter().filter_map(|c| c.checked_by))
+        .collect();
+    let names = user_names(pool, &user_ids).await?;
+    Ok(rows
+        .iter()
+        .map(|p| {
+            pekerjaan_entry_with(
+                p,
+                items,
+                checks_map.get(&p.id).map(Vec::as_slice).unwrap_or(&[]),
+                &names,
+            )
+        })
+        .collect())
+}
+
+/// Bentuk `pekerjaan-checklist` untuk satu pekerjaan dari checks dan nama
+/// pengubah yang sudah dimuat, termasuk pencatatan pembaruan terakhir.
+fn pekerjaan_entry_with(
     p: &PekerjaanRowLite,
     items: &[ItemRow],
-) -> Result<Value, sqlx::Error> {
-    let checks = checks_for(pool, p.id).await?;
+    checks: &[CheckRow],
+    names: &HashMap<u64, String>,
+) -> Value {
     let mut checklist = serde_json::Map::new();
     let mut latest_at: Option<String> = None;
     let mut latest_by: Option<u64> = None;
@@ -259,10 +343,7 @@ pub async fn pekerjaan_entry(
         // `$data?->updated_at ?? $data?->checked_at`
         let updated_at = data.and_then(|c| c.updated_at.clone().or_else(|| c.checked_at.clone()));
         let checked_by = data.and_then(|c| c.checked_by);
-        let checked_by_name = match checked_by {
-            Some(uid) => user_name(pool, uid).await?,
-            None => None,
-        };
+        let checked_by_name = checked_by.and_then(|uid| names.get(&uid).cloned());
 
         checklist.insert(
             item.id.to_string(),
@@ -286,7 +367,7 @@ pub async fn pekerjaan_entry(
         }
     }
 
-    Ok(json!({
+    json!({
         "id": p.id,
         "nama_paket": p.nama_paket,
         "kegiatan": p.kegiatan.as_ref().map(|(id, nama)| json!({
@@ -298,7 +379,7 @@ pub async fn pekerjaan_entry(
         "last_updated_at": latest_at,
         "last_updated_by": latest_by,
         "last_updated_by_name": latest_by_name,
-    }))
+    })
 }
 
 /// `GET /api/pekerjaan-checklist`: `{columns, data, meta}` dengan `meta` paginator Laravel
@@ -337,14 +418,9 @@ pub async fn pekerjaan_index(
         .await
         .map_err(internal)?;
 
-    let mut data = Vec::with_capacity(rows.len());
-    for p in &rows {
-        data.push(
-            pekerjaan_entry(&state.pool, p, &items)
-                .await
-                .map_err(internal)?,
-        );
-    }
+    let data = pekerjaan_entries(&state.pool, &rows, &items)
+        .await
+        .map_err(internal)?;
 
     let count = rows.len() as u64;
     let from = (count > 0).then(|| (page - 1) * per_page + 1);

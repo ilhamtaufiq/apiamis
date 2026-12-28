@@ -184,6 +184,96 @@ pub(crate) async fn with_dokumen(state: &AppState, p: &PenyediaRow) -> Result<Va
     Ok(to_resource(p, docs))
 }
 
+/// Banyak penyedia sekaligus berdasarkan id (satu query per chunk 1000 id).
+/// Id yang tidak ditemukan tidak ada di hasil (pemanggil mengirim null).
+pub async fn find_many(
+    pool: &MySqlPool,
+    ids: &[u64],
+) -> Result<HashMap<u64, PenyediaRow>, sqlx::Error> {
+    let mut uniq: Vec<u64> = ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out = HashMap::with_capacity(uniq.len());
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT {SELECT_COLS} FROM tbl_penyedia WHERE id IN ({})",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await? {
+            let row = map_row(r)?;
+            out.insert(row.id, row);
+        }
+    }
+    Ok(out)
+}
+
+/// Dokumen banyak penyedia sekaligus (satu query media per chunk 1000 id),
+/// dikelompokkan per penyedia, urut `order_column` lalu `id` di dalam
+/// kelompoknya, sama seperti `dokumen` per penyedia.
+pub async fn dokumen_many(
+    pool: &MySqlPool,
+    app_url: &str,
+    penyedia_ids: &[u64],
+) -> Result<HashMap<u64, Vec<Value>>, sqlx::Error> {
+    let mut uniq: Vec<u64> = penyedia_ids.to_vec();
+    uniq.sort_unstable();
+    uniq.dedup();
+    let mut out: HashMap<u64, Vec<Value>> = uniq.iter().map(|id| (*id, Vec::new())).collect();
+    for chunk in uniq.chunks(1000) {
+        let sql = format!(
+            "SELECT CAST(model_id AS UNSIGNED) AS model_id, id, disk, file_name, mime_type, size FROM media \
+             WHERE model_type = 'App\\\\Models\\\\Penyedia' AND model_id IN ({}) \
+             AND collection_name = 'penyedia/dokumen' ORDER BY model_id, order_column, id",
+            crate::pekerjaan_rel::in_placeholders(chunk.len())
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(id);
+        }
+        for r in &q.fetch_all(pool).await? {
+            let model_id: u64 = r.try_get("model_id")?;
+            let media_id: u64 = r.try_get("id")?;
+            let disk: String = r.try_get("disk")?;
+            let file_name: String = r.try_get("file_name")?;
+            let mime: String = r.try_get("mime_type")?;
+            let size: u64 = r.try_get("size")?;
+            let url = (disk == "public").then(|| {
+                format!(
+                    "{}/storage/{media_id}/{file_name}",
+                    app_url.trim_end_matches('/')
+                )
+            });
+            if let Some(list) = out.get_mut(&model_id) {
+                list.push(dokumen_resource(media_id, &file_name, &mime, size, url));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `PenyediaResource` dengan dokumen untuk banyak id sekaligus: dua query
+/// (penyedia + media) per chunk, bukan dua query per penyedia. Id yang tidak
+/// ditemukan tidak ada di hasil (pemanggil mengirim null, seperti `find`).
+pub(crate) async fn with_dokumen_many(
+    state: &AppState,
+    ids: &[u64],
+) -> Result<HashMap<u64, Value>, sqlx::Error> {
+    let rows = find_many(&state.pool, ids).await?;
+    let found: Vec<u64> = rows.keys().copied().collect();
+    let mut docs = dokumen_many(&state.pool, &state.app_url, &found).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, p)| {
+            let d = docs.remove(&id).unwrap_or_default();
+            (id, to_resource(&p, d))
+        })
+        .collect())
+}
+
 pub async fn index(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -202,10 +292,12 @@ pub async fn index(
         )
         .await
         .map_err(internal)?;
-        let mut data = Vec::with_capacity(rows.len());
-        for p in &rows {
-            data.push(with_dokumen(&state, p).await.map_err(internal)?);
-        }
+        let ids: Vec<u64> = rows.iter().map(|p| p.id).collect();
+        let mut by_id = with_dokumen_many(&state, &ids).await.map_err(internal)?;
+        let data: Vec<Value> = rows
+            .iter()
+            .filter_map(|p| by_id.remove(&p.id))
+            .collect();
         return Ok(Json(json!({ "data": data })));
     }
 
@@ -214,10 +306,12 @@ pub async fn index(
     let (rows, total) = list(&state.pool, &filter, Some((params.per_page, offset)))
         .await
         .map_err(internal)?;
-    let mut data = Vec::with_capacity(rows.len());
-    for p in &rows {
-        data.push(with_dokumen(&state, p).await.map_err(internal)?);
-    }
+    let ids: Vec<u64> = rows.iter().map(|p| p.id).collect();
+    let mut by_id = with_dokumen_many(&state, &ids).await.map_err(internal)?;
+    let data: Vec<Value> = rows
+        .iter()
+        .filter_map(|p| by_id.remove(&p.id))
+        .collect();
     let base = format!("{}/api/penyedia", state.app_url.trim_end_matches('/'));
     Ok(Json(pagination::paginate(data, total, params, &base)))
 }
