@@ -122,7 +122,16 @@ pub async fn check(State(state): State<AppState>, req: Request<Body>, next: Next
         return next.run(req).await;
     }
 
-    match is_enabled_db(&state.pool).await {
+    // Flag di-cache 10 detik di AppState (diinvalidasi saat setting ditulis
+    // lewat API); perubahan langsung di database terlihat maks setelah TTL.
+    let enabled = match state.baseline_cache.maintenance() {
+        Some(cached) => Ok(cached),
+        None => is_enabled_db(&state.pool).await.map(|enabled| {
+            state.baseline_cache.store_maintenance(enabled);
+            enabled
+        }),
+    };
+    match enabled {
         Ok(false) => return next.run(req).await,
         Ok(true) => {}
         Err(e) => return crate::desa::internal(e).into_response(),

@@ -2299,6 +2299,7 @@ pub async fn sync(
     let mut tx = state.pool.begin().await.map_err(internal)?;
     let sum = run(&mut tx, Some(user.user_id), &opts, &headers).await?;
     tx.commit().await.map_err(internal)?;
+    state.baseline_cache.invalidate_rules();
 
     let body = json!({
         "message": MESSAGE,

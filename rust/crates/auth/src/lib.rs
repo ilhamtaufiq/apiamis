@@ -56,11 +56,18 @@ pub async fn authenticate(pool: &MySqlPool, bearer: &str) -> Result<AuthUser, Au
     // Laravel menyimpan `created_at`/`expires_at` dalam UTC (`app.timezone` = UTC), jadi
     // pembandingan memakai UTC_TIMESTAMP(), bukan NOW() yang mengikuti zona server DB.
     let max_age = token_max_age_minutes();
+    // Satu query: token + keberadaan user pemiliknya (LEFT JOIN), menggantikan
+    // SELECT token lalu SELECT 1 users. Urutan penolakan di `check_token_row`
+    // sama seperti sebelumnya: tipe/hash salah -> Invalid, kedaluwarsa ->
+    // Expired, user hilang -> Invalid.
     let row = sqlx::query(
-        "SELECT token, tokenable_type, tokenable_id, abilities, \
-         CAST((expires_at IS NOT NULL AND expires_at < UTC_TIMESTAMP()) \
-           OR (? IS NOT NULL AND created_at <= UTC_TIMESTAMP() - INTERVAL ? MINUTE) AS SIGNED) AS expired \
-         FROM personal_access_tokens WHERE id = ?",
+        "SELECT t.token, t.tokenable_type, t.tokenable_id, t.abilities, \
+         CAST((t.expires_at IS NOT NULL AND t.expires_at < UTC_TIMESTAMP()) \
+           OR (? IS NOT NULL AND t.created_at <= UTC_TIMESTAMP() - INTERVAL ? MINUTE) AS SIGNED) AS expired, \
+         CAST(u.id IS NOT NULL AS SIGNED) AS user_exists \
+         FROM personal_access_tokens t \
+         LEFT JOIN users u ON u.id = t.tokenable_id \
+         WHERE t.id = ?",
     )
     .bind(max_age)
     .bind(max_age.unwrap_or(0))
@@ -74,22 +81,15 @@ pub async fn authenticate(pool: &MySqlPool, bearer: &str) -> Result<AuthUser, Au
     let user_id: u64 = row.try_get("tokenable_id")?;
     let abilities_raw: Option<String> = row.try_get("abilities")?;
     let expired: i64 = row.try_get("expired")?;
+    let user_exists: i64 = row.try_get("user_exists")?;
 
-    if tokenable_type != USER_TOKENABLE_TYPE || !verify_token(&stored_hash, plain) {
-        return Err(AuthError::Invalid);
-    }
-    if expired != 0 {
-        return Err(AuthError::Expired);
-    }
-
-    let user_exists = sqlx::query("SELECT 1 FROM users WHERE id = ?")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await?
-        .is_some();
-    if !user_exists {
-        return Err(AuthError::Invalid);
-    }
+    check_token_row(
+        &tokenable_type,
+        &stored_hash,
+        plain,
+        expired != 0,
+        user_exists != 0,
+    )?;
 
     let abilities = abilities_raw
         .as_deref()
@@ -101,6 +101,28 @@ pub async fn authenticate(pool: &MySqlPool, bearer: &str) -> Result<AuthUser, Au
         token_id,
         abilities,
     })
+}
+
+/// Urutan penolakan baris token, sama seperti alur dua query sebelumnya:
+/// tipe/hash salah lebih dulu, lalu kedaluwarsa, lalu user yang hilang.
+/// Token kedaluwarsa milik user yang sudah dihapus tetap `Expired`.
+fn check_token_row(
+    tokenable_type: &str,
+    stored_hash: &str,
+    plain: &str,
+    expired: bool,
+    user_exists: bool,
+) -> Result<(), AuthError> {
+    if tokenable_type != USER_TOKENABLE_TYPE || !verify_token(stored_hash, plain) {
+        return Err(AuthError::Invalid);
+    }
+    if expired {
+        return Err(AuthError::Expired);
+    }
+    if !user_exists {
+        return Err(AuthError::Invalid);
+    }
+    Ok(())
 }
 
 /// Memecah `{id}|{plain}`. Mengembalikan `None` jika format tidak sesuai.
@@ -153,5 +175,32 @@ mod tests {
         let stored = hash_token("secret-token");
         assert!(verify_token(&stored, "secret-token"));
         assert!(!verify_token(&stored, "other-token"));
+    }
+
+    #[test]
+    fn token_row_rejection_order_matches_two_query_flow() {
+        let stored = hash_token("secret-token");
+        // Token sah, user ada.
+        assert!(check_token_row(USER_TOKENABLE_TYPE, &stored, "secret-token", false, true).is_ok());
+        // Hash salah: Invalid walaupun kedaluwarsa dan user hilang.
+        assert!(matches!(
+            check_token_row(USER_TOKENABLE_TYPE, &stored, "salah", true, false),
+            Err(AuthError::Invalid)
+        ));
+        // Tipe tokenable salah: Invalid.
+        assert!(matches!(
+            check_token_row("App\\Models\\Lain", &stored, "secret-token", false, true),
+            Err(AuthError::Invalid)
+        ));
+        // Kedaluwarsa dinilai sebelum user hilang.
+        assert!(matches!(
+            check_token_row(USER_TOKENABLE_TYPE, &stored, "secret-token", true, false),
+            Err(AuthError::Expired)
+        ));
+        // User hilang (token dicabut lewat penghapusan user): Invalid.
+        assert!(matches!(
+            check_token_row(USER_TOKENABLE_TYPE, &stored, "secret-token", false, false),
+            Err(AuthError::Invalid)
+        ));
     }
 }

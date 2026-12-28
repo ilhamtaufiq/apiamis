@@ -643,6 +643,7 @@ pub async fn store(
     )
     .await?;
     tx.commit().await.map_err(internal)?;
+    state.baseline_cache.invalidate_rules();
 
     Ok((StatusCode::CREATED, Json(Value::Object(out))).into_response())
 }
@@ -723,6 +724,7 @@ pub async fn update(
     )
     .await?;
     tx.commit().await.map_err(internal)?;
+    state.baseline_cache.invalidate_rules();
 
     Ok(Json(Value::Object(after_json)).into_response())
 }
@@ -753,6 +755,7 @@ pub async fn destroy(
     )
     .await?;
     tx.commit().await.map_err(internal)?;
+    state.baseline_cache.invalidate_rules();
 
     Ok((
         StatusCode::OK,

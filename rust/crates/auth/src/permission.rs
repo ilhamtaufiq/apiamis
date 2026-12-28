@@ -264,6 +264,33 @@ fn is_admin_only_mutation(method: &str, path: &str) -> bool {
         .any(|(m, pattern)| method.eq_ignore_ascii_case(m) && matches_pattern(pattern, path))
 }
 
+/// Keputusan yang sudah pasti tanpa rule DB: admin, whitelist, layanan
+/// mandiri, dan mutasi admin-only dinilai sebelum rule, jadi middleware boleh
+/// melewati fetch rule untuk kasus ini. `None` berarti keputusan bergantung
+/// pada rule (termasuk `SELF_CHECK_PATHS`, yang rule cocoknya tetap berlaku
+/// lebih dulu) dan caller wajib mengambil rule aktif seperti biasa.
+pub fn decide_without_rules(is_admin: bool, raw_path: &str, method: &str) -> Option<Decision> {
+    if is_admin {
+        return Some(Decision::Allow);
+    }
+    let path = normalize_path(raw_path);
+    if WHITELIST.contains(&path.as_str()) {
+        return Some(Decision::Allow);
+    }
+    if method.eq_ignore_ascii_case("GET") && WHITELIST_GET_ONLY.contains(&path.as_str()) {
+        return Some(Decision::Allow);
+    }
+    if is_self_service(method, &path) {
+        return Some(Decision::Allow);
+    }
+    let is_self_check =
+        method.eq_ignore_ascii_case("POST") && SELF_CHECK_PATHS.contains(&path.as_str());
+    if !is_self_check && is_admin_only_mutation(method, &path) {
+        return Some(Decision::DenyAdminOnly);
+    }
+    None
+}
+
 /// Keputusan akses. `rules` berisi rule aktif untuk `method` saja.
 pub fn decide(
     is_admin: bool,
@@ -272,24 +299,12 @@ pub fn decide(
     method: &str,
     rules: &[RouteRule],
 ) -> Decision {
-    if is_admin {
-        return Decision::Allow;
+    if let Some(decision) = decide_without_rules(is_admin, raw_path, method) {
+        return decision;
     }
     let path = normalize_path(raw_path);
-    if WHITELIST.contains(&path.as_str()) {
-        return Decision::Allow;
-    }
-    if method.eq_ignore_ascii_case("GET") && WHITELIST_GET_ONLY.contains(&path.as_str()) {
-        return Decision::Allow;
-    }
-    if is_self_service(method, &path) {
-        return Decision::Allow;
-    }
     let is_self_check =
         method.eq_ignore_ascii_case("POST") && SELF_CHECK_PATHS.contains(&path.as_str());
-    if !is_self_check && is_admin_only_mutation(method, &path) {
-        return Decision::DenyAdminOnly;
-    }
     if let Some(rule) = find_rule(rules, &path) {
         if rule.allowed_roles.is_empty() {
             // Rule mutasi tanpa role bukan izin untuk semua orang: itu konfigurasi
@@ -735,6 +750,55 @@ mod tests {
             decide(false, &roles(&["operator"]), "/api/kanban/cards", "GET", &[]),
             Decision::Allow
         );
+    }
+
+
+    #[test]
+    fn decide_without_rules_only_short_circuits_rule_independent_cases() {
+        // Kasus yang keputusannya tidak bergantung rule: hasil sama walaupun
+        // ada rule yang cocok dan menolak.
+        let denying = [
+            rule("/auth/me", "GET", &["manager"]),
+            rule("/catatan", "POST", &["admin"]),
+            rule("/users", "POST", &["operator"]),
+            rule("/app-settings", "GET", &["manager"]),
+        ];
+        for (is_admin, path, method, want) in [
+            (true, "/api/users", "DELETE", Decision::Allow),
+            (false, "/api/auth/me", "GET", Decision::Allow),
+            (false, "/api/app-settings", "GET", Decision::Allow),
+            (false, "/api/catatan", "POST", Decision::Allow),
+            (false, "/api/users", "POST", Decision::DenyAdminOnly),
+            (false, "/api/app-settings", "POST", Decision::DenyAdminOnly),
+        ] {
+            assert_eq!(
+                decide_without_rules(is_admin, path, method),
+                Some(want.clone()),
+                "{method} {path}"
+            );
+            assert_eq!(
+                decide(is_admin, &roles(&["operator"]), path, method, &denying),
+                want,
+                "{method} {path} dengan rule menolak"
+            );
+        }
+        // Kasus yang bergantung rule tidak boleh diputuskan tanpa rule:
+        // check-access (rule cocok berlaku lebih dulu), GET/mutasi biasa,
+        // dan GET segmen admin-only (rule bisa memberi akses baca).
+        for (path, method) in [
+            ("/api/route-permissions/check-access", "POST"),
+            ("/api/menu-permissions/check-access", "POST"),
+            ("/api/pekerjaan", "GET"),
+            ("/api/pekerjaan", "POST"),
+            ("/api/users", "GET"),
+            ("/api/catatan/7", "PATCH"),
+        ] {
+            assert_eq!(
+                decide_without_rules(false, path, method),
+                None,
+                "{method} {path} harus mengambil rule dulu"
+            );
+        }
     }
 
     /// Matriks role × route. Hasil yang diharapkan mengikuti urutan keputusan Laravel.

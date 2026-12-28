@@ -134,6 +134,7 @@ pub mod progress_write;
 pub mod public_routes;
 pub mod quality_insight;
 pub mod ratelimit;
+pub mod request_context;
 pub mod roles;
 pub mod search;
 pub mod search_index;
@@ -227,6 +228,9 @@ pub struct AppState {
     pub session: session::SessionCookie,
     /// Kanal event real-time Lounge (long-poll).
     pub lounge: std::sync::Arc<lounge::LoungeHub>,
+    /// Cache baseline middleware: rule route permission + flag maintenance
+    /// (TTL pendek, lihat `request_context`). Token/role tidak di-cache.
+    pub baseline_cache: std::sync::Arc<request_context::BaselineCache>,
 }
 
 impl AppState {
@@ -237,17 +241,28 @@ impl AppState {
             limiter: std::sync::Arc::new(ratelimit::Limiter::default()),
             session: session::SessionCookie::from_env(),
             lounge: lounge::LoungeHub::new(),
+            baseline_cache: std::sync::Arc::new(request_context::BaselineCache::new()),
         }
     }
 }
 
 /// Memastikan header `Authorization: Bearer <token>` valid. Dipakai handler yang butuh login.
+///
+/// Bila middleware route permission sudah mengautentikasi token yang sama pada
+/// request ini, hasilnya dipakai ulang dari konteks request tanpa query.
+/// Jalur tanpa middleware (storage guard, CLI) atau token yang berbeda tetap
+/// diautentikasi ke database seperti sebelumnya.
 pub async fn require_auth(
     state: &AppState,
     headers: &axum::http::HeaderMap,
 ) -> Result<auth::AuthUser, ApiError> {
     let token = session::token_from_headers(headers, &state.session)
         .ok_or_else(ApiError::unauthenticated)?;
+    if let Some(ctx) = request_context::current() {
+        if ctx.matches_token(&token) {
+            return Ok(ctx.user);
+        }
+    }
     auth::authenticate(&state.pool, &token)
         .await
         .map_err(|_| ApiError::unauthenticated())
