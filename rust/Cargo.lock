@@ -144,6 +144,7 @@ dependencies = [
  "hmac",
  "image",
  "lettre",
+ "libc",
  "lopdf",
  "md-5 0.10.6",
  "ort",

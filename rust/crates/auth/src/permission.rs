@@ -50,6 +50,7 @@ pub const SELF_CHECK_PATHS: &[&str] = &[
 /// tetapi rule DB yang cocok tetap bisa memberi akses baca (perilaku lama);
 /// mutasi di segmen ini ditolak sebelum rule lewat daftar di bawah.
 pub const ADMIN_ONLY_ROUTES: &[&str] = &[
+    "/backup-disks",
     "/users",
     "/roles",
     "/permissions",
@@ -684,6 +685,26 @@ mod tests {
             decide(false, &roles(&["user"]), "/api/catatan/7", "PATCH", &[]),
             Decision::DenyMutationWithoutRule
         );
+    }
+
+    #[test]
+    #[test]
+    fn disk_backup_routes_admin_only() {
+        for path in [
+            "/api/backup-disks",
+            "/api/backup-disks/backup1/entries",
+            "/api/backup-disks/backup2/download",
+        ] {
+            assert_eq!(
+                decide(false, &roles(&["operator"]), path, "GET", &[]),
+                Decision::DenyAdminOnly,
+                "GET {path} harus khusus admin"
+            );
+            assert_eq!(
+                decide(true, &roles(&[]), path, "GET", &[]),
+                Decision::Allow
+            );
+        }
     }
 
     #[test]

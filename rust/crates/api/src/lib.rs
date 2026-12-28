@@ -22,6 +22,7 @@ pub mod auth_oauth;
 pub mod auth_profile;
 pub mod auth_routes;
 pub mod berita_acara;
+pub mod backup_disk;
 pub mod berkas;
 pub mod berkas_upload_url;
 pub mod blog;
@@ -878,6 +879,9 @@ pub fn app(config: &Config, state: AppState) -> Router {
             "/api/app-settings/mail-templates/{key}/test",
             post(app_settings_mail::mail_template_test),
         )
+        .route("/api/backup-disks", get(backup_disk::index))
+        .route("/api/backup-disks/{disk}/entries", get(backup_disk::entries))
+        .route("/api/backup-disks/{disk}/download", get(backup_disk::download))
         .route("/api/app-settings/backups", get(app_settings::backups_index))
         .route(
             "/api/app-settings/backups",
