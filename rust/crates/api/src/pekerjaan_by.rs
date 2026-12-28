@@ -244,18 +244,18 @@ pub async fn media(
     }
 
     let app_url = state.app_url.as_str();
-    let mut foto = Vec::new();
-    for row in foto::rows_for_pekerjaan(&state.pool, id as i64).await? {
-        foto.push(foto::nested_resource(&state.pool, app_url, &row).await?);
-    }
+    let foto_rows = foto::rows_for_pekerjaan(&state.pool, id as i64).await?;
+    let foto = foto::nested_resources(&state.pool, app_url, &foto_rows).await?;
 
     // Berkas pekerjaan ini plus mirror berkas kontrak satu sumber dari kontrak
     // yang memuat pekerjaan ini (sama dengan relasi berkas pada detail).
-    let mut berkas_out = Vec::new();
-    for row in berkas::rows_for_pekerjaan(&state.pool, id as i64).await? {
-        let mirror = row.pekerjaan_id != id as i64;
-        berkas_out.push(berkas::resource_mirror(&state.pool, app_url, &row, false, mirror).await?);
-    }
+    let berkas_rows = berkas::rows_for_pekerjaan(&state.pool, id as i64).await?;
+    let mirrors: Vec<bool> = berkas_rows
+        .iter()
+        .map(|row| row.pekerjaan_id != id as i64)
+        .collect();
+    let berkas_out =
+        berkas::resources_mirror(&state.pool, app_url, &berkas_rows, false, true, &mirrors).await?;
 
     Ok(Json(json!({ "foto": foto, "berkas": berkas_out })).into_response())
 }

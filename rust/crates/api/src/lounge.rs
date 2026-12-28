@@ -664,19 +664,19 @@ const SELECT_COMMENT: &str =
             u.name AS user_name, u.avatar AS user_avatar \
      FROM tbl_lounge_comment c LEFT JOIN users u ON u.id = c.user_id";
 
-async fn story_to_json(
-    pool: &MySqlPool,
+/// Baris story menjadi JSON dasar; media pertama diambil pemanggil
+/// (batch untuk feed, tunggal untuk story lengkap) supaya feed tidak
+/// menjalankan satu query media per story.
+fn story_to_json(
     app_url: &str,
     r: &sqlx::mysql::MySqlRow,
+    media_pertama: Option<&media::MediaInfo>,
 ) -> Result<Value, ApiError> {
     let id: i64 = r.try_get("id").map_err(internal)?;
     let base = app_url.trim_end_matches('/');
-    let media_pertama = media::first_media(pool, STORY_MODEL, id as u64, STORY_COLLECTION)
-        .await
-        .map_err(internal)?;
     // `foto_url` dipertahankan untuk klien lama dan hanya terisi untuk gambar;
     // `lampiran` membawa jenis/nama/ukuran agar dokumen tampil sebagai kartu berkas.
-    let (foto_url, lampiran) = match &media_pertama {
+    let (foto_url, lampiran) = match media_pertama {
         Some(m) => {
             let url = format!("{base}/storage/{}/{}", m.id, m.file_name);
             let gambar = m.mime_type.starts_with("image/");
@@ -819,7 +819,10 @@ async fn story_lengkap(state: &AppState, penonton: u64, id: i64) -> Result<Value
         .map_err(internal)?
         .ok_or_else(ApiError::not_found)?;
     let uid: i64 = row.try_get("user_id").map_err(internal)?;
-    let mut item = story_to_json(&state.pool, &state.app_url, &row).await?;
+    let media_pertama = media::first_media(&state.pool, STORY_MODEL, id as u64, STORY_COLLECTION)
+        .await
+        .map_err(internal)?;
+    let mut item = story_to_json(&state.app_url, &row, media_pertama.as_ref())?;
     let (likes, _c, mine) = hitung_reaksi(&state.pool, penonton, TIPE_STORY, &[id]).await?;
     let reaksi = reaksi_map(&state.pool, penonton, TIPE_STORY, &[id]).await?;
     let mentions = mention_map(&state.pool, TIPE_STORY, &[id]).await?;
@@ -1032,12 +1035,17 @@ pub async fn index(
     let mentions = mention_map(&state.pool, TIPE_STORY, &ids).await?;
     let roles = role_map(&state.pool, &user_ids).await?;
     let mut per_story = comments_per_story(&state.pool, user.user_id, &ids).await?;
+    // Media pertama semua story halaman ini dalam satu query batch.
+    let story_ids: Vec<u64> = ids.iter().map(|id| *id as u64).collect();
+    let media_map = media::first_media_map(&state.pool, STORY_MODEL, &story_ids, STORY_COLLECTION)
+        .await
+        .map_err(internal)?;
 
     let mut data = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i64 = row.try_get("id").map_err(internal)?;
         let uid: i64 = row.try_get("user_id").map_err(internal)?;
-        let mut item = story_to_json(&state.pool, &state.app_url, row).await?;
+        let mut item = story_to_json(&state.app_url, row, media_map.get(&(id as u64)))?;
         let comments = per_story.remove(&id).unwrap_or_default();
         let (counts, my) = reaksi
             .get(&id)

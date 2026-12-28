@@ -480,91 +480,199 @@ fn decrypt_nik_masked(nik: Option<String>) -> Result<Value, ApiError> {
     Ok(json!(penerima::mask_nik(Some(&plain))))
 }
 
-/// `FotoResource` (dengan relasi pekerjaan, penerima, dan komponen).
-pub async fn resource(pool: &MySqlPool, app_url: &str, row: &FotoRow) -> Result<Value, ApiError> {
-    let (foto_url, thumb_url) = media::first_urls(pool, app_url, MODEL, row.id as u64, COLLECTION)
-        .await
-        .map_err(media::internal)?;
+/// Id unik (tanpa `None`) untuk klausa preload `IN (...)`.
+fn unique_opt_ids(ids: impl Iterator<Item = Option<i64>>) -> Vec<i64> {
+    let mut seen = std::collections::HashSet::new();
+    ids.flatten().filter(|id| seen.insert(*id)).collect()
+}
+
+/// Preload `id -> {id, nama_paket}` pekerjaan untuk sekumpulan foto, satu
+/// query per chunk 1.000 id. Id yang tidak ditemukan tidak ada di map.
+async fn pekerjaan_map(pool: &MySqlPool, ids: &[i64]) -> Result<HashMap<i64, Value>, ApiError> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(1000) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, nama_paket FROM tbl_pekerjaan WHERE id IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        for r in q.fetch_all(pool).await.map_err(media::internal)? {
+            let id: i64 = r.try_get("id").map_err(media::internal)?;
+            out.insert(
+                id,
+                json!({
+                    "id": id,
+                    "nama_paket": r.try_get::<Option<String>, _>("nama_paket").map_err(media::internal)?,
+                }),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Preload penerima mentah `id -> (nama, nik terenkripsi)`; dekripsi dan
+/// masking NIK tetap per baris seperti sebelumnya.
+async fn penerima_map(
+    pool: &MySqlPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, (Option<String>, Option<String>)>, ApiError> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(1000) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, nama, nik FROM tbl_penerima WHERE id IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        for r in q.fetch_all(pool).await.map_err(media::internal)? {
+            let id: i64 = r.try_get("id").map_err(media::internal)?;
+            out.insert(
+                id,
+                (
+                    r.try_get("nama").map_err(media::internal)?,
+                    r.try_get("nik").map_err(media::internal)?,
+                ),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Preload `id -> {id, komponen}` output untuk sekumpulan foto.
+async fn komponen_map(pool: &MySqlPool, ids: &[i64]) -> Result<HashMap<i64, Value>, ApiError> {
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(1000) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT CAST(id AS SIGNED) AS id, komponen FROM tbl_output WHERE id IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        for r in q.fetch_all(pool).await.map_err(media::internal)? {
+            let id: i64 = r.try_get("id").map_err(media::internal)?;
+            out.insert(
+                id,
+                json!({
+                    "id": id,
+                    "komponen": r.try_get::<Option<String>, _>("komponen").map_err(media::internal)?,
+                }),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Field dasar `FotoResource` dari URL media yang sudah diambil (batch).
+fn base_resource(row: &FotoRow, foto_url: String, thumb_url: String) -> Map<String, Value> {
     // Signed URL 72 jam: klien mobile pengawasan merender foto tanpa
     // header auth; guard /storage menerima sig khusus media+berkas ini.
     let foto_url = storage_guard::sign_storage_url(&foto_url);
     let thumb_url = storage_guard::sign_storage_url(&thumb_url);
+    let mut m = Map::new();
+    m.insert("id".into(), json!(row.id));
+    m.insert("pekerjaan_id".into(), json!(row.pekerjaan_id));
+    m.insert("komponen_id".into(), json!(row.komponen_id));
+    m.insert("penerima_id".into(), json!(row.penerima_id));
+    m.insert("keterangan".into(), json!(row.keterangan));
+    m.insert("caption".into(), json!(row.caption));
+    m.insert("koordinat".into(), json!(row.koordinat));
+    m.insert("validasi_koordinat".into(), json!(row.validasi_koordinat));
+    m.insert(
+        "validasi_koordinat_message".into(),
+        json!(row.validasi_koordinat_message),
+    );
+    m.insert("unit_index".into(), json!(row.unit_index));
+    m.insert("foto_url".into(), json!(foto_url.clone()));
+    // `getFirstMediaUrl(.., 'thumb') ?: getFirstMediaUrl(..)`.
+    m.insert(
+        "foto_thumb_url".into(),
+        json!(if thumb_url.is_empty() {
+            foto_url
+        } else {
+            thumb_url
+        }),
+    );
+    m
+}
 
-    let pekerjaan = match row.pekerjaan_id {
-        Some(p) => sqlx::query(
-            "SELECT CAST(id AS SIGNED) AS id, nama_paket FROM tbl_pekerjaan WHERE id = ?",
-        )
-        .bind(p)
-        .fetch_optional(pool)
-        .await
-        .map_err(media::internal)?
-        .map(|r| -> Result<Value, sqlx::Error> {
-            Ok(json!({
-                "id": r.try_get::<i64, _>("id")?,
-                "nama_paket": r.try_get::<Option<String>, _>("nama_paket")?,
-            }))
-        })
-        .transpose()
-        .map_err(media::internal)?
-        .unwrap_or(Value::Null),
-        None => Value::Null,
-    };
+/// `FotoResource` (dengan relasi pekerjaan, penerima, dan komponen).
+pub async fn resource(pool: &MySqlPool, app_url: &str, row: &FotoRow) -> Result<Value, ApiError> {
+    Ok(resources(pool, app_url, std::slice::from_ref(row))
+        .await?
+        .pop()
+        .unwrap_or(Value::Null))
+}
 
-    let penerima = match row.penerima_id {
-        Some(p) => match sqlx::query(
-            "SELECT CAST(id AS SIGNED) AS id, nama, nik FROM tbl_penerima WHERE id = ?",
-        )
-        .bind(p)
-        .fetch_optional(pool)
+/// `FotoResource` untuk daftar foto: media, pekerjaan, penerima, dan
+/// komponen di-preload batch (`IN (...)`), bukan empat query per foto.
+/// Bentuk, urutan item, dan nilai null sama dengan `resource` per baris.
+pub async fn resources(
+    pool: &MySqlPool,
+    app_url: &str,
+    rows: &[FotoRow],
+) -> Result<Vec<Value>, ApiError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let foto_ids: Vec<u64> = rows.iter().map(|r| r.id as u64).collect();
+    let urls = media::first_urls_map(pool, app_url, MODEL, &foto_ids, COLLECTION)
         .await
-        .map_err(media::internal)?
+        .map_err(media::internal)?;
+    let pekerjaan =
+        pekerjaan_map(pool, &unique_opt_ids(rows.iter().map(|r| r.pekerjaan_id))).await?;
+    let penerima = penerima_map(pool, &unique_opt_ids(rows.iter().map(|r| r.penerima_id))).await?;
+    let komponen_ids = unique_opt_ids(rows.iter().map(|r| Some(r.komponen_id)));
+    let komponen = komponen_map(pool, &komponen_ids).await?;
+
+    // NIK ter-mask dihitung sekali per penerima, bukan sekali per foto.
+    let mut nik_masked: HashMap<i64, Value> = HashMap::new();
+    let mut data = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (foto_url, thumb_url) = urls.get(&(row.id as u64)).cloned().unwrap_or_default();
+        let mut m = base_resource(row, foto_url, thumb_url);
+        m.insert(
+            "pekerjaan".into(),
+            row.pekerjaan_id
+                .and_then(|id| pekerjaan.get(&id).cloned())
+                .unwrap_or(Value::Null),
+        );
+        let penerima_json = match row
+            .penerima_id
+            .and_then(|id| penerima.get(&id).map(|p| (id, p)))
         {
-            Some(r) => json!({
-                "id": r.try_get::<i64, _>("id").map_err(media::internal)?,
-                "nama": r.try_get::<Option<String>, _>("nama").map_err(media::internal)?,
-                "nik": decrypt_nik_masked(r.try_get("nik").map_err(media::internal)?)?,
-            }),
+            Some((id, (nama, nik))) => {
+                let masked = match nik_masked.get(&id) {
+                    Some(v) => v.clone(),
+                    None => {
+                        let v = decrypt_nik_masked(nik.clone())?;
+                        nik_masked.insert(id, v.clone());
+                        v
+                    }
+                };
+                json!({ "id": id, "nama": nama, "nik": masked })
+            }
             None => Value::Null,
-        },
-        None => Value::Null,
-    };
-
-    let komponen =
-        sqlx::query("SELECT CAST(id AS SIGNED) AS id, komponen FROM tbl_output WHERE id = ?")
-            .bind(row.komponen_id)
-            .fetch_optional(pool)
-            .await
-            .map_err(media::internal)?
-            .map(|r| -> Result<Value, sqlx::Error> {
-                Ok(json!({
-                    "id": r.try_get::<i64, _>("id")?,
-                    "komponen": r.try_get::<Option<String>, _>("komponen")?,
-                }))
-            })
-            .transpose()
-            .map_err(media::internal)?
-            .unwrap_or(Value::Null);
-
-    Ok(json!({
-        "id": row.id,
-        "pekerjaan_id": row.pekerjaan_id,
-        "komponen_id": row.komponen_id,
-        "penerima_id": row.penerima_id,
-        "keterangan": row.keterangan,
-        "caption": row.caption,
-        "koordinat": row.koordinat,
-        "validasi_koordinat": row.validasi_koordinat,
-        "validasi_koordinat_message": row.validasi_koordinat_message,
-        "unit_index": row.unit_index,
-        "foto_url": foto_url,
-        // `getFirstMediaUrl(.., 'thumb') ?: getFirstMediaUrl(..)`.
-        "foto_thumb_url": if thumb_url.is_empty() { foto_url.clone() } else { thumb_url },
-        "pekerjaan": pekerjaan,
-        "penerima": penerima,
-        "komponen": komponen,
-        "created_at": iso8601_utc(row.created_at),
-        "updated_at": iso8601_utc(row.updated_at),
-    }))
+        };
+        m.insert("penerima".into(), penerima_json);
+        m.insert(
+            "komponen".into(),
+            komponen
+                .get(&row.komponen_id)
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+        m.insert("created_at".into(), iso8601_utc(row.created_at));
+        m.insert("updated_at".into(), iso8601_utc(row.updated_at));
+        data.push(Value::Object(m));
+    }
+    Ok(data)
 }
 
 // ---------------------------------------------------------------------------
@@ -613,35 +721,31 @@ pub(crate) async fn rows_for_pekerjaan(
         .map_err(media::internal)
 }
 
-/// `FotoResource` tanpa relasi `pekerjaan`, `penerima`, dan `komponen` (tidak dimuat pada detail pekerjaan).
-pub(crate) async fn nested_resource(
+/// `FotoResource` tanpa relasi `pekerjaan`, `penerima`, dan `komponen`
+/// (tidak dimuat pada detail pekerjaan), untuk sekumpulan foto sekaligus:
+/// URL media di-preload batch, bukan satu query per foto.
+pub(crate) async fn nested_resources(
     pool: &MySqlPool,
     app_url: &str,
-    row: &FotoRow,
-) -> Result<Value, ApiError> {
-    let (foto_url, thumb_url) = media::first_urls(pool, app_url, MODEL, row.id as u64, COLLECTION)
+    rows: &[FotoRow],
+) -> Result<Vec<Value>, ApiError> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let foto_ids: Vec<u64> = rows.iter().map(|r| r.id as u64).collect();
+    let urls = media::first_urls_map(pool, app_url, MODEL, &foto_ids, COLLECTION)
         .await
         .map_err(media::internal)?;
-    // Signed URL 72 jam: klien mobile pengawasan merender foto tanpa
-    // header auth; guard /storage menerima sig khusus media+berkas ini.
-    let foto_url = storage_guard::sign_storage_url(&foto_url);
-    let thumb_url = storage_guard::sign_storage_url(&thumb_url);
-    Ok(json!({
-        "id": row.id,
-        "pekerjaan_id": row.pekerjaan_id,
-        "komponen_id": row.komponen_id,
-        "penerima_id": row.penerima_id,
-        "keterangan": row.keterangan,
-        "caption": row.caption,
-        "koordinat": row.koordinat,
-        "validasi_koordinat": row.validasi_koordinat,
-        "validasi_koordinat_message": row.validasi_koordinat_message,
-        "unit_index": row.unit_index,
-        "foto_url": foto_url,
-        "foto_thumb_url": if thumb_url.is_empty() { foto_url.clone() } else { thumb_url },
-        "created_at": iso8601_utc(row.created_at),
-        "updated_at": iso8601_utc(row.updated_at),
-    }))
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let (foto_url, thumb_url) = urls.get(&(row.id as u64)).cloned().unwrap_or_default();
+            let mut m = base_resource(row, foto_url, thumb_url);
+            m.insert("created_at".into(), iso8601_utc(row.created_at));
+            m.insert("updated_at".into(), iso8601_utc(row.updated_at));
+            Value::Object(m)
+        })
+        .collect())
 }
 
 /// `GET /api/foto`. Foto difilter lewat pekerjaan induknya dengan scope `byUserRole()`.
@@ -730,10 +834,7 @@ pub async fn index(
             .map(map_row)
             .collect::<Result<Vec<_>, _>>()
             .map_err(media::internal)?;
-        let mut data = Vec::with_capacity(all.len());
-        for row in &all {
-            data.push(resource(&state.pool, &state.app_url, row).await?);
-        }
+        let data = resources(&state.pool, &state.app_url, &all).await?;
         return Ok(Json(json!({ "data": data })).into_response());
     }
 
@@ -773,10 +874,7 @@ pub async fn index(
         .map(map_row)
         .collect::<Result<Vec<_>, _>>()
         .map_err(media::internal)?;
-    let mut data = Vec::with_capacity(rows.len());
-    for row in &rows {
-        data.push(resource(&state.pool, &state.app_url, row).await?);
-    }
+    let data = resources(&state.pool, &state.app_url, &rows).await?;
 
     let base = format!("{}/api/foto", state.app_url.trim_end_matches('/'));
     let body = pagination::paginate_with_query(

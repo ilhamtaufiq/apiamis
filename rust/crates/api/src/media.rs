@@ -4,7 +4,10 @@
 //! Akar storage dibaca dari env `PUBLIC_STORAGE_PATH`, default `storage/app/public` di repo Laravel.
 //! Thumbnail `thumb` dibuat sinkron seperti `->nonQueued()` di Laravel: crop 120x120 ke `conversions/`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use axum::http::StatusCode;
 use shared::ApiError;
@@ -638,6 +641,21 @@ pub struct MediaInfo {
     pub size: u64,
 }
 
+/// Jumlah `model_id` maksimum per query batch media. Daftar tanpa paginasi
+/// bisa memuat 10.000 baris; chunk menjaga jumlah placeholder dan baris
+/// media yang kembali tetap terbatas per query.
+const BATCH_CHUNK: usize = 1000;
+
+/// Id unik untuk klausa `IN (...)`, urutan tidak penting karena hasilnya map.
+fn unique_ids(model_ids: &[u64]) -> Vec<u64> {
+    let mut seen = HashSet::with_capacity(model_ids.len());
+    model_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
 /// Media pertama koleksi (`getFirstMedia`), urut `order_column`.
 pub async fn first_media(
     pool: &MySqlPool,
@@ -645,26 +663,55 @@ pub async fn first_media(
     model_id: u64,
     collection: &str,
 ) -> Result<Option<MediaInfo>, sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT CAST(id AS UNSIGNED) AS id, file_name, name, COALESCE(mime_type, '') AS mime_type, \
-         CAST(size AS UNSIGNED) AS size FROM media \
-         WHERE model_type = ? AND model_id = ? AND collection_name = ? ORDER BY order_column, id LIMIT 1",
-    )
-    .bind(model_type)
-    .bind(model_id)
-    .bind(collection)
-    .fetch_optional(pool)
-    .await?;
-    row.map(|r| -> Result<MediaInfo, sqlx::Error> {
-        Ok(MediaInfo {
-            id: r.try_get("id")?,
-            file_name: r.try_get("file_name")?,
-            name: r.try_get("name")?,
-            mime_type: r.try_get("mime_type")?,
-            size: r.try_get("size")?,
-        })
-    })
-    .transpose()
+    Ok(first_media_map(pool, model_type, &[model_id], collection)
+        .await?
+        .remove(&model_id))
+}
+
+/// Media pertama koleksi untuk banyak model sekaligus: satu query per chunk
+/// `model_id IN (...)`, bukan satu query per model. Pilihan per model sama
+/// persis dengan `first_media`: urut `order_column, id`, ambil yang pertama.
+/// Model tanpa media tidak ada di map.
+pub async fn first_media_map(
+    pool: &MySqlPool,
+    model_type: &str,
+    model_ids: &[u64],
+    collection: &str,
+) -> Result<HashMap<u64, MediaInfo>, sqlx::Error> {
+    let ids = unique_ids(model_ids);
+    let mut out: HashMap<u64, MediaInfo> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(BATCH_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT CAST(model_id AS UNSIGNED) AS model_id, CAST(id AS UNSIGNED) AS id, file_name, name, \
+             COALESCE(mime_type, '') AS mime_type, CAST(size AS UNSIGNED) AS size FROM media \
+             WHERE model_type = ? AND collection_name = ? AND model_id IN ({placeholders}) \
+             ORDER BY model_id, order_column, id"
+        );
+        let mut q = sqlx::query(&sql).bind(model_type).bind(collection);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        for r in q.fetch_all(pool).await? {
+            let model_id: u64 = r.try_get("model_id")?;
+            // Baris pertama per model_id menurut urutan query adalah media
+            // pertamanya; baris berikutnya untuk model yang sama dilewati.
+            if out.contains_key(&model_id) {
+                continue;
+            }
+            out.insert(
+                model_id,
+                MediaInfo {
+                    id: r.try_get("id")?,
+                    file_name: r.try_get("file_name")?,
+                    name: r.try_get("name")?,
+                    mime_type: r.try_get("mime_type")?,
+                    size: r.try_get("size")?,
+                },
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Tipe MIME dari ekstensi nama berkas (perkiraan `finfo`). Tidak dikenal: `application/octet-stream`.
@@ -686,26 +733,59 @@ pub async fn first_urls(
     model_id: u64,
     collection: &str,
 ) -> Result<(String, String), sqlx::Error> {
-    let row = sqlx::query(
-        "SELECT CAST(id AS UNSIGNED) AS id, disk, file_name, CAST(generated_conversions AS CHAR) AS generated_conversions FROM media \
-         WHERE model_type = ? AND model_id = ? AND collection_name = ? ORDER BY order_column, id LIMIT 1",
+    Ok(
+        first_urls_map(pool, app_url, model_type, &[model_id], collection)
+            .await?
+            .remove(&model_id)
+            .unwrap_or_default(),
     )
-    .bind(model_type)
-    .bind(model_id)
-    .bind(collection)
-    .fetch_optional(pool)
-    .await?;
-    let Some(r) = row else {
-        return Ok((String::new(), String::new()));
-    };
-    let disk: String = r.try_get("disk")?;
-    if disk != "public" {
-        return Ok((String::new(), String::new()));
+}
+
+/// URL berkas pertama koleksi untuk banyak model sekaligus: satu query per
+/// chunk `model_id IN (...)`, bukan satu query per model. Pilihan per model
+/// sama persis dengan `first_urls`: urut `order_column, id`, ambil yang
+/// pertama; bila media pertama itu bukan di disk `public`, hasilnya string
+/// kosong (tidak jatuh ke media berikutnya). Model tanpa media tidak ada
+/// di map.
+pub async fn first_urls_map(
+    pool: &MySqlPool,
+    app_url: &str,
+    model_type: &str,
+    model_ids: &[u64],
+    collection: &str,
+) -> Result<HashMap<u64, (String, String)>, sqlx::Error> {
+    let ids = unique_ids(model_ids);
+    let mut out: HashMap<u64, (String, String)> = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(BATCH_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT CAST(model_id AS UNSIGNED) AS model_id, CAST(id AS UNSIGNED) AS id, disk, file_name, \
+             CAST(generated_conversions AS CHAR) AS generated_conversions FROM media \
+             WHERE model_type = ? AND collection_name = ? AND model_id IN ({placeholders}) \
+             ORDER BY model_id, order_column, id"
+        );
+        let mut q = sqlx::query(&sql).bind(model_type).bind(collection);
+        for id in chunk {
+            q = q.bind(*id);
+        }
+        for r in q.fetch_all(pool).await? {
+            let model_id: u64 = r.try_get("model_id")?;
+            if out.contains_key(&model_id) {
+                continue;
+            }
+            let disk: String = r.try_get("disk")?;
+            let urls = if disk != "public" {
+                (String::new(), String::new())
+            } else {
+                let media_id: u64 = r.try_get("id")?;
+                let file_name: String = r.try_get("file_name")?;
+                let generated: String = r.try_get("generated_conversions")?;
+                public_urls(app_url, media_id, &file_name, &generated)
+            };
+            out.insert(model_id, urls);
+        }
     }
-    let media_id: u64 = r.try_get("id")?;
-    let file_name: String = r.try_get("file_name")?;
-    let generated: String = r.try_get("generated_conversions")?;
-    Ok(public_urls(app_url, media_id, &file_name, &generated))
+    Ok(out)
 }
 
 /// URL asli dan thumbnail satu media di disk `public`. `generated` adalah kolom `generated_conversions`.
@@ -732,6 +812,12 @@ pub fn public_urls(app_url: &str, media_id: u64, file_name: &str, generated: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unique_ids_dedupes_for_batch_in_clause() {
+        assert_eq!(unique_ids(&[3, 1, 3, 2, 1]), vec![3, 1, 2]);
+        assert!(unique_ids(&[]).is_empty());
+    }
 
     #[test]
     fn detects_jpeg_and_png_by_content_not_name() {
