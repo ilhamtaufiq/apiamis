@@ -147,6 +147,7 @@ pub mod route_permissions;
 pub mod route_permissions_sync;
 pub mod session;
 pub mod storage_guard;
+pub mod telemetry;
 pub mod sk;
 pub mod skp_atasan;
 pub mod skp_bukti;
@@ -231,6 +232,9 @@ pub struct AppState {
     /// Cache baseline middleware: rule route permission + flag maintenance
     /// (TTL pendek, lihat `request_context`). Token/role tidak di-cache.
     pub baseline_cache: std::sync::Arc<request_context::BaselineCache>,
+    /// Telemetry metrics/traces. Mati secara bawaan; proses server
+    /// mengaktifkannya dari env lewat `with_telemetry` (lihat telemetry).
+    pub telemetry: std::sync::Arc<telemetry::Telemetry>,
 }
 
 impl AppState {
@@ -242,7 +246,13 @@ impl AppState {
             session: session::SessionCookie::from_env(),
             lounge: lounge::LoungeHub::new(),
             baseline_cache: std::sync::Arc::new(request_context::BaselineCache::new()),
+            telemetry: telemetry::Telemetry::disabled(),
         }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: std::sync::Arc<telemetry::Telemetry>) -> Self {
+        self.telemetry = telemetry;
+        self
     }
 }
 
@@ -327,6 +337,7 @@ fn susun_router(
     config: &Config,
     csrf_state: AppState,
 ) -> Router {
+    let telemetry = csrf_state.telemetry.clone();
     routes_biasa
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -345,6 +356,13 @@ fn susun_router(
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(axum::middleware::from_fn(security_headers))
+        // Telemetry paling luar agar durasi/status yang dicatat adalah
+        // hasil akhir. Inert bila env telemetry tidak di-set (lihat
+        // modul telemetry); label route memakai template, bukan URI.
+        .layer(axum::middleware::from_fn_with_state(
+            telemetry,
+            telemetry::middleware,
+        ))
 }
 
 /// Router utama. Dipisah dari `main` supaya bisa diuji tanpa membuka port.
@@ -1904,6 +1922,40 @@ mod tests {
     #[tokio::test]
     async fn router_tanpa_master_fase_builds() {
         let _router = app(&test_config(), test_state());
+    }
+
+    /// Telemetry tahap 1: router produksi harus berhasil dibangun dengan
+    /// layer telemetry, dan metrics yang tercatat memakai template route
+    /// dari router produksi (bukan URI mentah/query). Route `/up` dipakai
+    /// karena tidak butuh database.
+    #[tokio::test]
+    async fn telemetry_router_produksi_mencatat_template_route() {
+        let config = telemetry::TelemetryConfig::from_pairs(vec![(
+            "METRICS_ADDR".to_string(),
+            "127.0.0.1:9464".to_string(),
+        )]);
+        let (telemetry, _exporter) = telemetry::from_config(config);
+        let router = app(
+            &test_config(),
+            test_state().with_telemetry(telemetry.clone()),
+        );
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/up?token=rahasia")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let render = telemetry.render_prometheus();
+        assert!(render.contains(
+            "apiamis_http_requests_total{method=\"GET\",route=\"/up\",status=\"200\"} 1"
+        ));
+        assert!(!render.contains("rahasia"));
+        assert!(!render.contains("token"));
     }
 
     /// Timeout global hanya memotong router biasa; route panjang dengan

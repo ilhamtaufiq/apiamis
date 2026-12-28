@@ -55,6 +55,19 @@ async fn main() {
     let config = Config::from_env();
     let addr = SocketAddr::from(([0, 0, 0, 0], config.app_port));
 
+    // Telemetry tahap 1 (metrics + traces). Inert tanpa env METRICS_ADDR /
+    // OTEL_EXPORTER_OTLP_ENDPOINT; kegagalan telemetry tidak boleh
+    // menjatuhkan server. Listener metrics terpisah dari router publik.
+    let (telemetry, exporter) = api::telemetry::init_from_env();
+    let metrics_task = telemetry.config().metrics_addr.map(|metrics_addr| {
+        let telemetry = telemetry.clone();
+        tokio::spawn(async move {
+            if let Err(error) = api::telemetry::serve_metrics(telemetry, metrics_addr).await {
+                tracing::error!(%metrics_addr, %error, "listener metrics telemetry berhenti");
+            }
+        })
+    });
+
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("gagal bind port");
@@ -68,13 +81,27 @@ async fn main() {
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL belum di-set");
     let pool = db_pool_lazy(&database_url);
 
-    axum::serve(
+    let hasil = axum::serve(
         listener,
-        app(&config, AppState::new(pool, config.app_url.clone())),
+        app(
+            &config,
+            AppState::new(pool, config.app_url.clone()).with_telemetry(telemetry.clone()),
+        ),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await
-    .expect("server berhenti dengan error");
+    .await;
+
+    // Flush sisa span sebelum proses berhenti; dibatasi waktu agar
+    // collector yang macet tidak menahan shutdown.
+    telemetry.shutdown_exporter();
+    if let Some(exporter) = exporter {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), exporter).await;
+    }
+    if let Some(metrics_task) = metrics_task {
+        metrics_task.abort();
+    }
+
+    hasil.expect("server berhenti dengan error");
 }
 
 async fn run_migrate() {
@@ -357,6 +384,22 @@ async fn list_missing_thumb_originals(pool: &sqlx::MySqlPool) {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // Ctrl-C untuk jalan lokal; SIGTERM adalah sinyal berhenti container
+    // (Coolify/Docker). Keduanya harus memicu graceful shutdown yang sama
+    // agar request berjalan selesai dan exporter telemetry sempat flush.
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("gagal memasang handler SIGTERM");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
     tracing::info!("shutdown");
 }

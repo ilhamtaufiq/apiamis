@@ -13,6 +13,7 @@ Dokumentasi lengkap untuk sistem arumanis yang terdiri dari backend API (APIAMIS
 |---------|-----------|
 | [API Reference](./backend/API_REFERENCE.md) | Dokumentasi lengkap API endpoints |
 | [Database](./backend/DATABASE.md) | Skema database dan relasi tabel |
+| [Telemetry](./backend/TELEMETRY.md) | Metrics Prometheus dan traces OTLP apiamis |
 
 ### Frontend (arumanis)
 | Dokumen | Deskripsi |
