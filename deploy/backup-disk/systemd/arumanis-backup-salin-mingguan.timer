@@ -1,0 +1,10 @@
+[Unit]
+Description=Jadwal salin mingguan arumanis backup ke backup1 (Minggu 04:00 WIB)
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+Persistent=true
+AccuracySec=1m
+Unit=arumanis-backup-salin-mingguan.service
+
+[Install]
+WantedBy=timers.target

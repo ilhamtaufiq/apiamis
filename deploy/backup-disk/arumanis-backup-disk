@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""arumanis backup disk writer (hybrid schedule: backup2 primary, backup1 copy).
+
+Root-only. No secret is written to disk, logs, filenames, or process args.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Jakarta")
+NOW = lambda: datetime.datetime.now(TZ)
+
+BACKUP2_ROOT = Path("/mnt/backup2")
+BACKUP1_ROOT = Path("/mnt/backup1")
+BACKUP2_UUID = "EFB3-7CCA"
+BACKUP2_LABEL = "backup2"
+BACKUP1_UUID = "EFBA-3CCA"
+BACKUP1_LABEL = "backup1"
+DISK_MARKER = ".disk-id"
+RUN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{4}$")
+PARTIAL_PREFIX = ".partial-"
+LOCK_PATH = Path("/run/lock/arumanis-backup-disk.lock")
+STATUS_DIR = Path("/var/lib/arumanis-backup")
+LAST_STATUS = STATUS_DIR / "last-status.json"
+
+APPS_STORAGE = Path("/srv/data/apps/apiamis/storage/app")
+MEDIA_DIRS = [("public", APPS_STORAGE / "public"), ("private", APPS_STORAGE / "private")]
+ARSGIS_STATIC_FIXED = [
+    ("artesis", Path("/srv/arsgis/artesis-cianjur")),
+    ("rbi", Path("/srv/arsgis/rbi-cianjur")),
+    ("demnas", Path("/srv/arsgis/demnas-cianjur/demnas-cianjur")),
+]
+ARSGIS_MOUNT_NAMES = {
+    "/data/basemap": "basemap",
+    "/data/demnas": "demnas",
+    "/data/dokumen": "dokumen",
+    "/data/foto": "foto",
+}
+ENV_VAR_NAMES = [
+    "MYSQL_ROOT_PASSWORD",
+    "MYSQL_DATABASE",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_USER",
+    "POSTGRES_DB",
+]
+
+
+class BackupError(RuntimeError):
+    pass
+
+
+def log(msg: str) -> None:
+    ts = NOW().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, text=True, capture_output=True, **kw)
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def dir_size(path: Path) -> int:
+    total = 0
+    for dp, _dn, fn in os.walk(path):
+        for name in fn:
+            try:
+                total += os.lstat(os.path.join(dp, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def df_avail_bytes(path: Path) -> int:
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
+def write_status(mode: str, status: str, **fields) -> None:
+    STATUS_DIR.mkdir(parents=True, exist_ok=True)
+    data = {
+        "timestamp": NOW().isoformat(),
+        "mode": mode,
+        "status": status,
+        **fields,
+    }
+    tmp = STATUS_DIR / f".status-{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS_DIR / f"status-{mode}.json")
+    tmp2 = STATUS_DIR / f".last-{os.getpid()}.tmp"
+    tmp2.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    os.chmod(tmp2, 0o644)
+    os.replace(tmp2, LAST_STATUS)
+
+
+def read_marker(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def check_markers(root: Path, disk: str) -> None:
+    if disk == "backup2":
+        required = [root / d / DISK_MARKER for d in ("harian", "mingguan", "bulanan")]
+    else:
+        required = [
+            root / "arumanis-backup" / DISK_MARKER,
+            root / "arumanis-backup" / "mingguan" / DISK_MARKER,
+        ]
+    for marker in required:
+        value = read_marker(marker)
+        if value != disk:
+            raise BackupError(f"guard {disk}: penanda disk tidak cocok/missing di {marker}")
+    if disk == "backup1" and (root / "arumanis-backup").exists():
+        # folder must be ours: both markers verified above
+        pass
+
+
+def check_disk(disk: str, root: Path | None = None) -> None:
+    if disk == "backup2":
+        root = root or BACKUP2_ROOT
+        expected_uuid, expected_label = BACKUP2_UUID, BACKUP2_LABEL
+    elif disk == "backup1":
+        root = root or BACKUP1_ROOT
+        expected_uuid, expected_label = BACKUP1_UUID, BACKUP1_LABEL
+    else:
+        raise BackupError(f"disk tidak dikenal: {disk}")
+    if not root.exists() or not os.path.ismount(root):
+        raise BackupError(f"guard {disk}: {root} bukan mount point/disk tidak terpasang")
+    res = run(["findmnt", "-n", "-o", "UUID,FSTYPE,LABEL", "-T", str(root)])
+    if res.returncode != 0:
+        raise BackupError(f"guard {disk}: findmnt gagal untuk {root}")
+    parts = res.stdout.strip().split()
+    if len(parts) < 3 or parts[0] != expected_uuid or parts[1] != "exfat" or parts[2] != expected_label:
+        raise BackupError(
+            f"guard {disk}: identitas disk salah di {root} "
+            f"(uuid/fstype/label tidak cocok)"
+        )
+    src = run(["findmnt", "-n", "-o", "SOURCE", "-T", str(root)]).stdout.strip()
+    if src:
+        lsb = run(["lsblk", "-no", "LABEL,UUID", src]).stdout.strip().split()
+        if len(lsb) < 2 or lsb[0] != expected_label or lsb[1] != expected_uuid:
+            raise BackupError(f"guard {disk}: lsblk label/UUID tidak cocok untuk {src}")
+    check_markers(root, disk)
+
+
+def list_done_runs(folder: Path) -> list[Path]:
+    if not folder.is_dir():
+        return []
+    out = []
+    for p in folder.iterdir():
+        if p.is_dir() and not p.is_symlink() and RUN_RE.match(p.name) and (p / "DONE").is_file():
+            out.append(p)
+    return sorted(out, key=lambda p: p.name)
+
+
+def verify_run_checksums(run_dir: Path) -> None:
+    sums = run_dir / "SHA256SUMS"
+    if not sums.is_file() or not (run_dir / "DONE").is_file():
+        raise BackupError(f"run tidak lengkap: {run_dir}")
+    res = run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=str(run_dir))
+    if res.returncode != 0:
+        raise BackupError(f"checksum gagal untuk {run_dir}: {res.stderr.strip()[:300]}")
+
+
+def verify_gzip_file(path: Path) -> None:
+    res = run(["gzip", "-t", str(path)])
+    if res.returncode != 0:
+        raise BackupError(f"gzip tidak valid: {path}")
+
+
+def verify_pg_dump(path: Path, db_container: str) -> None:
+    with open(path, "rb") as f:
+        magic = f.read(5)
+    if magic != b"PGDMP":
+        raise BackupError(f"dump PostgreSQL bukan format custom: {path}")
+    with open(path, "rb") as f:
+        res = subprocess.run(
+            ["docker", "exec", "-i", db_container, "pg_restore", "-l"],
+            stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+    if res.returncode != 0 or " TABLE " not in res.stdout:
+        raise BackupError(f"pg_restore -l gagal/menolak dump {path}: {res.stderr.strip()[:300]}")
+
+
+def verify_tar_zst(path: Path) -> int:
+    res = run(["tar", "--zstd", "-tf", str(path)])
+    if res.returncode != 0:
+        raise BackupError(f"arsip tar.zst tidak valid: {path}: {res.stderr.strip()[:300]}")
+    return len([l for l in res.stdout.splitlines() if l.strip()])
+
+
+def find_container_by_label(label_selector: str, service: str | None = None) -> str:
+    res = run(["docker", "ps", "--filter", f"label={label_selector}", "--format", "{{.Names}}"])
+    if res.returncode != 0:
+        raise BackupError(f"docker ps gagal: {res.stderr.strip()[:200]}")
+    names = [n.strip() for n in res.stdout.splitlines() if n.strip()]
+    if service:
+        filtered = []
+        for n in names:
+            r = run(["docker", "inspect", "-f", '{{index .Config.Labels "com.docker.compose.service"}}', n])
+            if r.stdout.strip() == service:
+                filtered.append(n)
+        names = filtered
+    if not names:
+        raise BackupError(f"container sumber tidak ditemukan ({label_selector}, service={service})")
+    return names[0]
+
+
+def dump_apiamis_db(dest: Path) -> None:
+    container = find_container_by_label("coolify.resourceName=arumanis-db")
+    cmd = [
+        "nice", "-n", "19", "ionice", "-c", "2", "-n", "7",
+        "docker", "exec", container, "sh", "-c",
+        'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec nice -n 19 mysqldump -uroot '
+        '--single-transaction --quick --routines --triggers --events --hex-blob '
+        '--default-character-set=utf8mb4 --databases "${MYSQL_DATABASE:-default}"',
+    ]
+    with gzip.open(dest, "wb", compresslevel=6) as gz:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert proc.stdout is not None
+            shutil.copyfileobj(proc.stdout, gz, length=1024 * 1024)
+        finally:
+            stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+            rc = proc.wait()
+    if rc != 0:
+        raise BackupError(f"mysqldump gagal (rc={rc}): {stderr.strip()[:300]}")
+    verify_gzip_file(dest)
+    res = run(["sh", "-c", f"gzip -dc {shlex_quote(str(dest))} | tail -c 300 | grep -q 'Dump completed'"])
+    if res.returncode != 0:
+        raise BackupError("dump apiamis tidak memuat penanda Dump completed")
+    log(f"dump apiamis selesai: {dest.name} {dest.stat().st_size} bytes")
+
+
+def shlex_quote(s: str) -> str:
+    import shlex
+    return shlex.quote(s)
+
+
+def dump_arsgis_db(dest: Path) -> None:
+    container = find_container_by_label("coolify.resourceName=arsgis", service="db")
+    cmd = [
+        "nice", "-n", "19", "ionice", "-c", "2", "-n", "7",
+        "docker", "exec", container, "sh", "-c",
+        'PGPASSWORD="$POSTGRES_PASSWORD" exec nice -n 19 ionice -c 2 -n 7 '
+        'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -Z 6',
+    ]
+    with open(dest, "wb") as f:
+        proc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.PIPE)
+        stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+        rc = proc.wait()
+    if rc != 0:
+        raise BackupError(f"pg_dump gagal (rc={rc}): {stderr.strip()[:300]}")
+    verify_pg_dump(dest, container)
+    log(f"dump arsgis selesai: {dest.name} {dest.stat().st_size} bytes")
+
+
+def discover_static_sources() -> list[tuple[str, Path]]:
+    found: dict[str, Path] = {}
+    # static dirs on host
+    for name, path in ARSGIS_STATIC_FIXED:
+        if path.is_dir():
+            found[name] = path
+    # volumes bind-mounted into arsgis app container
+    res = run(["docker", "ps", "--filter", "label=coolify.resourceName=arsgis", "--format", "{{.Names}}"])
+    for cname in [n.strip() for n in res.stdout.splitlines() if n.strip()]:
+        r = run(["docker", "inspect", cname, "--format", "{{range .Mounts}}{{.Source}}|{{.Destination}}{{println}}{{end}}"])
+        for line in r.stdout.splitlines():
+            if "|" not in line:
+                continue
+            source, dest = line.split("|", 1)
+            name = ARSGIS_MOUNT_NAMES.get(dest)
+            if name and Path(source).is_dir():
+                found.setdefault(name, Path(source))
+    return sorted(found.items())
+
+
+def build_media_index() -> dict[str, tuple[int, int]]:
+    index: dict[str, tuple[int, int]] = {}
+    for prefix, root in MEDIA_DIRS:
+        if not root.is_dir():
+            raise BackupError(f"sumber media tidak ditemukan: {root}")
+        for dp, _dn, fn in os.walk(root):
+            for name in fn:
+                full = os.path.join(dp, name)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if not os.path.isfile(full) or os.path.islink(full):
+                    continue
+                rel = f"{prefix}/" + os.path.relpath(full, root).replace(os.sep, "/")
+                index[rel] = (st.st_size, st.st_mtime_ns)
+    return index
+
+
+def write_media_index(index: dict[str, tuple[int, int]], dest: Path) -> None:
+    with gzip.open(dest, "wt", compresslevel=6) as f:
+        for rel in sorted(index):
+            size, mtime_ns = index[rel]
+            f.write(f"{rel}\t{size}\t{mtime_ns}\n")
+
+
+def read_media_index(path: Path) -> dict[str, tuple[int, int]]:
+    out: dict[str, tuple[int, int]] = {}
+    try:
+        with gzip.open(path, "rt") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) == 3:
+                    out[parts[0]] = (int(parts[1]), int(parts[2]))
+    except OSError:
+        pass
+    return out
+
+
+def latest_done_run() -> Path | None:
+    candidates: list[Path] = []
+    for sub in ("harian", "mingguan", "bulanan"):
+        candidates += list_done_runs(BACKUP2_ROOT / sub)
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda p: p.name)[-1]
+
+
+def make_media_archive_full(dest: Path) -> None:
+    cmd = ["nice", "-n", "19", "ionice", "-c", "2", "-n", "7", "tar", "--zstd", "-cf", str(dest),
+           "-C", str(APPS_STORAGE), "public", "private"]
+    res = run(cmd)
+    if res.returncode != 0:
+        raise BackupError(f"tar media full gagal: {res.stderr.strip()[:300]}")
+    n = verify_tar_zst(dest)
+    if n == 0:
+        raise BackupError("arsip media full kosong")
+    log(f"arsip media full selesai: {dest.name} {dest.stat().st_size} bytes ({n} entri)")
+
+
+def make_media_archive_incremental(dest: Path, changed: list[str]) -> None:
+    with tempfile.NamedTemporaryFile("w", dir=str(dest.parent), prefix=".media-list-", delete=False) as tf:
+        list_path = Path(tf.name)
+        for rel in changed:
+            tf.write(rel + "\n")
+    try:
+        cmd = ["nice", "-n", "19", "ionice", "-c", "2", "-n", "7", "tar", "--zstd", "-cf", str(dest),
+               "-C", str(APPS_STORAGE), "-T", str(list_path)]
+        res = run(cmd)
+        if res.returncode != 0:
+            raise BackupError(f"tar media incremental gagal: {res.stderr.strip()[:300]}")
+        n = verify_tar_zst(dest)
+        if changed and n == 0:
+            raise BackupError("arsip media incremental kosong padahal ada file berubah")
+    finally:
+        list_path.unlink(missing_ok=True)
+    log(f"arsip media incremental selesai: {dest.name} {dest.stat().st_size} bytes ({len(changed)} file)")
+
+
+def make_static_archive(dest: Path, sources: list[tuple[str, Path]]) -> int:
+    if not sources:
+        res = run(["tar", "--zstd", "-cf", str(dest), "--files-from", "/dev/null"])
+    else:
+        cmd = ["nice", "-n", "19", "ionice", "-c", "2", "-n", "7", "tar", "--zstd", "-cf", str(dest)]
+        for _name, path in sources:
+            cmd += ["-C", str(path.parent), path.name]
+        res = run(cmd)
+    if res.returncode != 0:
+        raise BackupError(f"tar data statis arsgis gagal: {res.stderr.strip()[:300]}")
+    n = verify_tar_zst(dest)
+    log(f"arsip data statis arsgis selesai: {dest.name} {dest.stat().st_size} bytes ({n} entri)")
+    return n
+
+
+def write_sha256sums(run_dir: Path) -> None:
+    files = sorted([p for p in run_dir.iterdir() if p.is_file() and p.name not in ("SHA256SUMS", "DONE")])
+    with open(run_dir / "SHA256SUMS", "w") as out:
+        for p in files:
+            out.write(f"{sha256_file(p)}  {p.name}\n")
+    verify_sha256sums_file(run_dir)
+
+
+def verify_sha256sums_file(run_dir: Path) -> None:
+    res = run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=str(run_dir))
+    if res.returncode != 0:
+        raise BackupError(f"verifikasi SHA256SUMS gagal: {res.stderr.strip()[:300]}")
+
+
+def retention_plan(folder: Path, keep: int) -> list[Path]:
+    runs = list_done_runs(folder)
+    keep = max(3, keep)
+    if len(runs) <= keep:
+        return []
+    # only delete oldest while count > keep and always leave >= 3
+    to_delete = []
+    remaining = len(runs)
+    for r in runs:
+        if remaining > keep and remaining > 3:
+            to_delete.append(r)
+            remaining -= 1
+        else:
+            break
+    return to_delete
+
+
+def apply_retention(folder: Path, keep: int, dry_run: bool = False) -> list[Path]:
+    plan = retention_plan(folder, keep)
+    if dry_run:
+        for p in plan:
+            print(f"AKAN DIHAPUS: {p}")
+        if not plan:
+            print(f"TIDAK ADA YANG DIHAPUS: {folder}")
+        return plan
+    for p in plan:
+        # safety: exact run dir inside managed folder, no symlink
+        if p.is_symlink() or p.parent != folder or not RUN_RE.match(p.name):
+            raise BackupError(f"retensi menolak path tidak aman: {p}")
+        shutil.rmtree(p)
+        log(f"retensi: hapus run lama {p.name} di {folder}")
+    return plan
+
+
+def estimate_full_bytes() -> tuple[int, int, int]:
+    media = sum(dir_size(p) for _, p in MEDIA_DIRS if p.is_dir())
+    if media == 0:
+        raise BackupError("sumber media tidak ditemukan/kosong")
+    static = sum(dir_size(p) for _, p in discover_static_sources())
+    overhead = 1024 * 1024 * 1024  # DB dumps + manifest + margin
+    return media, static, media + static + overhead
+
+
+def guard_space(path: Path, required: int, disk: str) -> None:
+    avail = df_avail_bytes(path)
+    if avail < required:
+        raise BackupError(f"ruang bebas {disk} tidak cukup: butuh {required} bytes, bebas {avail} bytes")
+
+
+def do_run(mode: str) -> None:
+    started = time.time()
+    now = NOW()
+    run_id = now.strftime("%Y-%m-%d_%H%M")
+    status_extra = {"run_id": run_id}
+
+    # lock
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BackupError("run lain sedang berjalan (lock aktif)")
+
+        # schedule rules
+        if mode == "harian":
+            if now.weekday() == 6:
+                log("harian dilewati: hari Minggu digantikan full mingguan")
+                write_status(mode, "skipped", message="hari Minggu: full mingguan menggantikan harian", **status_extra)
+                return
+            today = now.strftime("%Y-%m-%d")
+            for sub in ("harian", "mingguan", "bulanan"):
+                for r in list_done_runs(BACKUP2_ROOT / sub):
+                    if r.name.startswith(today + "_"):
+                        log(f"harian dilewati: sudah ada backup sukses tanggal {today} ({r.name})")
+                        write_status(mode, "skipped", message=f"sudah ada backup tanggal {today}", **status_extra)
+                        return
+
+        check_disk("backup2")
+
+        if mode == "harian":
+            target_root = BACKUP2_ROOT / "harian"
+            keep = 30
+            monthly = False
+            today = now.strftime("%Y-%m-%d")
+            if any(r.name.startswith(today + "_") for r in list_done_runs(target_root)):
+                log("harian dilewati: run tanggal ini sudah ada")
+                write_status(mode, "skipped", message="run harian tanggal ini sudah ada", **status_extra)
+                return
+        elif mode == "full-mingguan":
+            month_prefix = now.strftime("%Y-%m")
+            existing_monthly = any(r.name.startswith(month_prefix + "-") for r in list_done_runs(BACKUP2_ROOT / "bulanan"))
+            monthly = not existing_monthly
+            target_root = BACKUP2_ROOT / ("bulanan" if monthly else "mingguan")
+            keep = 12 if monthly else 8
+            today = now.strftime("%Y-%m-%d")
+            if any(r.name.startswith(today + "_") for r in list_done_runs(BACKUP2_ROOT / "mingguan") + list_done_runs(BACKUP2_ROOT / "bulanan")):
+                log("full-mingguan dilewati: run full tanggal ini sudah ada")
+                write_status(mode, "skipped", message="run full tanggal ini sudah ada", **status_extra)
+                return
+        else:
+            raise BackupError(f"mode tidak dikenal: {mode}")
+
+        final_dir = target_root / run_id
+        partial = target_root / (PARTIAL_PREFIX + run_id)
+        if final_dir.exists():
+            raise BackupError(f"folder final sudah ada: {final_dir}")
+        if partial.exists():
+            shutil.rmtree(partial)
+
+        # guard space
+        media_index = build_media_index()
+        base_run = latest_done_run()
+        base_index: dict[str, tuple[int, int]] = {}
+        if mode == "harian" and base_run:
+            base_index = read_media_index(base_run / "media-index.tsv.gz")
+            if not base_index:
+                log(f"peringatan: index media run sebelumnya kosong/tidak ada: {base_run.name}")
+        if mode == "harian":
+            changed = sorted(k for k, v in media_index.items() if base_index.get(k) != v)
+            deleted = sorted(k for k in base_index if k not in media_index)
+            changed_bytes = sum(media_index[k][0] for k in changed)
+            required = changed_bytes + 1024 * 1024 * 1024
+            log(f"harian: base={base_run.name if base_run else 'none'} changed={len(changed)} deleted={len(deleted)} changed_bytes={changed_bytes}")
+        else:
+            changed = sorted(media_index.keys())
+            deleted = []
+            media_bytes, static_bytes, required = estimate_full_bytes()
+            log(f"full-mingguan: monthly={monthly} media_bytes={media_bytes} static_bytes={static_bytes}")
+        guard_space(target_root, required, "backup2")
+
+        partial.mkdir(parents=False)
+        try:
+            log(f"mulai run {mode} {run_id} -> {final_dir}")
+            dump_apiamis_db(partial / "apiamis-db.sql.gz")
+            dump_arsgis_db(partial / "arsgis-db.dump")
+
+            if mode == "harian":
+                make_media_archive_incremental(partial / "media-incremental.tar.zst", changed)
+            else:
+                make_media_archive_full(partial / "media-full.tar.zst")
+
+            static_sources = discover_static_sources() if mode == "full-mingguan" else []
+            if mode == "full-mingguan":
+                make_static_archive(partial / "arsgis-static.tar.zst", static_sources)
+
+            write_media_index(media_index, partial / "media-index.tsv.gz")
+
+            sizes = {}
+            for p in sorted(partial.iterdir()):
+                if p.is_file():
+                    sizes[p.name] = p.stat().st_size
+            manifest = {
+                "format_version": 1,
+                "run_id": run_id,
+                "timestamp": now.isoformat(),
+                "mode": mode,
+                "monthly": bool(monthly) if mode == "full-mingguan" else False,
+                "sources": {
+                    "apiamis_db": "mysql container label coolify.resourceName=arumanis-db (db default)",
+                    "arsgis_db": "postgis container label coolify.resourceName=arsgis service db (db arsgis)",
+                    "media": [str(p) for _, p in MEDIA_DIRS],
+                    "static_arsgis": [{"name": n, "path": str(p)} for n, p in static_sources],
+                },
+                "sizes": sizes,
+                "media": {
+                    "type": "full" if mode == "full-mingguan" else "incremental",
+                    "total_files": len(media_index),
+                    "total_bytes": sum(v[0] for v in media_index.values()),
+                    "changed_files": len(changed),
+                    "changed_bytes": sum(media_index[k][0] for k in changed) if mode == "harian" else sum(v[0] for v in media_index.values()),
+                    "deleted": deleted,
+                },
+                "env_var_names": ENV_VAR_NAMES,
+                "completed_at": NOW().isoformat(),
+            }
+            (partial / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+            write_sha256sums(partial)
+            # final archive/dump verification after checksums
+            verify_gzip_file(partial / "apiamis-db.sql.gz")
+            verify_pg_dump(partial / "arsgis-db.dump", find_container_by_label("coolify.resourceName=arsgis", service="db"))
+            verify_tar_zst(partial / ("media-incremental.tar.zst" if mode == "harian" else "media-full.tar.zst"))
+            if mode == "full-mingguan":
+                verify_tar_zst(partial / "arsgis-static.tar.zst")
+            (partial / "DONE").write_text(f"done {NOW().isoformat()}\n")
+            os.rename(partial, final_dir)
+        except Exception:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
+
+        deleted_plan = apply_retention(target_root, keep)
+        size = dir_size(final_dir)
+        duration = round(time.time() - started, 1)
+        log(f"selesai {mode} {run_id}: size={size} duration={duration}s retensi_hapus={len(deleted_plan)}")
+        write_status(mode, "success", disk="backup2", run_path=str(final_dir), size_bytes=size,
+                     duration_seconds=duration, message=f"retensi hapus {len(deleted_plan)} run lama",
+                     **status_extra)
+    except Exception as e:
+        duration = round(time.time() - started, 1)
+        log(f"GAGAL {mode}: {e}")
+        write_status(mode, "failed", message=str(e)[:500], duration_seconds=duration, **status_extra)
+        raise
+
+
+def find_latest_verified_full() -> Path | None:
+    candidates: list[Path] = []
+    for sub in ("bulanan", "mingguan"):
+        candidates += list_done_runs(BACKUP2_ROOT / sub)
+    candidates = sorted(candidates, key=lambda p: p.name, reverse=True)
+    for r in candidates:
+        try:
+            verify_run_checksums(r)
+            manifest = json.loads((r / "manifest.json").read_text())
+            if manifest.get("mode") == "full-mingguan":
+                return r
+        except Exception as e:
+            log(f"salin: kandidat {r.name} tidak lolos verifikasi: {e}")
+    return None
+
+
+def do_salin() -> None:
+    started = time.time()
+    mode = "salin-mingguan"
+    now = NOW()
+    run_id = now.strftime("%Y-%m-%d_%H%M")
+    extra = {"run_id": run_id}
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BackupError("run lain sedang berjalan (lock aktif)")
+
+        check_disk("backup2")
+        try:
+            check_disk("backup1")
+        except Exception as e:
+            raise BackupError(f"backup1 tidak siap, salinan dilewati: {e}")
+
+        src = find_latest_verified_full()
+        if not src:
+            raise BackupError("tidak ada full mingguan terverifikasi di backup2")
+        src_id = src.name
+        dest_root = BACKUP1_ROOT / "arumanis-backup" / "mingguan"
+        if not dest_root.is_dir():
+            raise BackupError(f"folder tujuan backup1 tidak ada: {dest_root}")
+        dest = dest_root / src_id
+        if dest.exists():
+            if (dest / "DONE").is_file():
+                verify_run_checksums(dest)
+                log(f"salin: {src_id} sudah ada dan terverifikasi di backup1")
+                write_status(mode, "success", disk="backup1", run_path=str(dest), size_bytes=dir_size(dest),
+                             duration_seconds=round(time.time() - started, 1), message="salinan sudah ada",
+                             **extra)
+                return
+            raise BackupError(f"tujuan sudah ada tapi tidak lengkap: {dest}")
+        partial = dest_root / (PARTIAL_PREFIX + src_id)
+        if partial.exists():
+            shutil.rmtree(partial)
+        src_size = dir_size(src)
+        guard_space(dest_root, src_size + 1024 * 1024 * 1024, "backup1")
+        log(f"salin: {src_id} dari backup2 -> backup1 ({src_size} bytes)")
+        partial.mkdir(parents=False)
+        try:
+            res = run(["nice", "-n", "19", "ionice", "-c", "2", "-n", "7", "cp", "-a", f"{src}/.", str(partial)])
+            if res.returncode != 0:
+                raise BackupError(f"cp ke backup1 gagal: {res.stderr.strip()[:300]}")
+            # source SHA256SUMS sudah diverifikasi di find_latest_verified_full;
+            # verifikasi salinan lalu pastikan isi SHA256SUMS identik dengan sumber.
+            verify_run_checksums(partial)
+            src_sums = (src / "SHA256SUMS").read_text()
+            dst_sums = (partial / "SHA256SUMS").read_text()
+            if src_sums != dst_sums:
+                raise BackupError("SHA256SUMS salinan tidak sama dengan sumber")
+            if not (partial / "DONE").is_file():
+                raise BackupError("DONE tidak ikut tersalin")
+            os.rename(partial, dest)
+        except Exception:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise
+        deleted_plan = apply_retention(dest_root, 8)
+        size = dir_size(dest)
+        duration = round(time.time() - started, 1)
+        log(f"salin selesai {src_id}: size={size} duration={duration}s retensi_hapus={len(deleted_plan)}")
+        write_status(mode, "success", disk="backup1", run_path=str(dest), size_bytes=size,
+                     duration_seconds=duration, message=f"salinan {src_id} terverifikasi", **extra)
+    except Exception as e:
+        duration = round(time.time() - started, 1)
+        log(f"GAGAL {mode}: {e}")
+        write_status(mode, "failed", disk="backup1", message=str(e)[:500], duration_seconds=duration, **extra)
+        raise
+
+
+def dry_run_all() -> None:
+    targets = [
+        (BACKUP2_ROOT / "harian", 30),
+        (BACKUP2_ROOT / "mingguan", 8),
+        (BACKUP2_ROOT / "bulanan", 12),
+        (BACKUP1_ROOT / "arumanis-backup" / "mingguan", 8),
+    ]
+    for folder, keep in targets:
+        print(f"== {folder} (keep {keep}) ==")
+        if folder.is_dir():
+            apply_retention(folder, keep, dry_run=True)
+        else:
+            print("folder tidak ada")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="arumanis backup disk writer")
+    parser.add_argument("mode", nargs="?", choices=["harian", "full-mingguan", "salin-mingguan"])
+    parser.add_argument("--dry-run", action="store_true", help="cetak rencana retensi tanpa menghapus")
+    parser.add_argument("--folder", help="folder khusus untuk --dry-run retensi")
+    parser.add_argument("--keep", type=int, default=8, help="batas simpan untuk --dry-run --folder")
+    parser.add_argument("--test-guard", metavar="PATH", help="uji guard marker/mount pada folder uji")
+    parser.add_argument("--test-markers", metavar="PATH", help="uji guard penanda disk saja pada folder uji")
+    parser.add_argument("--disk", choices=["backup1", "backup2"], help="id disk untuk --test-guard/--test-markers")
+    args = parser.parse_args()
+
+    try:
+        if args.test_guard:
+            disk = args.disk or "backup2"
+            check_disk(disk, Path(args.test_guard))
+            print(f"GUARD OK: {disk} {args.test_guard}")
+            return 0
+        if args.test_markers:
+            disk = args.disk or "backup2"
+            check_markers(Path(args.test_markers), disk)
+            print(f"MARKER OK: {disk} {args.test_markers}")
+            return 0
+        if args.dry_run:
+            if args.folder:
+                apply_retention(Path(args.folder), args.keep, dry_run=True)
+            else:
+                dry_run_all()
+            return 0
+        if not args.mode:
+            parser.error("mode wajib: harian | full-mingguan | salin-mingguan")
+        if args.mode == "salin-mingguan":
+            do_salin()
+        else:
+            do_run(args.mode)
+        return 0
+    except BackupError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

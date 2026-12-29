@@ -1,0 +1,10 @@
+[Unit]
+Description=Jadwal full mingguan arumanis backup (Minggu 02:30 WIB)
+[Timer]
+OnCalendar=Sun *-*-* 02:30:00
+Persistent=true
+AccuracySec=1m
+Unit=arumanis-backup-full-mingguan.service
+
+[Install]
+WantedBy=timers.target
