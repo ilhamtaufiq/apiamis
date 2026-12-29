@@ -1,0 +1,14 @@
+[Unit]
+Description=arumanis backup harian ke backup2
+After=local-fs.target docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+Environment=TZ=Asia/Jakarta
+ExecStart=/usr/local/sbin/arumanis-backup-disk harian
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=12h
+StandardOutput=journal
+StandardError=journal

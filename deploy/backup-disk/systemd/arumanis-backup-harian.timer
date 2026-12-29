@@ -1,0 +1,10 @@
+[Unit]
+Description=Jadwal harian arumanis backup (01:30 WIB)
+[Timer]
+OnCalendar=*-*-* 01:30:00
+Persistent=true
+AccuracySec=1m
+Unit=arumanis-backup-harian.service
+
+[Install]
+WantedBy=timers.target
