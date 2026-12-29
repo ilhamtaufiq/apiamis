@@ -29,6 +29,15 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # Gabung PDF buku kontrak server-side. Sudah ada di tree sebagai dependensi
 # compress-pdf; dijadikan langsung dengan versi yang sama.
 lopdf = "0.45"
+# Decode gambar scan JBIG2/CCITT untuk deteksi deskew buku kontrak saja
+# (byte gambar asli tidak diubah). Keduanya pure-Rust MIT/Apache-2.0 dan
+# sudah ada di tree sebagai dependensi compress-pdf/hayro-syntax dengan
+# versi persis ini; dijadikan langsung tanpa menambah versi baru. Di-pin
+# persis karena API hayro berubah antar rilis minor. Fitur default
+# hayro-jbig2 (simd/image) tidak diminta di sini, walau simd tetap aktif
+# lewat unifikasi fitur dari dependensi lain di tree.
+hayro-jbig2 = { version = "=0.3.1", default-features = false }
+hayro-ccitt = "=0.4.0"
 rust_xlsxwriter = "0.99"
 bcrypt = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

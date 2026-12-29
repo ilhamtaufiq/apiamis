@@ -141,6 +141,8 @@ dependencies = [
  "csv",
  "dotenvy",
  "futures-util",
+ "hayro-ccitt 0.4.0",
+ "hayro-jbig2",
  "hmac",
  "image",
  "lettre",
