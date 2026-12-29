@@ -14,9 +14,12 @@
 //! nol, geometri gambar ambigu (mirroring, anisotropi besar, gambar
 //! tidak mendominasi halaman), dan deteksi tanpa keyakinan jelas
 //! dilewati apa adanya. Berkas bertanda tangan digital dilewati
-//! seluruhnya (deteksi existing di `kompres_pdf`). Gambar yang tidak
-//! bisa di-decode crate `image`/parser raw sederhana (CCITT, JBIG2,
-//! JPEG2000, dan sejenisnya) dilewati dengan peringatan per berkas.
+//! seluruhnya (deteksi existing di `kompres_pdf`) agar tanda tangan
+//! tetap valid. Gambar scan bi-level JBIG2Decode/CCITTFaxDecode
+//! di-decode untuk deteksi saja memakai hayro-jbig2/hayro-ccitt
+//! (pure-Rust); gambar yang tetap tidak bisa di-decode (JPEG2000 dan
+//! sejenisnya, atau stream rusak) dilewati dengan peringatan per
+//! berkas.
 //! Berkas sumber di storage tidak pernah diubah; yang berubah hanya
 //! salinan yang masuk hasil buku kontrak. Kegagalan deskew tidak
 //! menggagalkan generate.
@@ -49,6 +52,9 @@ const MAKS_TEKS_TERLIHAT: usize = 32;
 const PERBAIKAN_SKOR_MINIMUM: f64 = 1.15;
 /// Batas content stream satu halaman yang mau dibaca untuk deskew.
 const MAKS_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+/// Batas stream JBIG2Globals sesudah dibuka filternya (kamus simbol
+/// bersama scan nyata jauh di bawah ini).
+const MAKS_JBIG2_GLOBALS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Hasil deskew satu berkas sumber.
 pub(crate) struct HasilDeskew {
@@ -79,7 +85,7 @@ pub(crate) fn deskew_pdf(isi: &[u8], halaman_terpilih: Option<&[u32]>) -> HasilD
         return lewati(
             isi,
             Some(
-                "bertanda tangan digital; deskew dilewati, berkas tetap digabung apa adanya".into(),
+                "bertanda tangan digital; deskew dilewati agar tanda tangan tetap valid, berkas tetap digabung apa adanya".into(),
             ),
         );
     }
@@ -530,6 +536,10 @@ fn gambar_ke_abu_deteksi(
             return Err("ukuran gambar JPEG tidak sama dengan kamus gambar".into());
         }
         gambar.to_luma8().into_raw()
+    } else if filters == [b"JBIG2Decode".as_slice()] {
+        abu_dari_jbig2(doc, kandidat)?
+    } else if filters == [b"CCITTFaxDecode".as_slice()] || filters == [b"CCF".as_slice()] {
+        abu_dari_ccitt(doc, kandidat)?
     } else if filters.iter().all(|f| {
         matches!(
             *f,
@@ -552,6 +562,261 @@ fn gambar_ke_abu_deteksi(
         ));
     };
     Ok(perkecil_abu(&abu_penuh, lebar, tinggi))
+}
+
+/// Kamus DecodeParms gambar (atau DP): kamus langsung, reference ke
+/// kamus, atau elemen pertama array sejajar Filter. `None` bila tidak
+/// ada/bukan kamus, yang berarti semua parameter memakai bawaan PDF.
+fn parameter_decode<'a>(doc: &'a Document, stream: &'a Stream) -> Option<&'a lopdf::Dictionary> {
+    let objek = stream
+        .dict
+        .get(b"DecodeParms")
+        .or_else(|_| stream.dict.get(b"DP"))
+        .ok()?;
+    let objek = selesaikan(doc, objek)?;
+    if let Ok(array) = objek.as_array() {
+        return selesaikan(doc, array.first()?)?.as_dict().ok();
+    }
+    objek.as_dict().ok()
+}
+
+fn parameter_i64(params: Option<&lopdf::Dictionary>, kunci: &[u8]) -> Option<i64> {
+    params?.get(kunci).ok()?.as_i64().ok()
+}
+
+fn parameter_bool(params: Option<&lopdf::Dictionary>, kunci: &[u8]) -> Option<bool> {
+    params?.get(kunci).ok()?.as_bool().ok()
+}
+
+/// Nilai grayscale untuk sampel bi-level 0 dan 1 gambar JBIG2/CCITT,
+/// mengikuti ruang warna dan array Decode gambar: DeviceGray (atau
+/// tanpa ColorSpace) lewat pasangan Decode (bawaan `[0 1]`, terbalik
+/// `[1 0]` tetap terbaca benar), Indexed lewat lookup indeks 0/1.
+/// Sampel di sini adalah nilai sampel PDF: untuk JBIG2 hitam = 0 dan
+/// putih = 1 (kebalikan bit T.88), untuk CCITT mengikuti BlackIs1
+/// (lihat `abu_dari_ccitt`).
+fn nilai_sampel_bilevel(doc: &Document, stream: &Stream) -> Result<[u8; 2], String> {
+    let bpc = stream
+        .dict
+        .get(b"BitsPerComponent")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .unwrap_or(1);
+    if bpc != 1 {
+        return Err(format!(
+            "BitsPerComponent {bpc} gambar scan bi-level tidak didukung deteksi deskew"
+        ));
+    }
+    if stream.dict.get(b"ColorSpace").is_err() {
+        let (min, maks) = pasangan_decode(stream, 1)[0];
+        return Ok(
+            [0.0, 1.0].map(|s| ((min + (maks - min) * s).clamp(0.0, 1.0) * 255.0).round() as u8)
+        );
+    }
+    match komponen_warna(doc, stream) {
+        Some((1, None)) => {
+            let (min, maks) = pasangan_decode(stream, 1)[0];
+            Ok(
+                [0.0, 1.0]
+                    .map(|s| ((min + (maks - min) * s).clamp(0.0, 1.0) * 255.0).round() as u8),
+            )
+        }
+        Some((komponen_basis, Some(lookup))) => {
+            let mut nilai = [0u8; 2];
+            for (sampel, slot) in nilai.iter_mut().enumerate() {
+                let awal = sampel * komponen_basis;
+                if lookup.len() < awal + komponen_basis {
+                    return Err(
+                        "lookup Indexed gambar scan tidak lengkap untuk deteksi deskew".into(),
+                    );
+                }
+                let ambil = |k: usize| lookup[awal + k] as f64 / 255.0;
+                *slot = (luma_dari_komponen(komponen_basis, &ambil) * 255.0).round() as u8;
+            }
+            Ok(nilai)
+        }
+        _ => Err("ruang warna gambar scan tidak didukung deteksi deskew".into()),
+    }
+}
+
+/// Penampung hasil decode bi-level jadi grayscale penuh. Alokasi
+/// tetap sebesar kamus gambar (sudah dibatasi `MAKS_PIKSEL_GAMBAR`
+/// pemanggil); piksel/baris berlebih dari stream jahat hanya ditandai
+/// `kelebihan` dan dibuang, tidak pernah memperbesar alokasi.
+struct PenampungBilevel {
+    abu: Vec<u8>,
+    nilai: [u8; 2],
+    lebar: u32,
+    kolom: u32,
+    baris: u32,
+    total: u64,
+    kelebihan: bool,
+}
+
+impl PenampungBilevel {
+    fn new(lebar: u32, tinggi: u32, nilai: [u8; 2]) -> Self {
+        Self {
+            abu: vec![255u8; lebar as usize * tinggi as usize],
+            nilai,
+            lebar,
+            kolom: 0,
+            baris: 0,
+            total: 0,
+            kelebihan: false,
+        }
+    }
+
+    fn dorong(&mut self, sampel: u8, jumlah: u32) {
+        let sisa_baris = self.lebar.saturating_sub(self.kolom);
+        let ambil = jumlah.min(sisa_baris);
+        if ambil < jumlah {
+            self.kelebihan = true;
+        }
+        let awal = self.total as usize;
+        let akhir = awal + ambil as usize;
+        if akhir > self.abu.len() {
+            self.kelebihan = true;
+            return;
+        }
+        self.abu[awal..akhir].fill(self.nilai[sampel as usize]);
+        self.total += ambil as u64;
+        self.kolom += ambil;
+    }
+
+    fn baris_selesai(&mut self) {
+        if self.kolom != self.lebar {
+            self.kelebihan = true;
+        }
+        self.baris += 1;
+        self.kolom = 0;
+    }
+
+    /// Grayscale penuh hanya bila hasil decode persis sebesar kamus
+    /// gambar; selain itu alasan peringatan.
+    fn selesai(self, lebar: u32, tinggi: u32, nama: &str) -> Result<Vec<u8>, String> {
+        if self.kelebihan || self.baris != tinggi || self.total != lebar as u64 * tinggi as u64 {
+            return Err(format!(
+                "hasil decode {nama} tidak sama dengan ukuran kamus gambar ({lebar}x{tinggi})"
+            ));
+        }
+        Ok(self.abu)
+    }
+}
+
+impl hayro_jbig2::Decoder for PenampungBilevel {
+    fn push_pixel(&mut self, black: bool) {
+        // Bit JBIG2 1 = hitam, nilai sampel PDF hitam = 0.
+        self.dorong(u8::from(!black), 1);
+    }
+
+    fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
+        self.dorong(u8::from(!black), chunk_count.saturating_mul(8));
+    }
+
+    fn next_line(&mut self) {
+        self.baris_selesai();
+    }
+}
+
+impl hayro_ccitt::Decoder for PenampungBilevel {
+    fn push_pixels(&mut self, white: bool, count: u32) {
+        // Dengan invert_black = BlackIs1 (lihat abu_dari_ccitt),
+        // `white` yang dilaporkan persis nilai sampel PDF-nya:
+        // BlackIs1=false putih = 1, BlackIs1=true hitam = 1.
+        self.dorong(u8::from(white), count);
+    }
+
+    fn next_line(&mut self) {
+        self.baris_selesai();
+    }
+}
+
+/// Grayscale dari gambar JBIG2Decode, decode untuk deteksi saja.
+/// Dimensi segmen page information diverifikasi terhadap kamus
+/// gambar sebelum decode agar bitmap internal decoder ikut terbatas
+/// batas piksel pemanggil.
+fn abu_dari_jbig2(doc: &Document, kandidat: &Kandidat) -> Result<Vec<u8>, String> {
+    let stream = kandidat.stream;
+    let nilai = nilai_sampel_bilevel(doc, stream)?;
+    let params = parameter_decode(doc, stream);
+    let globals = match params.and_then(|p| p.get(b"JBIG2Globals").ok()) {
+        Some(objek) => {
+            let stream_globals = selesaikan(doc, objek)
+                .and_then(|o| o.as_stream().ok())
+                .ok_or("JBIG2Globals gambar scan bukan stream")?;
+            Some(
+                stream_globals
+                    .decompressed_content_with_limit(MAKS_JBIG2_GLOBALS_BYTES)
+                    .map_err(|e| format!("JBIG2Globals gambar scan tidak bisa dibuka: {e}"))?,
+            )
+        }
+        None => None,
+    };
+    let gambar = hayro_jbig2::Image::new_embedded(&stream.content, globals.as_deref())
+        .map_err(|e| format!("gambar JBIG2Decode scan tidak bisa di-decode: {e}"))?;
+    if gambar.width() != kandidat.lebar || gambar.height() != kandidat.tinggi {
+        return Err(format!(
+            "ukuran gambar JBIG2Decode {}x{} tidak sama dengan kamus gambar {}x{}",
+            gambar.width(),
+            gambar.height(),
+            kandidat.lebar,
+            kandidat.tinggi
+        ));
+    }
+    let mut penampung = PenampungBilevel::new(kandidat.lebar, kandidat.tinggi, nilai);
+    gambar
+        .decode(&mut penampung)
+        .map_err(|e| format!("gambar JBIG2Decode scan tidak bisa di-decode: {e}"))?;
+    penampung.selesai(kandidat.lebar, kandidat.tinggi, "JBIG2Decode")
+}
+
+/// Grayscale dari gambar CCITTFaxDecode, decode untuk deteksi saja,
+/// mengikuti DecodeParms PDF: K (<0 Group 4, 0 Group 3 1D, >0
+/// Group 3 2D), Columns/Rows, BlackIs1, EndOfLine, EncodedByteAlign,
+/// EndOfBlock.
+fn abu_dari_ccitt(doc: &Document, kandidat: &Kandidat) -> Result<Vec<u8>, String> {
+    let stream = kandidat.stream;
+    let nilai = nilai_sampel_bilevel(doc, stream)?;
+    let params = parameter_decode(doc, stream);
+    let columns = parameter_i64(params, b"Columns").unwrap_or(kandidat.lebar as i64);
+    if columns != kandidat.lebar as i64 {
+        return Err(format!(
+            "Columns CCITTFaxDecode {columns} tidak sama dengan lebar kamus gambar {}",
+            kandidat.lebar
+        ));
+    }
+    let rows = parameter_i64(params, b"Rows").unwrap_or(0);
+    let rows = if rows > 0 {
+        rows
+    } else {
+        kandidat.tinggi as i64
+    };
+    if rows > u32::MAX as i64 {
+        return Err("Rows CCITTFaxDecode tidak masuk akal".into());
+    }
+    let k = parameter_i64(params, b"K").unwrap_or(0);
+    let settings = hayro_ccitt::DecodeSettings {
+        columns: kandidat.lebar,
+        rows: rows as u32,
+        end_of_block: parameter_bool(params, b"EndOfBlock").unwrap_or(true),
+        end_of_line: parameter_bool(params, b"EndOfLine").unwrap_or(false),
+        rows_are_byte_aligned: parameter_bool(params, b"EncodedByteAlign").unwrap_or(false),
+        encoding: if k < 0 {
+            hayro_ccitt::EncodingMode::Group4
+        } else if k == 0 {
+            hayro_ccitt::EncodingMode::Group3_1D
+        } else {
+            hayro_ccitt::EncodingMode::Group3_2D {
+                k: k.min(u32::MAX as i64) as u32,
+            }
+        },
+        invert_black: parameter_bool(params, b"BlackIs1").unwrap_or(false),
+    };
+    let mut penampung = PenampungBilevel::new(kandidat.lebar, kandidat.tinggi, nilai);
+    let mut konteks = hayro_ccitt::DecoderContext::new(settings);
+    hayro_ccitt::decode(&stream.content, &mut penampung, &mut konteks)
+        .map_err(|e| format!("gambar CCITTFaxDecode scan tidak bisa di-decode: {e}"))?;
+    penampung.selesai(kandidat.lebar, kandidat.tinggi, "CCITTFaxDecode")
 }
 
 /// Grayscale dari sampel raw (tanpa filter atau sesudah filter yang
@@ -918,6 +1183,171 @@ fn abu_teks_miring(lebar: u32, tinggi: u32, miring_derajat: f64) -> Vec<u8> {
     abu
 }
 
+/// Stream CCITT Group 4 contoh 620x840: pola blok kata yang sama
+/// dengan `abu_teks_miring(620, 840, 2.0)` (miring 2° searah jarum
+/// jam) dibinarisasi, lalu di-encode lokal dengan Pillow/libtiff
+/// (TIFF compression=group4, strip tunggal diambil apa adanya;
+/// gambar dibalik sebelum encode karena libtiff mengkode bit 1
+/// sebagai hitam, sehingga hasil decode hitam = teks dan putih =
+/// latar, polaritas PDF normal BlackIs1=false). Dibangkitkan
+/// 2026-12-29 untuk test ini; bukan salinan fixture pihak lain.
+/// Stream yang sama dibungkus segmen JBIG2 generic region MMR oleh
+/// `jbig2_contoh`, jadi satu fixture menguji kedua filter.
+#[cfg(test)]
+const CCITT_GROUP4_CONTOH_B64: &str = concat!(
+    "/////////////////////////O1kFGQ0mRPkE/INBv/IFZsV8geCg205A8G1ul/8ggKK8gSLpK5A",
+    "8GJGesgeDbIX6/qQQGP8hs2K/X/S////8y1Cfx/h/lcWA8J8txwVvluBgx8f/JsqgeDHJvWBJybg",
+    "gF+P5ZYcf//5kNhcg2G4rIHs3nIHg1mxZIHg2mwpkEfkGtuX5BaXWuQPDKXMcgeDauH/yCBlfkCf",
+    "ZV8HX/+v6//1zIsA8M3WV/A9dSuKhqfLccfx+W62B4anJsDA8Xk2VA2+TeoH4/lkFwaZZXo///zI",
+    "wD5DbNxaQPGb0kDw1DYtkDwbTYoyCD8hqNwfIHpda5A8M1cC5A8G1ev/kEDN/ILOyv4f//////8y",
+    "KwPDL+V+Bm+VxQGteW5q/jXLdaA8GtZNgYHupNlMGzk31C8e8sgsDRLKPx///OyQC+QJGSJA8GDc",
+    "XkDwbTfT5BAY8gqt1XkDwjcJyB4a663w/kECfkNeQr8gfSn8geDVss+//////zIgDwI+ZFQG/yvg",
+    "GPj/5bpAPAxy3WQLOTYuDTybKVx5NywDwUSyeBXLIKhmyymqj//+dqQZeQJ2S0QPFN1WuQQMryBO",
+    "bV8geGduScgeDa3Gv+QQM/5BkXf5A8EkLfIHg2yp////////MkAqfMikMfH/yuZgeGOW5MFPlusA",
+    "34/k3DA8G8m5WCxLJwZsf//87CgzMhpMiTIIXkNM3RyDObBXIHhmGyfkDwbTbF9KQQMz8gULjfUg",
+    "eGxePRA8NqQV/+iChs/pf//////+ZHL+P8r2B4aXyuNgeXyuZA2/LcmH+P/k2CgPBOTcgGTk3Kgz",
+    "8fx///zIIGMgqG5VIHiG5EgeGqbBcgeDabFuQQTyGq3J8gfrmXIHg0rjfIHg2rg/IJ/kGiSF5BZ2",
+    "Ff6/r+v6/r/MhcDwMfK8AWfK40DV8rpd8fluSAeDVybJwPuTYKDW5N0BOPDyyCQZcf//8yGBnyCu",
+    "blcgeHNw5A8Gw2Ur5BA/kGxuk5A81zPkDw0lxLkDwbVyfkEP8hpSR8gWbUv////X/+vmQsB4N15X",
+    "cFj5XAwzaWP+pbqoHhm8m1YHhvybAoafJucfHlksDiWQbDKj///Oy0MzILDJ8geGw3LJA8G03CfI",
+    "IGzyCk3WeQPB25jkDwbW4//IID/kNuRV8geLIj5A8Gvap//////+ZTA8E+ZCoMvyuOGj4/+W4QDw",
+    "0ct1QCjk2qDK4r5NxcDwIlkgDeWQaAxH//87KLINTILSC0yTkDxm5nkE/INJsp8gVmwPkDwLt1rk",
+    "DwbW5T/yCAX/IEi//IHgxIr+QPBtkn///////B/mXhr/MhQL8fh+V1oDwvLcGCty3VAY4/k3mB4E",
+    "SbiwG8sjgXj///Oxd5BqZBeHyCBPIa5vVyB7NlRKQPBqNgmiB4bRtp5BH6kGpuP6IMy4r8geGWv/",
+    "yB4Nslr/+QQNn///////nZUDR/MuX8f5kaAeDR8rmAPXyushq/LcuL8fk20A8NXk2LAPF5N5ht8m",
+    "4qGOP4///////////////////////ABABA==",
+);
+
+#[cfg(test)]
+fn ccitt_group4_contoh() -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(CCITT_GROUP4_CONTOH_B64)
+        .unwrap()
+}
+
+/// Satu segmen JBIG2 embedded (T.88 7.2): nomor, tipe, tanpa
+/// referred-to segment, asosiasi halaman 1, panjang data, data.
+#[cfg(test)]
+fn segmen_jbig2(nomor: u32, tipe: u8, data: &[u8]) -> Vec<u8> {
+    let mut hasil = Vec::new();
+    hasil.extend_from_slice(&nomor.to_be_bytes());
+    hasil.extend_from_slice(&[tipe, 0, 1]);
+    hasil.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    hasil.extend_from_slice(data);
+    hasil
+}
+
+/// JBIG2 embedded contoh dari stream Group 4 yang sama: segmen
+/// page information 620x840 (tipe 48) dan immediate generic region
+/// (tipe 38) berkode MMR (flags bit 0) berisi stream itu.
+/// Mengembalikan (segmen page information, segmen generic region)
+/// agar test bisa menaruh yang pertama di JBIG2Globals.
+#[cfg(test)]
+fn jbig2_contoh() -> (Vec<u8>, Vec<u8>) {
+    let mut page_info = Vec::new();
+    page_info.extend_from_slice(&620u32.to_be_bytes());
+    page_info.extend_from_slice(&840u32.to_be_bytes());
+    page_info.extend_from_slice(&0u32.to_be_bytes()); // resolusi X
+    page_info.extend_from_slice(&0u32.to_be_bytes()); // resolusi Y
+    page_info.push(0); // flags halaman
+    page_info.extend_from_slice(&0u16.to_be_bytes()); // striping
+    let mut generic = Vec::new();
+    generic.extend_from_slice(&620u32.to_be_bytes());
+    generic.extend_from_slice(&840u32.to_be_bytes());
+    generic.extend_from_slice(&0u32.to_be_bytes()); // lokasi X
+    generic.extend_from_slice(&0u32.to_be_bytes()); // lokasi Y
+    generic.push(0); // operator kombinasi OR
+    generic.push(0x01); // flags generic region: MMR
+    generic.extend_from_slice(&ccitt_group4_contoh());
+    (
+        segmen_jbig2(1, 48, &page_info),
+        segmen_jbig2(2, 38, &generic),
+    )
+}
+
+/// Zlib blok tersimpan (tanpa kompresi) untuk stream FlateDecode
+/// contoh kecil, agar test tidak butuh encoder flate.
+#[cfg(test)]
+fn zlib_tersimpan(data: &[u8]) -> Vec<u8> {
+    let mut hasil = vec![0x78, 0x01, 0x01];
+    hasil.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    hasil.extend_from_slice(&(!(data.len() as u16)).to_le_bytes());
+    hasil.extend_from_slice(data);
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in data {
+        a = (a + *byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    hasil.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    hasil
+}
+
+/// PDF satu halaman A4 dengan gambar bi-level 620x840 memenuhi
+/// halaman. `globals` (byte segmen JBIG2) dipasang sebagai stream
+/// JBIG2Globals ter-FlateDecode di DecodeParms.
+#[cfg(test)]
+fn pdf_scan_bilevel(
+    gambar: Vec<u8>,
+    filter: &str,
+    mut params: lopdf::Dictionary,
+    decode: Option<Vec<Object>>,
+    globals: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    if let Some(globals) = globals {
+        let globals_id = doc.add_object(Stream::new(
+            dictionary! { "Filter" => "FlateDecode" },
+            zlib_tersimpan(&globals),
+        ));
+        params.set("JBIG2Globals", globals_id);
+    }
+    let mut dict_gambar = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => 620,
+        "Height" => 840,
+        "ColorSpace" => "DeviceGray",
+        "BitsPerComponent" => 1,
+        "Filter" => filter,
+        "DecodeParms" => params,
+    };
+    if let Some(decode) = decode {
+        dict_gambar.set("Decode", decode);
+    }
+    let gambar_id = doc.add_object(Stream::new(dict_gambar, gambar));
+    let konten_id = doc.add_object(Stream::new(
+        dictionary! {},
+        b"q 595 0 0 842 0 0 cm /Im1 Do Q".to_vec(),
+    ));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => dictionary! {
+            "XObject" => dictionary! { "Im1" => gambar_id },
+        },
+        "Contents" => konten_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
 /// PDF satu halaman A4 dengan satu gambar memenuhi halaman.
 #[cfg(test)]
 fn pdf_dengan_gambar(gambar: Vec<u8>, lebar: u32, tinggi: u32, filter: &str) -> Vec<u8> {
@@ -1110,26 +1540,119 @@ mod tests {
             hasil
                 .peringatan
                 .as_deref()
-                .is_some_and(|p| p.contains("bertanda tangan")),
+                .is_some_and(|p| p.contains("agar tanda tangan tetap valid")),
             "{:?}",
             hasil.peringatan
         );
     }
 
     #[test]
-    fn gambar_ccitt_tidak_terdekode_jadi_peringatan_bukan_gagal() {
-        let pdf = pdf_dengan_gambar(vec![0u8; 4096], 1240, 1754, "CCITTFaxDecode");
+    fn scan_jbig2_miring_diluruskan_byte_gambar_utuh() {
+        // Kasus laporan user: NPHD dengan gambar JBIG2Decode dulu
+        // dilewati; sekarang terdeteksi dan diluruskan.
+        let (page_info, generic) = jbig2_contoh();
+        let mut jbig2 = page_info;
+        jbig2.extend_from_slice(&generic);
+        let pdf = pdf_scan_bilevel(
+            jbig2.clone(),
+            "JBIG2Decode",
+            lopdf::Dictionary::new(),
+            None,
+            None,
+        );
         let hasil = deskew_pdf(&pdf, None);
-        assert_eq!(hasil.halaman_dideskew, 0);
-        assert_eq!(hasil.pdf, pdf);
+        assert_eq!(hasil.halaman_dideskew, 1, "{:?}", hasil.peringatan);
+        assert_eq!(hasil.peringatan, None);
+        let b = b_matriks_pertama(&hasil.pdf);
+        assert!(b > 0.02 && b < 0.05, "b matriks {b}");
         assert!(
             hasil
-                .peringatan
-                .as_deref()
-                .is_some_and(|p| p.contains("CCITTFaxDecode")),
-            "{:?}",
-            hasil.peringatan
+                .pdf
+                .windows(jbig2.len())
+                .any(|jendela| jendela == jbig2.as_slice()),
+            "byte gambar JBIG2 asli berubah"
         );
+    }
+
+    #[test]
+    fn scan_jbig2_globals_terflate_diluruskan() {
+        // Segmen page information dipindah ke JBIG2Globals
+        // ter-FlateDecode; stream utama hanya generic region.
+        let (page_info, generic) = jbig2_contoh();
+        let pdf = pdf_scan_bilevel(
+            generic,
+            "JBIG2Decode",
+            lopdf::Dictionary::new(),
+            None,
+            Some(page_info),
+        );
+        let hasil = deskew_pdf(&pdf, None);
+        assert_eq!(hasil.halaman_dideskew, 1, "{:?}", hasil.peringatan);
+        assert_eq!(hasil.peringatan, None);
+    }
+
+    #[test]
+    fn scan_ccitt_group4_miring_diluruskan() {
+        let pdf = pdf_scan_bilevel(
+            ccitt_group4_contoh(),
+            "CCITTFaxDecode",
+            dictionary! {
+                "K" => -1,
+                "Columns" => 620,
+                "Rows" => 840,
+            },
+            None,
+            None,
+        );
+        let hasil = deskew_pdf(&pdf, None);
+        assert_eq!(hasil.halaman_dideskew, 1, "{:?}", hasil.peringatan);
+        assert_eq!(hasil.peringatan, None);
+        let b = b_matriks_pertama(&hasil.pdf);
+        assert!(b > 0.02 && b < 0.05, "b matriks {b}");
+
+        // Polaritas terbalik ganda: BlackIs1=true membalik nilai
+        // sampel, array Decode [1 0] membaliknya lagi, gambar yang
+        // terbaca tetap teks hitam di latar putih.
+        let pdf = pdf_scan_bilevel(
+            ccitt_group4_contoh(),
+            "CCITTFaxDecode",
+            dictionary! {
+                "K" => -1,
+                "Columns" => 620,
+                "Rows" => 840,
+                "BlackIs1" => true,
+            },
+            Some(vec![1.into(), 0.into()]),
+            None,
+        );
+        let hasil = deskew_pdf(&pdf, None);
+        assert_eq!(hasil.halaman_dideskew, 1, "{:?}", hasil.peringatan);
+        assert_eq!(hasil.peringatan, None);
+    }
+
+    #[test]
+    fn gambar_bilevel_rusak_jadi_peringatan_bukan_gagal() {
+        // Stream CCITT/JBIG2 rusak: halaman dilewati dengan
+        // peringatan, generate tidak gagal, byte asli utuh.
+        for filter in ["CCITTFaxDecode", "JBIG2Decode"] {
+            let params = if filter == "CCITTFaxDecode" {
+                dictionary! { "K" => -1, "Columns" => 620, "Rows" => 840 }
+            } else {
+                lopdf::Dictionary::new()
+            };
+            let pdf = pdf_scan_bilevel(vec![0u8; 4096], filter, params, None, None);
+            let hasil = deskew_pdf(&pdf, None);
+            assert_eq!(hasil.halaman_dideskew, 0, "{filter}");
+            assert_eq!(hasil.pdf, pdf, "{filter}");
+            assert!(
+                hasil
+                    .peringatan
+                    .as_deref()
+                    .is_some_and(|p| p.contains(filter)),
+                "{filter}: {:?}",
+                hasil.peringatan
+            );
+        }
     }
 
     #[test]
