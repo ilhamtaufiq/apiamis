@@ -9,6 +9,7 @@ publish.workspace = true
 auth.workspace = true
 chrono.workspace = true
 sqlx.workspace = true
+libc = "0.2"
 axum = { workspace = true, features = ["multipart"] }
 dotenvy.workspace = true
 serde.workspace = true
