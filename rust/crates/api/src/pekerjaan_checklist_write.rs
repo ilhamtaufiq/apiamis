@@ -618,6 +618,41 @@ pub(crate) struct BarisGabungan {
     pub diubah_oleh: String,
 }
 
+/// Format sheet Excel laporan gabungan, dipilih lewat query `format_sheet`.
+/// Hanya berlaku untuk Excel gabungan; PDF gabungan dan ekspor konteks
+/// tunggal tidak mengenal opsi ini.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormatSheetGabungan {
+    /// Seluruh pekerjaan dalam satu sheet "Checklist Pekerjaan", dengan
+    /// kolom Sub Kegiatan supaya bisa difilter.
+    SatuSheet,
+    /// Satu sheet per sub kegiatan, tanpa kolom Sub Kegiatan. Bawaan bila
+    /// `format_sheet` tidak dikirim, sama dengan perilaku sebelumnya.
+    PerSubKegiatan,
+}
+
+impl FormatSheetGabungan {
+    pub(crate) fn dari_query(query: &HashMap<String, String>) -> Result<Self, ApiError> {
+        match query.get("format_sheet").map(|v| v.trim()) {
+            None | Some("") | Some("per_sub_kegiatan") => Ok(Self::PerSubKegiatan),
+            Some("satu_sheet") => Ok(Self::SatuSheet),
+            Some(_) => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Parameter format_sheet harus satu_sheet atau per_sub_kegiatan.",
+            )),
+        }
+    }
+
+    /// Jumlah kolom identitas sebelum kolom item checklist: No, Nama Paket,
+    /// (Sub Kegiatan pada format satu sheet), Nama Pengawas, Nama Pendamping.
+    fn kolom_awal(self) -> usize {
+        match self {
+            Self::SatuSheet => 5,
+            Self::PerSubKegiatan => 4,
+        }
+    }
+}
+
 /// Tabel laporan gabungan: satu baris per pekerjaan, kolom item kedua konteks berdampingan.
 pub(crate) struct TabelGabungan {
     pub item_checklist: Vec<String>,
@@ -627,14 +662,20 @@ pub(crate) struct TabelGabungan {
 
 impl TabelGabungan {
     pub(crate) fn headings(&self) -> Vec<String> {
-        // Tanpa kolom Sub Kegiatan: sub kegiatan menjadi nama sheet Excel
-        // dan judul seksi PDF.
-        let mut headings: Vec<String> = vec![
-            "No".into(),
-            "Nama Paket".into(),
-            "Nama Pengawas".into(),
-            "Nama Pendamping".into(),
-        ];
+        self.headings_excel(FormatSheetGabungan::PerSubKegiatan)
+    }
+
+    /// Judul kolom Excel gabungan. Format per sub kegiatan tanpa kolom Sub
+    /// Kegiatan (sub kegiatan menjadi nama sheet); format satu sheet
+    /// menyisipkan kolom Sub Kegiatan sesudah Nama Paket, sebelum Nama
+    /// Pengawas dan Nama Pendamping, supaya bisa difilter.
+    pub(crate) fn headings_excel(&self, format: FormatSheetGabungan) -> Vec<String> {
+        let mut headings: Vec<String> = vec!["No".into(), "Nama Paket".into()];
+        if format == FormatSheetGabungan::SatuSheet {
+            headings.push("Sub Kegiatan".into());
+        }
+        headings.push("Nama Pengawas".into());
+        headings.push("Nama Pendamping".into());
         headings.extend(self.item_checklist.iter().cloned());
         headings.extend(self.item_post.iter().cloned());
         headings.push("% Checklist".into());
@@ -647,14 +688,21 @@ impl TabelGabungan {
 
     /// Kelompok kolom untuk header dua baris: (label, kolom awal, jumlah kolom).
     pub(crate) fn groups(&self) -> Vec<(String, usize, usize)> {
+        self.groups_excel(FormatSheetGabungan::PerSubKegiatan)
+    }
+
+    /// Kelompok kolom header dua baris Excel gabungan, bergeser mengikuti
+    /// kolom Sub Kegiatan pada format satu sheet.
+    pub(crate) fn groups_excel(&self, format: FormatSheetGabungan) -> Vec<(String, usize, usize)> {
+        let awal = format.kolom_awal();
         let n_check = self.item_checklist.len();
         let n_post = self.item_post.len();
         vec![
-            (String::new(), 0, 4),
-            ("Checklist Pekerjaan".into(), 4, n_check),
-            ("Post Pekerjaan".into(), 4 + n_check, n_post),
-            ("Ringkasan".into(), 4 + n_check + n_post, 3),
-            ("Pembaruan Terakhir".into(), 7 + n_check + n_post, 2),
+            (String::new(), 0, awal),
+            ("Checklist Pekerjaan".into(), awal, n_check),
+            ("Post Pekerjaan".into(), awal + n_check, n_post),
+            ("Ringkasan".into(), awal + n_check + n_post, 3),
+            ("Pembaruan Terakhir".into(), awal + 3 + n_check + n_post, 2),
         ]
         .into_iter()
         .filter(|(_, _, span)| *span > 0)
@@ -997,13 +1045,19 @@ pub(crate) fn nama_sheet(label: &str, terpakai: &mut std::collections::HashSet<S
     kandidat
 }
 
-/// Berkas Excel laporan gabungan: satu sheet per sub kegiatan, header
-/// kelompok dua baris (merge cell), persen sebagai angka asli berformat
-/// persen, freeze pane, filter pada baris judul item, keterangan dan
-/// disclaimer di tiap sheet. Tanpa baris sama sekali, satu sheet kosong
-/// "Checklist Pekerjaan" seperti sebelumnya.
-pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, ApiError> {
-    let headings = table.headings();
+/// Berkas Excel laporan gabungan: header kelompok dua baris (merge cell),
+/// persen sebagai angka asli berformat persen, freeze pane, filter pada
+/// baris judul item, keterangan dan disclaimer di tiap sheet. Format
+/// `PerSubKegiatan` satu sheet per sub kegiatan seperti sebelumnya; format
+/// `SatuSheet` seluruh pekerjaan dalam satu sheet "Checklist Pekerjaan"
+/// dengan kolom Sub Kegiatan dan nomor urut global, urutan baris mengikuti
+/// pengelompokan sub kegiatan ("Tanpa Sub Kegiatan" terakhir). Tanpa baris
+/// sama sekali, satu sheet kosong "Checklist Pekerjaan" seperti sebelumnya.
+pub(crate) fn excel_bytes_gabungan(
+    table: &TabelGabungan,
+    format: FormatSheetGabungan,
+) -> Result<Vec<u8>, ApiError> {
+    let headings = table.headings_excel(format);
     let last_col = (headings.len() - 1) as u16;
     let header_format = Format::new()
         .set_bold()
@@ -1013,20 +1067,30 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
     let persen_format = Format::new().set_num_format("0.0%");
     let tengah = Format::new().set_align(FormatAlign::Center);
 
-    let kelompok = table.kelompok_sub_kegiatan();
-    // (label sub kegiatan untuk keterangan, baris-barisnya)
-    let lembar: Vec<(Option<String>, Vec<&BarisGabungan>)> = if kelompok.is_empty() {
-        vec![(None, Vec::new())]
-    } else {
-        kelompok
-            .into_iter()
-            .map(|(label, rows)| (Some(label), rows))
-            .collect()
+    // (label sub kegiatan untuk keterangan, baris-barisnya). Label `None`
+    // berarti sheet "Checklist Pekerjaan": format satu sheet, atau format
+    // per sub kegiatan tanpa baris sama sekali.
+    let lembar: Vec<(Option<String>, Vec<&BarisGabungan>)> = match format {
+        FormatSheetGabungan::SatuSheet => {
+            vec![(None, table.rows.iter().collect())]
+        }
+        FormatSheetGabungan::PerSubKegiatan => {
+            let kelompok = table.kelompok_sub_kegiatan();
+            if kelompok.is_empty() {
+                vec![(None, Vec::new())]
+            } else {
+                kelompok
+                    .into_iter()
+                    .map(|(label, rows)| (Some(label), rows))
+                    .collect()
+            }
+        }
     };
 
+    let awal = format.kolom_awal();
     let n_check = table.item_checklist.len();
     let n_post = table.item_post.len();
-    let persen_col = 4 + n_check + n_post;
+    let persen_col = awal + n_check + n_post;
 
     let mut wb = Workbook::new();
     let mut nama_terpakai = std::collections::HashSet::new();
@@ -1039,7 +1103,7 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
         ws.set_name(&nama).map_err(internal)?;
 
         // Baris 0: header kelompok; baris 1: judul tiap kolom.
-        for (grup, start, span) in table.groups() {
+        for (grup, start, span) in table.groups_excel(format) {
             if grup.is_empty() {
                 continue;
             }
@@ -1062,15 +1126,24 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
             let r = (i + 2) as u32;
             ws.write_number(r, 0, (i + 1) as f64).map_err(internal)?;
             ws.write_string(r, 1, &row.nama_paket).map_err(internal)?;
-            ws.write_string(r, 2, &row.pengawas).map_err(internal)?;
-            ws.write_string(r, 3, &row.pendamping).map_err(internal)?;
+            if format == FormatSheetGabungan::SatuSheet {
+                // `kegiatan` sudah berlabel "Tanpa Sub Kegiatan" bila
+                // kosong, jadi kolom ini tidak pernah kosong dan bisa
+                // difilter apa adanya.
+                ws.write_string(r, 2, &row.kegiatan).map_err(internal)?;
+            }
+            ws.write_string(r, (awal - 2) as u16, &row.pengawas)
+                .map_err(internal)?;
+            ws.write_string(r, (awal - 1) as u16, &row.pendamping)
+                .map_err(internal)?;
             for (j, sel) in row
                 .sel_checklist
                 .iter()
                 .chain(row.sel_post.iter())
                 .enumerate()
             {
-                ws.write_string(r, (4 + j) as u16, sel).map_err(internal)?;
+                ws.write_string(r, (awal + j) as u16, sel)
+                    .map_err(internal)?;
             }
             for (j, p) in [row.persen_checklist, row.persen_post, row.persen_total]
                 .iter()
@@ -1112,9 +1185,14 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
 
         ws.set_column_width(0, 6).map_err(internal)?;
         ws.set_column_width(1, 48).map_err(internal)?;
-        ws.set_column_width(2, 24).map_err(internal)?;
-        ws.set_column_width(3, 24).map_err(internal)?;
-        for col in 4..(4 + n_check + n_post) {
+        if format == FormatSheetGabungan::SatuSheet {
+            ws.set_column_width(2, 36).map_err(internal)?;
+        }
+        ws.set_column_width((awal - 2) as u16, 24)
+            .map_err(internal)?;
+        ws.set_column_width((awal - 1) as u16, 24)
+            .map_err(internal)?;
+        for col in awal..(awal + n_check + n_post) {
             ws.set_column_width(col as u16, 22).map_err(internal)?;
         }
         for col in persen_col..(persen_col + 3) {
@@ -1129,7 +1207,7 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
         // cetak pada semua lembar. Struktur kolom data tidak diubah.
         tulis_catatan(ws, note_row + 1, last_col).map_err(internal)?;
 
-        ws.set_freeze_panes(2, 4).map_err(internal)?;
+        ws.set_freeze_panes(2, awal as u16).map_err(internal)?;
         if !rows.is_empty() {
             ws.autofilter(1, 0, (rows.len() + 1) as u32, last_col)
                 .map_err(internal)?;
@@ -1139,7 +1217,11 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
 }
 
 /// `GET /api/pekerjaan-checklist/export/gabungan/excel`: laporan gabungan checklist dan post
-/// pekerjaan, filter dan gate sama dengan ekspor checklist.
+/// pekerjaan, filter dan gate sama dengan ekspor checklist. Query
+/// `format_sheet=satu_sheet` menaruh seluruh pekerjaan dalam satu sheet
+/// dengan kolom Sub Kegiatan; `format_sheet=per_sub_kegiatan` (bawaan bila
+/// tidak dikirim) satu sheet per sub kegiatan seperti sebelumnya. Nilai
+/// lain ditolak 400.
 pub async fn export_gabungan_excel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1147,10 +1229,11 @@ pub async fn export_gabungan_excel(
 ) -> Result<Response, ApiError> {
     require_auth(&state, &headers).await?;
     require_full_access(&state, &headers).await?;
+    let format = FormatSheetGabungan::dari_query(&query)?;
     let table = tabel_gabungan(&state.pool, &query).await?;
     Ok(lampiran_excel(
         "checklist_pekerjaan_gabungan",
-        excel_bytes_gabungan(&table)?,
+        excel_bytes_gabungan(&table, format)?,
     ))
 }
 
@@ -1255,6 +1338,16 @@ mod tests {
                 },
             ],
         )
+    }
+
+    /// Isi satu bagian berkas xlsx (zip) sebagai teks, untuk memeriksa
+    /// nama sheet, shared strings, dan xml lembar hasil ekspor.
+    fn bagian_xlsx(bytes: &[u8], nama: &str) -> String {
+        use std::io::Read;
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec())).unwrap();
+        let mut isi = String::new();
+        ar.by_name(nama).unwrap().read_to_string(&mut isi).unwrap();
+        isi
     }
 
     #[test]
@@ -1438,7 +1531,8 @@ mod tests {
         assert!(t.headings().iter().any(|h| h == "Tanggal Update Terakhir"));
         assert!(t.groups().iter().any(|(g, _, _)| g == "Ringkasan"));
         assert!(t.groups().iter().any(|(g, _, _)| g == "Pembaruan Terakhir"));
-        let bytes = excel_bytes_gabungan(&t).expect("excel gabungan");
+        let bytes =
+            excel_bytes_gabungan(&t, FormatSheetGabungan::PerSubKegiatan).expect("excel gabungan");
         assert!(bytes.starts_with(b"PK\x03\x04"));
     }
 
@@ -1487,7 +1581,8 @@ mod tests {
 
     #[test]
     fn gabungan_excel_bytes_adalah_xlsx() {
-        let bytes = excel_bytes_gabungan(&contoh()).expect("excel gabungan");
+        let bytes = excel_bytes_gabungan(&contoh(), FormatSheetGabungan::PerSubKegiatan)
+            .expect("excel gabungan");
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.len() > 1000);
     }
@@ -1625,7 +1720,8 @@ mod tests {
     #[test]
     fn gabungan_excel_satu_sheet_per_sub_kegiatan() {
         use std::io::Read;
-        let bytes = excel_bytes_gabungan(&contoh()).expect("excel gabungan");
+        let bytes = excel_bytes_gabungan(&contoh(), FormatSheetGabungan::PerSubKegiatan)
+            .expect("excel gabungan");
         let mut ar = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
         let mut workbook = String::new();
         ar.by_name("xl/workbook.xml")
@@ -1665,7 +1761,200 @@ mod tests {
                 .unwrap();
             assert!(xml.contains("<oddFooter>"), "{lembar}");
             assert!(xml.contains("bukan kanal resmi"), "{lembar}");
+            // 13 kolom (A..M), satu baris data per sheet: autofilter di
+            // baris judul, freeze sesudah kolom Nama Pendamping.
+            assert!(xml.contains(r#"ref="A2:M3""#), "{lembar}: {xml}");
+            assert!(xml.contains(r#"xSplit="4""#), "{lembar}: {xml}");
         }
+        assert_eq!(workbook.matches("<sheet ").count(), 2, "{workbook}");
+    }
+
+    #[test]
+    fn format_sheet_dari_query_default_dan_validasi() {
+        let query = |nilai: Option<&str>| {
+            nilai
+                .map(|v| HashMap::from([("format_sheet".to_string(), v.to_string())]))
+                .unwrap_or_default()
+        };
+        // Tanpa parameter (atau kosong) tetap per sub kegiatan seperti
+        // sebelumnya; nilai eksplisit memilih formatnya.
+        assert_eq!(
+            FormatSheetGabungan::dari_query(&query(None)).unwrap(),
+            FormatSheetGabungan::PerSubKegiatan
+        );
+        assert_eq!(
+            FormatSheetGabungan::dari_query(&query(Some(""))).unwrap(),
+            FormatSheetGabungan::PerSubKegiatan
+        );
+        assert_eq!(
+            FormatSheetGabungan::dari_query(&query(Some("per_sub_kegiatan"))).unwrap(),
+            FormatSheetGabungan::PerSubKegiatan
+        );
+        assert_eq!(
+            FormatSheetGabungan::dari_query(&query(Some("satu_sheet"))).unwrap(),
+            FormatSheetGabungan::SatuSheet
+        );
+        let galat = FormatSheetGabungan::dari_query(&query(Some("semua"))).unwrap_err();
+        assert_eq!(galat.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn gabungan_headings_dan_groups_satu_sheet() {
+        let t = contoh();
+        assert_eq!(
+            t.headings_excel(FormatSheetGabungan::SatuSheet),
+            vec![
+                "No",
+                "Nama Paket",
+                "Sub Kegiatan",
+                "Nama Pengawas",
+                "Nama Pendamping",
+                "SPK",
+                "BAST",
+                "Serah Terima",
+                "Pemeliharaan",
+                "% Checklist",
+                "% Post",
+                "% Total",
+                "Tanggal Update Terakhir",
+                "Diubah Oleh"
+            ]
+        );
+        assert_eq!(
+            t.groups_excel(FormatSheetGabungan::SatuSheet),
+            vec![
+                (String::new(), 0, 5),
+                ("Checklist Pekerjaan".to_string(), 5, 2),
+                ("Post Pekerjaan".to_string(), 7, 2),
+                ("Ringkasan".to_string(), 9, 3),
+                ("Pembaruan Terakhir".to_string(), 12, 2),
+            ]
+        );
+        // Judul bawaan (per sub kegiatan dan PDF) tidak berubah.
+        assert!(!t.headings().iter().any(|h| h == "Sub Kegiatan"));
+        assert!(!t.pdf_headings().iter().any(|h| h == "Sub Kegiatan"));
+    }
+
+    #[test]
+    fn gabungan_excel_satu_sheet_semua_pekerjaan_kolom_sub_kegiatan() {
+        let t = susun_tabel_gabungan(
+            vec!["SPK".into()],
+            vec!["Serah Terima".into()],
+            vec![
+                mentah_kegiatan(
+                    "Paket B1",
+                    "Sub Kegiatan B",
+                    true,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![true],
+                ),
+                mentah_kegiatan(
+                    "Paket A1",
+                    "Sub Kegiatan A",
+                    true,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![false],
+                ),
+                mentah_kegiatan(
+                    "Paket tanpa kegiatan",
+                    "-",
+                    false,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![false],
+                ),
+                mentah_kegiatan(
+                    "Paket B2",
+                    "Sub Kegiatan B",
+                    true,
+                    false,
+                    "Air Minum",
+                    vec![false],
+                    vec![false],
+                ),
+            ],
+        );
+        let bytes = excel_bytes_gabungan(&t, FormatSheetGabungan::SatuSheet)
+            .expect("excel gabungan satu sheet");
+
+        // Satu sheet saja bernama Checklist Pekerjaan, bukan per sub kegiatan.
+        let workbook = bagian_xlsx(&bytes, "xl/workbook.xml");
+        assert_eq!(workbook.matches("<sheet ").count(), 1, "{workbook}");
+        assert!(
+            workbook.contains(r#"name="Checklist Pekerjaan""#),
+            "{workbook}"
+        );
+
+        // Kolom Sub Kegiatan ada dan terisi label kelompoknya, termasuk
+        // "Tanpa Sub Kegiatan" supaya bisa difilter. Urutan shared strings
+        // mengikuti urutan penulisan baris: kelompok sub kegiatan A, lalu
+        // B (B1 sebelum B2), Tanpa Sub Kegiatan terakhir.
+        let strings = bagian_xlsx(&bytes, "xl/sharedStrings.xml");
+        let posisi = |needle: &str| {
+            strings
+                .find(needle)
+                .unwrap_or_else(|| panic!("hilang: {needle}"))
+        };
+        assert!(strings.contains(">Sub Kegiatan<"), "{strings}");
+        assert!(posisi(">Paket A1<") < posisi(">Sub Kegiatan A<"));
+        assert!(posisi(">Sub Kegiatan A<") < posisi(">Pengawas Contoh<"));
+        assert!(posisi(">Paket A1<") < posisi(">Paket B1<"));
+        assert!(posisi(">Paket B1<") < posisi(">Paket B2<"));
+        assert!(posisi(">Paket B2<") < posisi(">Paket tanpa kegiatan<"));
+        assert!(posisi(">Paket tanpa kegiatan<") < posisi(">Tanpa Sub Kegiatan<"));
+        // Keterangan tanpa awalan nama sub kegiatan per sheet.
+        assert!(!strings.contains("Sub Kegiatan: Sub Kegiatan"), "{strings}");
+
+        let xml = bagian_xlsx(&bytes, "xl/worksheets/sheet1.xml");
+        // 12 kolom (A..L) dan 4 baris data: autofilter mencakup baris
+        // judul termasuk kolom Sub Kegiatan, freeze sesudah Nama
+        // Pendamping, header kelompok bergeser satu kolom.
+        assert!(xml.contains(r#"ref="A2:L6""#), "{xml}");
+        assert!(xml.contains(r#"xSplit="5""#), "{xml}");
+        assert!(xml.contains(r#"ySplit="2""#), "{xml}");
+        assert!(xml.contains(r#"ref="H1:J1""#), "Ringkasan: {xml}");
+        assert!(xml.contains(r#"ref="K1:L1""#), "Pembaruan: {xml}");
+        // Nomor urut global 1..4, tidak mulai lagi per sub kegiatan.
+        for (sel, nilai) in [("A3", "1"), ("A4", "2"), ("A5", "3"), ("A6", "4")] {
+            let awal = xml.find(&format!(r#"r="{sel}""#)).expect(sel);
+            assert!(
+                xml[awal..].starts_with(&format!(r#"r="{sel}""#))
+                    && xml[awal..awal + 80].contains(&format!("<v>{nilai}</v>")),
+                "{sel}: {}",
+                &xml[awal..awal + 80]
+            );
+        }
+        // Persen tetap angka asli: % Total Paket A1 di J3 bernilai 0.5.
+        let awal = xml.find(r#"r="J3""#).expect("J3");
+        assert!(
+            xml[awal..awal + 80].contains("<v>0.5</v>"),
+            "{}",
+            &xml[awal..awal + 80]
+        );
+        // Footer disclaimer tetap ada.
+        assert!(xml.contains("<oddFooter>"), "{xml}");
+        assert!(xml.contains("bukan kanal resmi"), "{xml}");
+
+        // Tanpa baris sama sekali tetap satu sheet Checklist Pekerjaan,
+        // kolom Sub Kegiatan tetap ada.
+        let kosong = susun_tabel_gabungan(vec!["SPK".into()], vec![], vec![]);
+        let bytes = excel_bytes_gabungan(&kosong, FormatSheetGabungan::SatuSheet)
+            .expect("excel gabungan satu sheet kosong");
+        let workbook = bagian_xlsx(&bytes, "xl/workbook.xml");
+        assert_eq!(workbook.matches("<sheet ").count(), 1, "{workbook}");
+        assert!(
+            workbook.contains(r#"name="Checklist Pekerjaan""#),
+            "{workbook}"
+        );
+        assert!(
+            bagian_xlsx(&bytes, "xl/sharedStrings.xml").contains(">Sub Kegiatan<"),
+            "kolom Sub Kegiatan harus ada walau kosong"
+        );
     }
 
     /// Tulis contoh berkas gabungan ke /tmp untuk pemeriksaan manual: `cargo test -- --ignored contoh_file_gabungan`.
@@ -1736,7 +2025,7 @@ mod tests {
         );
         std::fs::write(
             "/tmp/checklist-gabungan-contoh.xlsx",
-            excel_bytes_gabungan(&t).expect("excel contoh"),
+            excel_bytes_gabungan(&t, FormatSheetGabungan::PerSubKegiatan).expect("excel contoh"),
         )
         .expect("tulis xlsx contoh");
         let seksi: Vec<(String, ChecklistTable)> = t
