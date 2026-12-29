@@ -1825,6 +1825,11 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/pekerjaan-checklist/gabungan",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/pekerjaan-checklist/toggle",
         methods: &["POST"],
         name: None,
