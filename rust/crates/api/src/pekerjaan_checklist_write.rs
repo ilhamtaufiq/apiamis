@@ -578,6 +578,10 @@ fn item_uji_kualitas(nama: &str) -> bool {
 pub(crate) struct BarisGabunganMentah {
     pub nama_paket: String,
     pub kegiatan: String,
+    /// Nama pengawas (`tbl_pekerjaan.pengawas_id` ke `pengawas.nama`); "-" bila kosong.
+    pub pengawas: String,
+    /// Nama pendamping (`tbl_pekerjaan.pendamping_id` ke tabel `pengawas` yang sama).
+    pub pendamping: String,
     pub berkontrak: bool,
     /// Paket batal: `tbl_pekerjaan.status = 'canceled'` (status NULL dihitung aktif,
     /// sama dengan filter `active` pada daftar pekerjaan).
@@ -593,7 +597,10 @@ pub(crate) struct BarisGabunganMentah {
 /// Satu baris laporan gabungan: sel kedua konteks dan persen ringkasannya (pecahan 0..=1).
 pub(crate) struct BarisGabungan {
     pub nama_paket: String,
+    /// Label sub kegiatan kelompok baris ini ("Tanpa Sub Kegiatan" bila kosong).
     pub kegiatan: String,
+    pub pengawas: String,
+    pub pendamping: String,
     pub berkontrak: bool,
     pub batal: bool,
     /// Sub bidang Sanitasi: item uji kualitas air tidak diperlukan, jadi
@@ -620,8 +627,14 @@ pub(crate) struct TabelGabungan {
 
 impl TabelGabungan {
     pub(crate) fn headings(&self) -> Vec<String> {
-        let mut headings: Vec<String> =
-            vec!["No".into(), "Nama Paket".into(), "Sub Kegiatan".into()];
+        // Tanpa kolom Sub Kegiatan: sub kegiatan menjadi nama sheet Excel
+        // dan judul seksi PDF.
+        let mut headings: Vec<String> = vec![
+            "No".into(),
+            "Nama Paket".into(),
+            "Nama Pengawas".into(),
+            "Nama Pendamping".into(),
+        ];
         headings.extend(self.item_checklist.iter().cloned());
         headings.extend(self.item_post.iter().cloned());
         headings.push("% Checklist".into());
@@ -637,11 +650,11 @@ impl TabelGabungan {
         let n_check = self.item_checklist.len();
         let n_post = self.item_post.len();
         vec![
-            (String::new(), 0, 3),
-            ("Checklist Pekerjaan".into(), 3, n_check),
-            ("Post Pekerjaan".into(), 3 + n_check, n_post),
-            ("Ringkasan".into(), 3 + n_check + n_post, 3),
-            ("Pembaruan Terakhir".into(), 6 + n_check + n_post, 2),
+            (String::new(), 0, 4),
+            ("Checklist Pekerjaan".into(), 4, n_check),
+            ("Post Pekerjaan".into(), 4 + n_check, n_post),
+            ("Ringkasan".into(), 4 + n_check + n_post, 3),
+            ("Pembaruan Terakhir".into(), 7 + n_check + n_post, 2),
         ]
         .into_iter()
         .filter(|(_, _, span)| *span > 0)
@@ -651,8 +664,12 @@ impl TabelGabungan {
     /// Judul kolom PDF: tanpa Ringkasan dan Pembaruan Terakhir, ditutup kolom
     /// Keterangan Lengkap. Judul Excel (`headings`) tidak berubah.
     pub(crate) fn pdf_headings(&self) -> Vec<String> {
-        let mut headings: Vec<String> =
-            vec!["No".into(), "Nama Paket".into(), "Sub Kegiatan".into()];
+        let mut headings: Vec<String> = vec![
+            "No".into(),
+            "Nama Paket".into(),
+            "Nama Pengawas".into(),
+            "Nama Pendamping".into(),
+        ];
         headings.extend(self.item_checklist.iter().cloned());
         headings.extend(self.item_post.iter().cloned());
         headings.push("Keterangan Lengkap".into());
@@ -664,52 +681,93 @@ impl TabelGabungan {
         let n_check = self.item_checklist.len();
         let n_post = self.item_post.len();
         vec![
-            (String::new(), 0, 3),
-            ("Checklist Pekerjaan".into(), 3, n_check),
-            ("Post Pekerjaan".into(), 3 + n_check, n_post),
-            (String::new(), 3 + n_check + n_post, 1),
+            (String::new(), 0, 4),
+            ("Checklist Pekerjaan".into(), 4, n_check),
+            ("Post Pekerjaan".into(), 4 + n_check, n_post),
+            (String::new(), 4 + n_check + n_post, 1),
         ]
         .into_iter()
         .filter(|(_, _, span)| *span > 0)
         .collect()
     }
 
-    /// Baris teks untuk PDF: hanya paket berkontrak yang tidak batal, ditutup
-    /// Keterangan Lengkap Ya/Tidak. Penomoran mengikuti baris yang tampil.
-    /// Excel memakai `rows` apa adanya, jadi baris batal dan belum berkontrak
-    /// tetap tampil di Excel seperti sebelumnya.
-    pub(crate) fn pdf_rows(&self) -> Vec<Vec<String>> {
+    /// Baris-baris laporan dikelompokkan per sub kegiatan, mengikuti urutan
+    /// baris yang sudah terurut sub kegiatan lalu id paket.
+    pub(crate) fn kelompok_sub_kegiatan(&self) -> Vec<(String, Vec<&BarisGabungan>)> {
+        let mut hasil: Vec<(String, Vec<&BarisGabungan>)> = Vec::new();
+        for row in &self.rows {
+            match hasil.last_mut() {
+                Some((label, rows)) if *label == row.kegiatan => rows.push(row),
+                _ => hasil.push((row.kegiatan.clone(), vec![row])),
+            }
+        }
+        hasil
+    }
+
+    /// Seksi teks untuk PDF: satu seksi per sub kegiatan, hanya paket
+    /// berkontrak yang tidak batal, ditutup Keterangan Lengkap Ya/Tidak.
+    /// Penomoran mulai lagi dari 1 di tiap seksi, dan sub kegiatan yang
+    /// sesudah penyaringan tidak punya baris tidak ditampilkan. Excel
+    /// memakai `kelompok_sub_kegiatan` apa adanya, jadi baris batal dan
+    /// belum berkontrak tetap tampil di Excel seperti sebelumnya.
+    pub(crate) fn pdf_seksi(&self) -> Vec<(String, Vec<Vec<String>>)> {
+        self.kelompok_sub_kegiatan()
+            .into_iter()
+            .filter_map(|(label, rows)| {
+                let tampil: Vec<Vec<String>> = rows
+                    .into_iter()
+                    .filter(|r| r.berkontrak && !r.batal)
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let mut row = vec![
+                            (i + 1).to_string(),
+                            r.nama_paket.clone(),
+                            r.pengawas.clone(),
+                            r.pendamping.clone(),
+                        ];
+                        // Khusus PDF: sel uji kualitas air paket sanitasi
+                        // ditandai tidak perlu. Sel Excel utuh.
+                        let sel = |items: &[String], cells: &[String]| {
+                            items
+                                .iter()
+                                .zip(cells)
+                                .map(|(nama, teks)| {
+                                    if r.sanitasi && item_uji_kualitas(nama) {
+                                        "Tidak perlu".to_string()
+                                    } else {
+                                        teks.clone()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        row.extend(sel(&self.item_checklist, &r.sel_checklist));
+                        row.extend(sel(&self.item_post, &r.sel_post));
+                        row.push(if r.lengkap { "Ya" } else { "Tidak" }.into());
+                        row
+                    })
+                    .collect();
+                (!tampil.is_empty()).then_some((label, tampil))
+            })
+            .collect()
+    }
+
+    /// Semua baris teks PDF berurutan seksi, untuk total baris di meta.
+    pub(crate) fn pdf_total_baris(&self) -> usize {
         self.rows
             .iter()
             .filter(|r| r.berkontrak && !r.batal)
-            .enumerate()
-            .map(|(i, r)| {
-                let mut row = vec![
-                    (i + 1).to_string(),
-                    r.nama_paket.clone(),
-                    r.kegiatan.clone(),
-                ];
-                // Khusus PDF: sel uji kualitas air paket sanitasi ditandai
-                // tidak perlu. Sel Excel (`sel_checklist`/`sel_post`) utuh.
-                let sel = |items: &[String], cells: &[String]| {
-                    items
-                        .iter()
-                        .zip(cells)
-                        .map(|(nama, teks)| {
-                            if r.sanitasi && item_uji_kualitas(nama) {
-                                "Tidak perlu".to_string()
-                            } else {
-                                teks.clone()
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                };
-                row.extend(sel(&self.item_checklist, &r.sel_checklist));
-                row.extend(sel(&self.item_post, &r.sel_post));
-                row.push(if r.lengkap { "Ya" } else { "Tidak" }.into());
-                row
-            })
-            .collect()
+            .count()
+    }
+}
+
+/// Label kelompok sub kegiatan. Nama kosong atau "-" (bawaan baris tanpa
+/// kegiatan) dikelompokkan sebagai "Tanpa Sub Kegiatan", sama di Excel dan PDF.
+pub(crate) fn label_sub_kegiatan(kegiatan: &str) -> String {
+    let bersih = kegiatan.trim();
+    if bersih.is_empty() || bersih == "-" {
+        "Tanpa Sub Kegiatan".into()
+    } else {
+        bersih.to_string()
     }
 }
 
@@ -724,7 +782,7 @@ pub(crate) fn susun_tabel_gabungan(
     item_post: Vec<String>,
     mentah: Vec<BarisGabunganMentah>,
 ) -> TabelGabungan {
-    let rows = mentah
+    let mut rows: Vec<BarisGabungan> = mentah
         .into_iter()
         .map(|m| {
             let check_tercentang = m.checklist.iter().filter(|s| s.tercentang).count();
@@ -770,7 +828,9 @@ pub(crate) fn susun_tabel_gabungan(
             };
             BarisGabungan {
                 nama_paket: m.nama_paket,
-                kegiatan: m.kegiatan,
+                kegiatan: label_sub_kegiatan(&m.kegiatan),
+                pengawas: m.pengawas,
+                pendamping: m.pendamping,
                 berkontrak: m.berkontrak,
                 batal: m.batal,
                 sanitasi,
@@ -785,6 +845,17 @@ pub(crate) fn susun_tabel_gabungan(
             }
         })
         .collect();
+    // Urut sub kegiatan lalu paket: sort stabil mempertahankan urutan id
+    // paket di dalam sub kegiatan yang sama. "Tanpa Sub Kegiatan" di akhir.
+    rows.sort_by(|a, b| {
+        let kunci = |r: &BarisGabungan| {
+            (
+                r.kegiatan == "Tanpa Sub Kegiatan",
+                r.kegiatan.to_lowercase(),
+            )
+        };
+        kunci(a).cmp(&kunci(b))
+    });
     TabelGabungan {
         item_checklist,
         item_post,
@@ -808,8 +879,11 @@ pub(crate) async fn tabel_gabungan(
     let filter = PekerjaanFilter::from_query(query);
     let mut qb = QueryBuilder::<MySql>::new(
         "SELECT p.id, p.nama_paket, p.status, k.nama_sub_kegiatan, k.sub_bidang, \
+         pg.nama AS nama_pengawas, pd.nama AS nama_pendamping, \
          EXISTS (SELECT 1 FROM kontrak_pekerjaan kp WHERE kp.pekerjaan_id = p.id) AS berkontrak \
-         FROM tbl_pekerjaan p LEFT JOIN tbl_kegiatan k ON k.id = p.kegiatan_id WHERE 1=1",
+         FROM tbl_pekerjaan p LEFT JOIN tbl_kegiatan k ON k.id = p.kegiatan_id \
+         LEFT JOIN pengawas pg ON pg.id = p.pengawas_id \
+         LEFT JOIN pengawas pd ON pd.id = p.pendamping_id WHERE 1=1",
     );
     if let Some(t) = &filter.tahun {
         qb.push(" AND k.tahun_anggaran = ").push_bind(t.clone());
@@ -850,6 +924,16 @@ pub(crate) async fn tabel_gabungan(
                 .try_get::<Option<String>, _>("nama_sub_kegiatan")
                 .map_err(internal)?
                 .unwrap_or_else(|| "-".into()),
+            pengawas: r
+                .try_get::<Option<String>, _>("nama_pengawas")
+                .map_err(internal)?
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| "-".into()),
+            pendamping: r
+                .try_get::<Option<String>, _>("nama_pendamping")
+                .map_err(internal)?
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| "-".into()),
             berkontrak: r.try_get::<bool, _>("berkontrak").map_err(internal)?,
             // Paket batal: status 'canceled'; NULL dihitung aktif.
             batal: r
@@ -874,8 +958,50 @@ pub(crate) async fn tabel_gabungan(
     ))
 }
 
-/// Berkas Excel laporan gabungan: satu sheet, header kelompok dua baris (merge cell),
-/// persen sebagai angka asli berformat persen, freeze pane, dan filter pada baris judul item.
+/// Nama sheet Excel dari nama sub kegiatan: karakter terlarang
+/// (\ / ? * [ ] :) diganti spasi, dipotong 31 karakter, dan nama yang
+/// setelah dipotong bentrok diberi pembeda " (2)", " (3)", dan seterusnya.
+/// Perbandingan bentrok tidak peka huruf besar/kecil, seperti Excel.
+pub(crate) fn nama_sheet(label: &str, terpakai: &mut std::collections::HashSet<String>) -> String {
+    let bersih: String = label
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':') || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let bersih = bersih.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bersih = bersih.trim_matches('\'').trim().to_string();
+    let dasar = if bersih.is_empty() || bersih.eq_ignore_ascii_case("history") {
+        "Sub Kegiatan".to_string()
+    } else {
+        bersih
+    };
+    let potong = |teks: &str, maks: usize| -> String {
+        teks.chars()
+            .take(maks)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    };
+    let mut kandidat = potong(&dasar, 31);
+    let mut nomor = 2;
+    while !terpakai.insert(kandidat.to_lowercase()) {
+        let akhiran = format!(" ({nomor})");
+        kandidat = format!("{}{akhiran}", potong(&dasar, 31 - akhiran.len()));
+        nomor += 1;
+    }
+    kandidat
+}
+
+/// Berkas Excel laporan gabungan: satu sheet per sub kegiatan, header
+/// kelompok dua baris (merge cell), persen sebagai angka asli berformat
+/// persen, freeze pane, filter pada baris judul item, keterangan dan
+/// disclaimer di tiap sheet. Tanpa baris sama sekali, satu sheet kosong
+/// "Checklist Pekerjaan" seperti sebelumnya.
 pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, ApiError> {
     let headings = table.headings();
     let last_col = (headings.len() - 1) as u16;
@@ -887,100 +1013,127 @@ pub(crate) fn excel_bytes_gabungan(table: &TabelGabungan) -> Result<Vec<u8>, Api
     let persen_format = Format::new().set_num_format("0.0%");
     let tengah = Format::new().set_align(FormatAlign::Center);
 
-    let mut wb = Workbook::new();
-    let ws = wb.add_worksheet();
-    ws.set_name("Checklist Pekerjaan").map_err(internal)?;
-
-    // Baris 0: header kelompok; baris 1: judul tiap kolom.
-    for (label, start, span) in table.groups() {
-        if label.is_empty() {
-            continue;
-        }
-        let first = start as u16;
-        let last = (start + span - 1) as u16;
-        if span > 1 {
-            ws.merge_range(0, first, 0, last, &label, &header_format)
-                .map_err(internal)?;
-        } else {
-            ws.write_string_with_format(0, first, &label, &header_format)
-                .map_err(internal)?;
-        }
-    }
-    for (col, h) in headings.iter().enumerate() {
-        ws.write_string_with_format(1, col as u16, h.as_str(), &header_format)
-            .map_err(internal)?;
-    }
+    let kelompok = table.kelompok_sub_kegiatan();
+    // (label sub kegiatan untuk keterangan, baris-barisnya)
+    let lembar: Vec<(Option<String>, Vec<&BarisGabungan>)> = if kelompok.is_empty() {
+        vec![(None, Vec::new())]
+    } else {
+        kelompok
+            .into_iter()
+            .map(|(label, rows)| (Some(label), rows))
+            .collect()
+    };
 
     let n_check = table.item_checklist.len();
     let n_post = table.item_post.len();
-    let persen_col = 3 + n_check + n_post;
-    for (i, row) in table.rows.iter().enumerate() {
-        let r = (i + 2) as u32;
-        ws.write_number(r, 0, (i + 1) as f64).map_err(internal)?;
-        ws.write_string(r, 1, &row.nama_paket).map_err(internal)?;
-        ws.write_string(r, 2, &row.kegiatan).map_err(internal)?;
-        for (j, sel) in row
-            .sel_checklist
-            .iter()
-            .chain(row.sel_post.iter())
-            .enumerate()
-        {
-            ws.write_string(r, (3 + j) as u16, sel).map_err(internal)?;
+    let persen_col = 4 + n_check + n_post;
+
+    let mut wb = Workbook::new();
+    let mut nama_terpakai = std::collections::HashSet::new();
+    for (label, rows) in &lembar {
+        let ws = wb.add_worksheet();
+        let nama = match label {
+            Some(label) => nama_sheet(label, &mut nama_terpakai),
+            None => "Checklist Pekerjaan".to_string(),
+        };
+        ws.set_name(&nama).map_err(internal)?;
+
+        // Baris 0: header kelompok; baris 1: judul tiap kolom.
+        for (grup, start, span) in table.groups() {
+            if grup.is_empty() {
+                continue;
+            }
+            let first = start as u16;
+            let last = (start + span - 1) as u16;
+            if span > 1 {
+                ws.merge_range(0, first, 0, last, &grup, &header_format)
+                    .map_err(internal)?;
+            } else {
+                ws.write_string_with_format(0, first, &grup, &header_format)
+                    .map_err(internal)?;
+            }
         }
-        for (j, p) in [row.persen_checklist, row.persen_post, row.persen_total]
-            .iter()
-            .enumerate()
-        {
-            let col = (persen_col + j) as u16;
-            match p {
-                Some(p) => ws
-                    .write_number_with_format(r, col, *p, &persen_format)
-                    .map_err(internal)?,
-                None => ws
-                    .write_string_with_format(r, col, "-", &tengah)
-                    .map_err(internal)?,
-            };
+        for (col, h) in headings.iter().enumerate() {
+            ws.write_string_with_format(1, col as u16, h.as_str(), &header_format)
+                .map_err(internal)?;
         }
-        ws.write_string(r, (persen_col + 3) as u16, &row.tanggal_update)
-            .map_err(internal)?;
-        ws.write_string(r, (persen_col + 4) as u16, &row.diubah_oleh)
-            .map_err(internal)?;
-    }
 
-    // Keterangan di bawah tabel.
-    let note_row = (table.rows.len() + 3) as u32;
-    ws.merge_range(
-        note_row,
-        0,
-        note_row,
-        last_col,
-        KETERANGAN_GABUNGAN,
-        &Format::new().set_text_wrap(),
-    )
-    .map_err(internal)?;
+        for (i, row) in rows.iter().enumerate() {
+            let r = (i + 2) as u32;
+            ws.write_number(r, 0, (i + 1) as f64).map_err(internal)?;
+            ws.write_string(r, 1, &row.nama_paket).map_err(internal)?;
+            ws.write_string(r, 2, &row.pengawas).map_err(internal)?;
+            ws.write_string(r, 3, &row.pendamping).map_err(internal)?;
+            for (j, sel) in row
+                .sel_checklist
+                .iter()
+                .chain(row.sel_post.iter())
+                .enumerate()
+            {
+                ws.write_string(r, (4 + j) as u16, sel).map_err(internal)?;
+            }
+            for (j, p) in [row.persen_checklist, row.persen_post, row.persen_total]
+                .iter()
+                .enumerate()
+            {
+                let col = (persen_col + j) as u16;
+                match p {
+                    Some(p) => ws
+                        .write_number_with_format(r, col, *p, &persen_format)
+                        .map_err(internal)?,
+                    None => ws
+                        .write_string_with_format(r, col, "-", &tengah)
+                        .map_err(internal)?,
+                };
+            }
+            ws.write_string(r, (persen_col + 3) as u16, &row.tanggal_update)
+                .map_err(internal)?;
+            ws.write_string(r, (persen_col + 4) as u16, &row.diubah_oleh)
+                .map_err(internal)?;
+        }
 
-    ws.set_column_width(0, 6).map_err(internal)?;
-    ws.set_column_width(1, 48).map_err(internal)?;
-    ws.set_column_width(2, 32).map_err(internal)?;
-    for col in 3..(3 + n_check + n_post) {
-        ws.set_column_width(col as u16, 22).map_err(internal)?;
-    }
-    for col in persen_col..(persen_col + 3) {
-        ws.set_column_width(col as u16, 13).map_err(internal)?;
-    }
-    ws.set_column_width((persen_col + 3) as u16, 22)
+        // Keterangan di bawah tabel; nama sub kegiatan utuh ikut ditulis
+        // karena nama sheet bisa terpotong 31 karakter.
+        let keterangan = match label {
+            Some(label) => format!("Sub Kegiatan: {label}. {KETERANGAN_GABUNGAN}"),
+            None => KETERANGAN_GABUNGAN.to_string(),
+        };
+        let note_row = (rows.len() + 3) as u32;
+        ws.merge_range(
+            note_row,
+            0,
+            note_row,
+            last_col,
+            &keterangan,
+            &Format::new().set_text_wrap(),
+        )
         .map_err(internal)?;
-    ws.set_column_width((persen_col + 4) as u16, 20)
-        .map_err(internal)?;
+        ws.set_row_height(note_row, 30).map_err(internal)?;
 
-    // Catatan disclaimer di bawah keterangan gabungan, lalu footer cetak
-    // pada lembar. Struktur kolom data tidak diubah.
-    tulis_catatan(ws, note_row + 1, last_col).map_err(internal)?;
-
-    ws.set_freeze_panes(2, 3).map_err(internal)?;
-    if !table.rows.is_empty() {
-        ws.autofilter(1, 0, (table.rows.len() + 1) as u32, last_col)
+        ws.set_column_width(0, 6).map_err(internal)?;
+        ws.set_column_width(1, 48).map_err(internal)?;
+        ws.set_column_width(2, 24).map_err(internal)?;
+        ws.set_column_width(3, 24).map_err(internal)?;
+        for col in 4..(4 + n_check + n_post) {
+            ws.set_column_width(col as u16, 22).map_err(internal)?;
+        }
+        for col in persen_col..(persen_col + 3) {
+            ws.set_column_width(col as u16, 13).map_err(internal)?;
+        }
+        ws.set_column_width((persen_col + 3) as u16, 22)
             .map_err(internal)?;
+        ws.set_column_width((persen_col + 4) as u16, 20)
+            .map_err(internal)?;
+
+        // Catatan disclaimer di bawah keterangan gabungan, lalu footer
+        // cetak pada semua lembar. Struktur kolom data tidak diubah.
+        tulis_catatan(ws, note_row + 1, last_col).map_err(internal)?;
+
+        ws.set_freeze_panes(2, 4).map_err(internal)?;
+        if !rows.is_empty() {
+            ws.autofilter(1, 0, (rows.len() + 1) as u32, last_col)
+                .map_err(internal)?;
+        }
     }
     dengan_footer_cetak(wb.save_to_buffer().map_err(internal)?).map_err(internal)
 }
@@ -1026,8 +1179,9 @@ mod tests {
         mentah_sub_bidang(nama_paket, berkontrak, batal, "Air Minum", checklist, post)
     }
 
-    fn mentah_sub_bidang(
+    fn mentah_kegiatan(
         nama_paket: &str,
+        kegiatan: &str,
         berkontrak: bool,
         batal: bool,
         sub_bidang: &str,
@@ -1036,7 +1190,9 @@ mod tests {
     ) -> BarisGabunganMentah {
         BarisGabunganMentah {
             nama_paket: nama_paket.into(),
-            kegiatan: "Kegiatan A".into(),
+            kegiatan: kegiatan.into(),
+            pengawas: "Pengawas Contoh".into(),
+            pendamping: "Pendamping Contoh".into(),
             berkontrak,
             batal,
             sub_bidang: Some(sub_bidang.into()),
@@ -1047,6 +1203,25 @@ mod tests {
         }
     }
 
+    fn mentah_sub_bidang(
+        nama_paket: &str,
+        berkontrak: bool,
+        batal: bool,
+        sub_bidang: &str,
+        checklist: Vec<bool>,
+        post: Vec<bool>,
+    ) -> BarisGabunganMentah {
+        mentah_kegiatan(
+            nama_paket,
+            "Kegiatan A",
+            berkontrak,
+            batal,
+            sub_bidang,
+            checklist,
+            post,
+        )
+    }
+
     fn contoh() -> TabelGabungan {
         susun_tabel_gabungan(
             vec!["SPK".into(), "BAST".into()],
@@ -1055,6 +1230,8 @@ mod tests {
                 BarisGabunganMentah {
                     nama_paket: "Paket berkontrak".into(),
                     kegiatan: "Kegiatan A".into(),
+                    pengawas: "Sari Pengawas".into(),
+                    pendamping: "-".into(),
                     berkontrak: true,
                     batal: false,
                     sub_bidang: Some("Air Minum".into()),
@@ -1065,7 +1242,9 @@ mod tests {
                 },
                 BarisGabunganMentah {
                     nama_paket: "Paket belum berkontrak".into(),
-                    kegiatan: "Kegiatan A".into(),
+                    kegiatan: "Kegiatan B".into(),
+                    pengawas: "-".into(),
+                    pendamping: "Dedi Pendamping".into(),
                     berkontrak: false,
                     batal: false,
                     sub_bidang: Some("Air Minum".into()),
@@ -1102,6 +1281,8 @@ mod tests {
             vec![BarisGabunganMentah {
                 nama_paket: "Paket".into(),
                 kegiatan: "-".into(),
+                pengawas: "-".into(),
+                pendamping: "-".into(),
                 berkontrak: true,
                 batal: false,
                 sub_bidang: Some("Air Minum".into()),
@@ -1119,7 +1300,8 @@ mod tests {
             vec![
                 "No",
                 "Nama Paket",
-                "Sub Kegiatan",
+                "Nama Pengawas",
+                "Nama Pendamping",
                 "% Checklist",
                 "% Post",
                 "% Total",
@@ -1137,7 +1319,8 @@ mod tests {
             vec![
                 "No",
                 "Nama Paket",
-                "Sub Kegiatan",
+                "Nama Pengawas",
+                "Nama Pendamping",
                 "SPK",
                 "BAST",
                 "Serah Terima",
@@ -1152,11 +1335,11 @@ mod tests {
         assert_eq!(
             t.groups(),
             vec![
-                (String::new(), 0, 3),
-                ("Checklist Pekerjaan".to_string(), 3, 2),
-                ("Post Pekerjaan".to_string(), 5, 2),
-                ("Ringkasan".to_string(), 7, 3),
-                ("Pembaruan Terakhir".to_string(), 10, 2),
+                (String::new(), 0, 4),
+                ("Checklist Pekerjaan".to_string(), 4, 2),
+                ("Post Pekerjaan".to_string(), 6, 2),
+                ("Ringkasan".to_string(), 8, 3),
+                ("Pembaruan Terakhir".to_string(), 11, 2),
             ]
         );
     }
@@ -1207,7 +1390,8 @@ mod tests {
             vec![
                 "No",
                 "Nama Paket",
-                "Sub Kegiatan",
+                "Nama Pengawas",
+                "Nama Pendamping",
                 "SPK",
                 "BAST",
                 "Serah Terima",
@@ -1218,23 +1402,29 @@ mod tests {
         assert_eq!(
             t.pdf_groups(),
             vec![
-                (String::new(), 0, 3),
-                ("Checklist Pekerjaan".to_string(), 3, 2),
-                ("Post Pekerjaan".to_string(), 5, 2),
-                (String::new(), 7, 1),
+                (String::new(), 0, 4),
+                ("Checklist Pekerjaan".to_string(), 4, 2),
+                ("Post Pekerjaan".to_string(), 6, 2),
+                (String::new(), 8, 1),
             ]
         );
 
-        let pdf = t.pdf_rows();
+        let seksi = t.pdf_seksi();
+        assert_eq!(seksi.len(), 1);
+        assert_eq!(seksi[0].0, "Kegiatan A");
+        let pdf = &seksi[0].1;
         assert_eq!(pdf.len(), 2, "batal dan belum berkontrak harus keluar");
         assert_eq!(pdf[0][0], "1");
         assert_eq!(pdf[0][1], "Paket lengkap");
-        assert_eq!(pdf[0][7], "Ya");
+        assert_eq!(pdf[0][2], "Pengawas Contoh");
+        assert_eq!(pdf[0][3], "Pendamping Contoh");
+        assert_eq!(pdf[0][8], "Ya");
         assert_eq!(pdf[1][0], "2");
         assert_eq!(pdf[1][1], "Paket belum lengkap");
-        assert_eq!(pdf[1][7], "Tidak");
+        assert_eq!(pdf[1][8], "Tidak");
+        assert_eq!(t.pdf_total_baris(), 2);
         assert!(
-            pdf.iter().all(|r| r.len() == 8),
+            pdf.iter().all(|r| r.len() == 9),
             "tidak ada kolom persen atau pembaruan terakhir di PDF"
         );
 
@@ -1279,14 +1469,16 @@ mod tests {
             ],
         );
 
-        let pdf = t.pdf_rows();
+        let seksi = t.pdf_seksi();
+        assert_eq!(seksi.len(), 1);
+        let pdf = &seksi[0].1;
         assert_eq!(pdf.len(), 2);
         // Sel uji kualitas sanitasi ditandai tidak perlu, Lengkap Ya.
-        assert_eq!(pdf[0][5], "Tidak perlu");
-        assert_eq!(pdf[0][6], "Ya");
+        assert_eq!(pdf[0][6], "Tidak perlu");
+        assert_eq!(pdf[0][7], "Ya");
         // Air minum apa adanya, Lengkap Tidak.
-        assert_eq!(pdf[1][5], "Tidak");
         assert_eq!(pdf[1][6], "Tidak");
+        assert_eq!(pdf[1][7], "Tidak");
 
         // Excel tidak berubah: sel uji kualitas sanitasi tetap "Tidak".
         assert_eq!(t.rows[0].sel_post[1], "Tidak");
@@ -1298,6 +1490,182 @@ mod tests {
         let bytes = excel_bytes_gabungan(&contoh()).expect("excel gabungan");
         assert!(bytes.starts_with(b"PK\x03\x04"));
         assert!(bytes.len() > 1000);
+    }
+
+    #[test]
+    fn gabungan_terpisah_per_sub_kegiatan_urut_dan_nomor_mulai_lagi() {
+        let t = susun_tabel_gabungan(
+            vec!["SPK".into()],
+            vec!["Serah Terima".into()],
+            vec![
+                // Urutan masukan = urutan id paket, sub kegiatan berselang.
+                mentah_kegiatan(
+                    "Paket B1",
+                    "Sub Kegiatan B",
+                    true,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![true],
+                ),
+                mentah_kegiatan(
+                    "Paket A1",
+                    "Sub Kegiatan A",
+                    true,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![true],
+                ),
+                mentah_kegiatan(
+                    "Paket B2",
+                    "Sub Kegiatan B",
+                    true,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![false],
+                ),
+                mentah_kegiatan(
+                    "Paket tanpa kegiatan",
+                    "-",
+                    false,
+                    false,
+                    "Air Minum",
+                    vec![true],
+                    vec![false],
+                ),
+                // Sub kegiatan C hanya berisi paket batal: seksi PDF-nya hilang,
+                // kelompok Excel-nya tetap ada.
+                mentah_kegiatan(
+                    "Paket C batal",
+                    "Sub Kegiatan C",
+                    true,
+                    true,
+                    "Air Minum",
+                    vec![true],
+                    vec![true],
+                ),
+            ],
+        );
+
+        // Urut sub kegiatan, "Tanpa Sub Kegiatan" terakhir, urutan id di
+        // dalam sub kegiatan dipertahankan (B1 sebelum B2).
+        let nama: Vec<&str> = t.rows.iter().map(|r| r.nama_paket.as_str()).collect();
+        assert_eq!(
+            nama,
+            vec![
+                "Paket A1",
+                "Paket B1",
+                "Paket B2",
+                "Paket C batal",
+                "Paket tanpa kegiatan"
+            ]
+        );
+        let kelompok = t.kelompok_sub_kegiatan();
+        let label: Vec<&str> = kelompok.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(
+            label,
+            vec![
+                "Sub Kegiatan A",
+                "Sub Kegiatan B",
+                "Sub Kegiatan C",
+                "Tanpa Sub Kegiatan"
+            ]
+        );
+
+        // PDF: seksi C (batal saja) dan Tanpa Sub Kegiatan (belum
+        // berkontrak) tidak tampil; nomor mulai lagi dari 1 tiap seksi.
+        let seksi = t.pdf_seksi();
+        let label_pdf: Vec<&str> = seksi.iter().map(|(l, _)| l.as_str()).collect();
+        assert_eq!(label_pdf, vec!["Sub Kegiatan A", "Sub Kegiatan B"]);
+        assert_eq!(seksi[0].1[0][0], "1");
+        assert_eq!(seksi[1].1[0][0], "1");
+        assert_eq!(seksi[1].1[1][0], "2");
+        assert_eq!(seksi[1].1[1][1], "Paket B2");
+        assert_eq!(t.pdf_total_baris(), 3);
+    }
+
+    #[test]
+    fn nama_sheet_dipotong_dibersihkan_dan_bentrok_dibedakan() {
+        let mut terpakai = std::collections::HashSet::new();
+        assert_eq!(
+            nama_sheet("Penyediaan Air Minum", &mut terpakai),
+            "Penyediaan Air Minum"
+        );
+        // Karakter terlarang Excel diganti spasi.
+        assert_eq!(
+            nama_sheet("Sanitasi: SPALD-T/Skala [Kecil]", &mut terpakai),
+            "Sanitasi SPALD-T Skala Kecil"
+        );
+        // Lebih dari 31 karakter dipotong.
+        let panjang = nama_sheet(
+            "Pengembangan Sistem Penyediaan Air Minum Perdesaan",
+            &mut terpakai,
+        );
+        // 31 karakter terpotong tepat di spasi, jadi tersisa 30.
+        assert_eq!(panjang, "Pengembangan Sistem Penyediaan");
+        assert!(panjang.chars().count() <= 31);
+        // Nama lain yang setelah dipotong sama diberi pembeda, tetap <= 31.
+        let bentrok = nama_sheet(
+            "Pengembangan Sistem Penyediaan Air Minum Perkotaan",
+            &mut terpakai,
+        );
+        assert!(bentrok.ends_with(" (2)"), "{bentrok}");
+        assert!(bentrok.chars().count() <= 31);
+        // Bentrok hanya beda huruf besar/kecil juga dibedakan.
+        assert_eq!(
+            nama_sheet("penyediaan air minum", &mut terpakai),
+            "penyediaan air minum (2)"
+        );
+        assert_eq!(nama_sheet("", &mut terpakai), "Sub Kegiatan");
+        assert_eq!(nama_sheet("History", &mut terpakai), "Sub Kegiatan (2)");
+    }
+
+    #[test]
+    fn gabungan_excel_satu_sheet_per_sub_kegiatan() {
+        use std::io::Read;
+        let bytes = excel_bytes_gabungan(&contoh()).expect("excel gabungan");
+        let mut ar = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut workbook = String::new();
+        ar.by_name("xl/workbook.xml")
+            .unwrap()
+            .read_to_string(&mut workbook)
+            .unwrap();
+        // contoh(): Kegiatan A dan Kegiatan B menjadi dua sheet.
+        assert!(workbook.contains(r#"name="Kegiatan A""#), "{workbook}");
+        assert!(workbook.contains(r#"name="Kegiatan B""#), "{workbook}");
+        assert!(!workbook.contains("Checklist Pekerjaan"), "{workbook}");
+        let mut strings = String::new();
+        ar.by_name("xl/sharedStrings.xml")
+            .unwrap()
+            .read_to_string(&mut strings)
+            .unwrap();
+        for needle in [
+            "Nama Pengawas",
+            "Nama Pendamping",
+            "Sari Pengawas",
+            "Dedi Pendamping",
+            "Sub Kegiatan: Kegiatan A.",
+            "Sub Kegiatan: Kegiatan B.",
+        ] {
+            assert!(strings.contains(needle), "hilang: {needle}");
+        }
+        assert!(
+            !strings.contains(">Sub Kegiatan<"),
+            "kolom Sub Kegiatan harus hilang"
+        );
+        // Disclaimer terbaca di tiap sheet (dua kali di shared strings bisa
+        // ter-dedupe, jadi cek footer cetak kedua lembar).
+        for lembar in ["xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml"] {
+            let mut xml = String::new();
+            ar.by_name(lembar)
+                .unwrap()
+                .read_to_string(&mut xml)
+                .unwrap();
+            assert!(xml.contains("<oddFooter>"), "{lembar}");
+            assert!(xml.contains("bukan kanal resmi"), "{lembar}");
+        }
     }
 
     /// Tulis contoh berkas gabungan ke /tmp untuk pemeriksaan manual: `cargo test -- --ignored contoh_file_gabungan`.
@@ -1318,40 +1686,49 @@ mod tests {
                 "Pemeliharaan".into(),
             ],
             vec![
-                mentah(
+                mentah_kegiatan(
                     "PAKET CONTOH LENGKAP",
+                    "Penyediaan Air Minum dan Sanitasi Perdesaan",
                     true,
                     false,
+                    "Air Minum",
                     vec![true, true, true],
                     vec![true, true, true],
                 ),
-                mentah(
+                mentah_kegiatan(
                     "Paket Contoh Belum Lengkap",
+                    "Penyediaan Air Minum dan Sanitasi Perdesaan",
                     true,
                     false,
+                    "Air Minum",
                     vec![true, true, false],
                     vec![true, false, false],
                 ),
                 // Sanitasi: uji kualitas tidak perlu, tetap Lengkap Ya.
-                mentah_sub_bidang(
+                mentah_kegiatan(
                     "Paket Contoh Sanitasi",
+                    "Pengembangan Sanitasi: SPALD-T",
                     true,
                     false,
                     "Sanitasi",
                     vec![true, true, true],
                     vec![true, false, true],
                 ),
-                mentah(
+                mentah_kegiatan(
                     "Paket Contoh Batal",
+                    "Pengembangan Sanitasi: SPALD-T",
                     true,
                     true,
+                    "Sanitasi",
                     vec![true, true, true],
                     vec![true, true, true],
                 ),
-                mentah(
+                mentah_kegiatan(
                     "Paket Contoh Belum Berkontrak",
+                    "-",
                     false,
                     false,
+                    "Air Minum",
                     vec![true, false, false],
                     vec![false, false, false],
                 ),
@@ -1362,21 +1739,30 @@ mod tests {
             excel_bytes_gabungan(&t).expect("excel contoh"),
         )
         .expect("tulis xlsx contoh");
-        let pdf_table = ChecklistTable {
-            headings: t.pdf_headings(),
-            rows: t.pdf_rows(),
-            groups: Some(t.pdf_groups()),
-        };
+        let seksi: Vec<(String, ChecklistTable)> = t
+            .pdf_seksi()
+            .into_iter()
+            .map(|(label, rows)| {
+                (
+                    label,
+                    ChecklistTable {
+                        headings: t.pdf_headings(),
+                        rows,
+                        groups: Some(t.pdf_groups()),
+                    },
+                )
+            })
+            .collect();
         std::fs::write(
             "/tmp/checklist-gabungan-contoh.pdf",
-            crate::pekerjaan_checklist_pdf::render_dengan_catatan(
+            crate::pekerjaan_checklist_pdf::render_seksi_dengan_catatan(
                 "Checklist Pekerjaan",
                 &format!(
-                    "Tahun anggaran: 2026 · Diekspor: 24/12/2026 22:42 · Total baris: {} · {}",
-                    pdf_table.rows.len(),
+                    "Tahun anggaran: 2026 · Diekspor: 29/12/2026 09:42 · Total baris: {} · {}",
+                    t.pdf_total_baris(),
                     KETERANGAN_GABUNGAN_PDF
                 ),
-                &pdf_table,
+                &seksi,
                 Some(CATATAN_UJI_KUALITAS_PDF),
             ),
         )

@@ -34,6 +34,8 @@ const PAGE_W: f64 = 841.89;
 const PAGE_H: f64 = 595.28;
 const MARGIN: f64 = 28.0;
 const TITLE_PT: f64 = 14.0;
+/// Ukuran huruf judul seksi sub kegiatan pada PDF gabungan.
+const SECTION_PT: f64 = 10.0;
 const BODY_PT: f64 = 8.0;
 const META_PT: f64 = 8.0;
 /// Ukuran huruf footer disclaimer di tiap halaman.
@@ -304,7 +306,13 @@ fn draw_header(
             .collect();
         y += page.row(y, &spans, pt, true, Some(HEAD_FILL));
     }
-    let head_spans = spans(&table.headings, xs, widths, true);
+    let head_spans = spans(
+        &table.headings,
+        xs,
+        widths,
+        true,
+        tengah_dari(&table.headings),
+    );
     y += page.row(y, &head_spans, pt, true, Some(HEAD_FILL));
     y - top
 }
@@ -324,7 +332,17 @@ fn header_height(table: &ChecklistTable, xs: &[f64], widths: &[f64], pt: f64) ->
             .collect();
         h += row_height(&spans, pt, true);
     }
-    h + row_height(&spans(&table.headings, xs, widths, true), pt, true)
+    h + row_height(
+        &spans(
+            &table.headings,
+            xs,
+            widths,
+            true,
+            tengah_dari(&table.headings),
+        ),
+        pt,
+        true,
+    )
 }
 
 /// Gambar catatan di bawah tabel. Bila tidak muat di halaman terakhir
@@ -463,18 +481,48 @@ fn tabel_tampilan(table: &ChecklistTable) -> ChecklistTable {
 /// Susun halaman-halaman PDF dari judul, baris meta, tabel, dan catatan
 /// opsional di bawah tabel (sebelum footer disclaimer).
 fn layout(title: &str, meta: &str, table: &ChecklistTable, note: Option<&str>) -> Vec<Page> {
+    layout_seksi(title, meta, &[(None, table)], note)
+}
+
+/// Sama dengan `layout`, tetapi isi terbagi menjadi seksi-seksi berjudul
+/// (sub kegiatan pada PDF gabungan), masing-masing dengan tabelnya sendiri.
+/// Lebar kolom dihitung dari semua seksi supaya sejajar, header berulang di
+/// tiap halaman, dan seksi tanpa baris tidak digambar. Judul seksi `None`
+/// berarti tabel tanpa judul seksi (jalur tabel tunggal yang lama).
+fn layout_seksi(
+    title: &str,
+    meta: &str,
+    seksi: &[(Option<String>, &ChecklistTable)],
+    note: Option<&str>,
+) -> Vec<Page> {
     // Kapitalisasi tampilan disamakan saat render saja: judul dan header
     // Title Case, isi sel/meta/catatan tanpa kata huruf besar semua.
     let title = title_case(title);
     let meta = samakan_kapital_semua(meta);
     let note = note.map(samakan_kapital_semua);
-    let table = &tabel_tampilan(table);
+    let seksi_tampil: Vec<(Option<String>, ChecklistTable)> = seksi
+        .iter()
+        .map(|(judul, table)| {
+            (
+                judul
+                    .as_ref()
+                    .map(|j| samakan_kapital_semua(&format!("Sub Kegiatan: {j}"))),
+                tabel_tampilan(table),
+            )
+        })
+        .collect();
     let title = title.as_str();
     let meta = meta.as_str();
     let note = note.as_deref();
     let avail = PAGE_W - 2.0 * MARGIN;
-    let pt = body_pt(table.headings.len());
-    let widths = column_widths(&table.headings, &table.rows, avail, pt);
+    let pertama = &seksi_tampil.first().expect("minimal satu seksi").1;
+    let pt = body_pt(pertama.headings.len());
+    // Lebar kolom dari gabungan baris semua seksi, supaya tabel antar-seksi sejajar.
+    let semua_baris: Vec<Vec<String>> = seksi_tampil
+        .iter()
+        .flat_map(|(_, t)| t.rows.iter().cloned())
+        .collect();
+    let widths = column_widths(&pertama.headings, &semua_baris, avail, pt);
     let mut xs = Vec::with_capacity(widths.len());
     let mut x = MARGIN;
     for w in &widths {
@@ -484,7 +532,6 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable, note: Option<&str>) -
     // Ruang bawah dicadangkan untuk footer disclaimer agar tabel tidak menimpanya.
     let footer_lines = wrap(DISCLAIMER, avail, FOOTER_PT, false);
     let bottom = PAGE_H - MARGIN - footer_lines.len() as f64 * line_h(FOOTER_PT) - 8.0;
-    let head_h = header_height(table, &xs, &widths, pt);
 
     let mut pages = vec![Page::default()];
     let mut y = MARGIN;
@@ -497,17 +544,23 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable, note: Option<&str>) -
     }
     y += 6.0;
 
-    draw_header(
-        pages.last_mut().expect("halaman"),
-        y,
-        table,
-        &xs,
-        &widths,
-        pt,
-    );
-    y += head_h;
-
-    if table.rows.is_empty() {
+    let ada_baris = seksi_tampil.iter().any(|(_, t)| !t.rows.is_empty());
+    if !ada_baris {
+        let table = pertama;
+        let head_h = header_height(table, &xs, &widths, pt);
+        if y + head_h > bottom {
+            pages.push(Page::default());
+            y = MARGIN;
+        }
+        draw_header(
+            pages.last_mut().expect("halaman"),
+            y,
+            table,
+            &xs,
+            &widths,
+            pt,
+        );
+        y += head_h;
         let span = [Span {
             text: "Tidak ada data",
             x: MARGIN,
@@ -537,37 +590,108 @@ fn layout(title: &str, meta: &str, table: &ChecklistTable, note: Option<&str>) -
         return pages;
     }
 
-    for (i, cells) in table.rows.iter().enumerate() {
-        let spans = spans(cells, &xs, &widths, false);
-        let h = row_height(&spans, pt, false);
-        if y + h > bottom {
-            // Header berulang di tiap halaman, seperti `<thead>` pada Dompdf.
-            pages.push(Page::default());
-            y = MARGIN;
-            draw_header(
-                pages.last_mut().expect("halaman"),
-                y,
-                table,
+    for (judul, table) in &seksi_tampil {
+        if table.rows.is_empty() {
+            continue;
+        }
+        let head_h = header_height(table, &xs, &widths, pt);
+        let judul_lines: Vec<String> = judul
+            .as_ref()
+            .map(|j| wrap(j, avail, SECTION_PT, true))
+            .unwrap_or_default();
+        let judul_h = if judul_lines.is_empty() {
+            0.0
+        } else {
+            judul_lines.len() as f64 * line_h(SECTION_PT) + 4.0
+        };
+        // Judul seksi tidak ditinggal sendirian di bawah halaman: bila judul
+        // + header + baris pertama tidak muat, seksi mulai di halaman baru.
+        let baris_pertama_h = row_height(
+            &spans(
+                &table.rows[0],
                 &xs,
                 &widths,
-                pt,
-            );
-            y += head_h;
+                false,
+                tengah_dari(&table.headings),
+            ),
+            pt,
+            false,
+        );
+        if y + judul_h + head_h + baris_pertama_h > bottom {
+            pages.push(Page::default());
+            y = MARGIN;
         }
-        // `tr:nth-child(even)`: baris ke-2, 4, ... pada tbody.
-        let fill = (i % 2 == 1).then_some(ZEBRA_FILL);
-        pages
-            .last_mut()
-            .expect("halaman")
-            .row(y, &spans, pt, false, fill);
-        y += h;
+        for line in &judul_lines {
+            pages
+                .last_mut()
+                .expect("halaman")
+                .text(MARGIN, y + SECTION_PT, SECTION_PT, true, line);
+            y += line_h(SECTION_PT);
+        }
+        if !judul_lines.is_empty() {
+            y += 4.0;
+        }
+        draw_header(
+            pages.last_mut().expect("halaman"),
+            y,
+            table,
+            &xs,
+            &widths,
+            pt,
+        );
+        y += head_h;
+
+        for (i, cells) in table.rows.iter().enumerate() {
+            let spans = spans(cells, &xs, &widths, false, tengah_dari(&table.headings));
+            let h = row_height(&spans, pt, false);
+            if y + h > bottom {
+                // Header berulang di tiap halaman, seperti `<thead>` pada Dompdf.
+                pages.push(Page::default());
+                y = MARGIN;
+                draw_header(
+                    pages.last_mut().expect("halaman"),
+                    y,
+                    table,
+                    &xs,
+                    &widths,
+                    pt,
+                );
+                y += head_h;
+            }
+            // `tr:nth-child(even)`: baris ke-2, 4, ... pada tbody tiap seksi.
+            let fill = (i % 2 == 1).then_some(ZEBRA_FILL);
+            pages
+                .last_mut()
+                .expect("halaman")
+                .row(y, &spans, pt, false, fill);
+            y += h;
+        }
+        y += 12.0;
     }
-    gambar_catatan(&mut pages, y, bottom, avail, note);
+    gambar_catatan(&mut pages, y - 12.0, bottom, avail, note);
     pages
 }
 
-/// Sel satu baris. Rata tengah: header selalu; sel isi pada kolom 0 dan indeks >= 3 (`$i === 0 || $i > 2`).
-fn spans<'a>(cells: &'a [String], xs: &[f64], widths: &[f64], header: bool) -> Vec<Span<'a>> {
+/// Kolom isi pertama yang rata tengah. Tabel biasa: item mulai kolom 3
+/// (`$i === 0 || $i > 2` pada Blade). Tabel gabungan punya kolom Nama
+/// Pengawas dan Nama Pendamping, jadi itemnya mulai kolom 4.
+fn tengah_dari(headings: &[String]) -> usize {
+    if headings.get(2).is_some_and(|h| h == "Nama Pengawas") {
+        4
+    } else {
+        3
+    }
+}
+
+/// Sel satu baris. Rata tengah: header selalu; sel isi pada kolom 0 dan
+/// kolom item (`tengah_dari`).
+fn spans<'a>(
+    cells: &'a [String],
+    xs: &[f64],
+    widths: &[f64],
+    header: bool,
+    tengah_dari: usize,
+) -> Vec<Span<'a>> {
     cells
         .iter()
         .enumerate()
@@ -575,7 +699,7 @@ fn spans<'a>(cells: &'a [String], xs: &[f64], widths: &[f64], header: bool) -> V
             text,
             x: xs[i],
             w: widths[i],
-            center: header || i == 0 || i > 2,
+            center: header || i == 0 || i >= tengah_dari,
         })
         .collect()
 }
@@ -649,7 +773,28 @@ pub(crate) fn render_dengan_catatan(
     table: &ChecklistTable,
     note: Option<&str>,
 ) -> Vec<u8> {
-    let mut pages = layout(title, meta, table, note);
+    let pages = layout(title, meta, table, note);
+    selesaikan(pages, title)
+}
+
+/// PDF gabungan per sub kegiatan: satu seksi berjudul per sub kegiatan,
+/// catatan tercetak sesudah seksi terakhir.
+pub(crate) fn render_seksi_dengan_catatan(
+    title: &str,
+    meta: &str,
+    seksi: &[(String, ChecklistTable)],
+    note: Option<&str>,
+) -> Vec<u8> {
+    let refs: Vec<(Option<String>, &ChecklistTable)> = seksi
+        .iter()
+        .map(|(judul, table)| (Some(judul.clone()), table))
+        .collect();
+    let pages = layout_seksi(title, meta, &refs, note);
+    selesaikan(pages, title)
+}
+
+/// Pasang footer disclaimer di tiap halaman lalu bungkus menjadi berkas PDF.
+fn selesaikan(mut pages: Vec<Page>, title: &str) -> Vec<u8> {
     // Footer disclaimer di tiap halaman, di bawah batas isi yang dicadangkan
     // pada `layout`. Baris meta (tanggal ekspor dan total baris) tetap terpisah
     // di bagian atas halaman pertama.
@@ -705,7 +850,7 @@ pub async fn export_post_pdf(
     .await
 }
 
-/// `GET /api/pekerjaan-checklist/export/gabungan/pdf`: satu tabel checklist dan post pekerjaan,
+/// `GET /api/pekerjaan-checklist/export/gabungan/pdf`: checklist dan post pekerjaan per sub kegiatan,
 /// header kelompok dua baris, filter dan gate sama dengan ekspor checklist. Hanya paket
 /// berkontrak yang tidak batal yang tampil, ditutup kolom Keterangan Lengkap; Excel gabungan
 /// tetap memuat semua paket dengan ringkasan persen dan pembaruan terakhir.
@@ -717,10 +862,33 @@ pub async fn export_gabungan_pdf(
     require_auth(&state, &headers).await?;
     require_full_access(&state, &headers).await?;
     let gabungan = tabel_gabungan(&state.pool, &query).await?;
-    let table = ChecklistTable {
-        headings: gabungan.pdf_headings(),
-        rows: gabungan.pdf_rows(),
-        groups: Some(gabungan.pdf_groups()),
+    let total_baris = gabungan.pdf_total_baris();
+    let seksi: Vec<(String, ChecklistTable)> = gabungan
+        .pdf_seksi()
+        .into_iter()
+        .map(|(label, rows)| {
+            (
+                label,
+                ChecklistTable {
+                    headings: gabungan.pdf_headings(),
+                    rows,
+                    groups: Some(gabungan.pdf_groups()),
+                },
+            )
+        })
+        .collect();
+    // Semua paket tersaring keluar: tetap satu tabel kosong "Tidak ada data".
+    let seksi = if seksi.is_empty() {
+        vec![(
+            String::new(),
+            ChecklistTable {
+                headings: gabungan.pdf_headings(),
+                rows: Vec::new(),
+                groups: Some(gabungan.pdf_groups()),
+            },
+        )]
+    } else {
+        seksi
     };
 
     let now = chrono::Utc::now();
@@ -735,14 +903,14 @@ pub async fn export_gabungan_pdf(
     meta.push_str(&format!(
         "Diekspor: {} · Total baris: {} · {}",
         now.format("%d/%m/%Y %H:%M"),
-        table.rows.len(),
+        total_baris,
         KETERANGAN_GABUNGAN_PDF
     ));
 
-    let bytes = render_dengan_catatan(
+    let bytes = render_seksi_dengan_catatan(
         "Checklist Pekerjaan",
         &meta,
-        &table,
+        &seksi,
         Some(CATATAN_UJI_KUALITAS_PDF),
     );
     let filename = format!(
@@ -1008,7 +1176,8 @@ mod tests {
             headings: vec![
                 "No".into(),
                 "Nama Paket".into(),
-                "Sub Kegiatan".into(),
+                "Nama Pengawas".into(),
+                "Nama Pendamping".into(),
                 "SPK".into(),
                 "Serah Terima".into(),
                 "Keterangan Lengkap".into(),
@@ -1016,16 +1185,17 @@ mod tests {
             rows: vec![vec![
                 "1".into(),
                 "Paket A".into(),
-                "Kegiatan A".into(),
+                "Sari Pengawas".into(),
+                "-".into(),
                 "Ya".into(),
                 "Tidak".into(),
                 "Tidak".into(),
             ]],
             groups: Some(vec![
-                (String::new(), 0, 3),
-                ("Checklist Pekerjaan".into(), 3, 1),
-                ("Post Pekerjaan".into(), 4, 1),
-                (String::new(), 5, 1),
+                (String::new(), 0, 4),
+                ("Checklist Pekerjaan".into(), 4, 1),
+                ("Post Pekerjaan".into(), 5, 1),
+                (String::new(), 6, 1),
             ]),
         };
         let pdf = render("Checklist Pekerjaan", "Total baris: 1", &table);
@@ -1033,6 +1203,9 @@ mod tests {
         for needle in [
             "(Checklist Pekerjaan)",
             "(Post Pekerjaan)",
+            "(Nama Pengawas)",
+            "(Nama Pendamping)",
+            "(Sari Pengawas)",
             "(Keterangan Lengkap)",
         ] {
             assert!(text.contains(needle), "hilang: {needle}");
@@ -1067,21 +1240,23 @@ mod tests {
             headings: vec![
                 "NO".into(),
                 "NAMA PAKET".into(),
-                "SUB KEGIATAN".into(),
+                "NAMA PENGAWAS".into(),
+                "NAMA PENDAMPING".into(),
                 "UJI KUALITAS AIR".into(),
                 "KETERANGAN LENGKAP".into(),
             ],
             rows: vec![vec![
                 "1".into(),
                 "PAKET CONTOH SANITASI".into(),
-                "KEGIATAN A".into(),
+                "SARI PENGAWAS".into(),
+                "-".into(),
                 "Tidak perlu".into(),
                 "Ya".into(),
             ]],
             groups: Some(vec![
-                (String::new(), 0, 3),
-                ("POST PEKERJAAN".into(), 3, 1),
-                (String::new(), 4, 1),
+                (String::new(), 0, 4),
+                ("POST PEKERJAAN".into(), 4, 1),
+                (String::new(), 5, 1),
             ]),
         };
         let pdf = render_dengan_catatan(
@@ -1111,5 +1286,66 @@ mod tests {
         ] {
             assert!(!text.contains(absent), "kapital semua tersisa: {absent}");
         }
+    }
+
+    #[test]
+    fn seksi_sub_kegiatan_berjudul_dan_tabel_sendiri() {
+        let tabel = |rows: Vec<Vec<String>>| ChecklistTable {
+            headings: vec![
+                "No".into(),
+                "Nama Paket".into(),
+                "Nama Pengawas".into(),
+                "Nama Pendamping".into(),
+                "Keterangan Lengkap".into(),
+            ],
+            rows,
+            groups: Some(vec![(String::new(), 0, 4), (String::new(), 4, 1)]),
+        };
+        let seksi = vec![
+            (
+                "PENYEDIAAN AIR MINUM".to_string(),
+                tabel(vec![vec![
+                    "1".into(),
+                    "Paket A".into(),
+                    "Sari".into(),
+                    "-".into(),
+                    "Ya".into(),
+                ]]),
+            ),
+            (
+                "Pengembangan Sanitasi".to_string(),
+                tabel(vec![vec![
+                    "1".into(),
+                    "Paket B".into(),
+                    "Dedi".into(),
+                    "Rina".into(),
+                    "Tidak".into(),
+                ]]),
+            ),
+        ];
+        let pdf = render_seksi_dengan_catatan(
+            "Checklist Pekerjaan",
+            "Total baris: 2",
+            &seksi,
+            Some(crate::pekerjaan_checklist_write::CATATAN_UJI_KUALITAS_PDF),
+        );
+        let text = String::from_utf8_lossy(&pdf);
+        for needle in [
+            "(Sub Kegiatan: Penyediaan Air Minum)",
+            "(Sub Kegiatan: Pengembangan Sanitasi)",
+            "(Paket A)",
+            "(Paket B)",
+            "(Sari)",
+            "(Rina)",
+        ] {
+            assert!(text.contains(needle), "hilang: {needle}");
+        }
+        assert!(
+            text.find("Sub Kegiatan: Penyediaan").unwrap()
+                < text.find("Sub Kegiatan: Pengembangan").unwrap(),
+            "urutan seksi salah"
+        );
+        // Header tabel tampil di tiap seksi.
+        assert_eq!(text.matches("(Nama Pengawas)").count(), 2);
     }
 }
