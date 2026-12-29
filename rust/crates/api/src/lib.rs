@@ -1124,6 +1124,10 @@ pub fn app(config: &Config, state: AppState) -> Router {
         )
         .route("/api/pekerjaan-checklist", get(checklist::pekerjaan_index))
         .route(
+            "/api/pekerjaan-checklist/gabungan",
+            get(checklist::gabungan_index),
+        )
+        .route(
             "/api/pekerjaan-checklist/export/pdf",
             get(pekerjaan_checklist_pdf::export_pdf),
         )
@@ -1854,6 +1858,14 @@ mod tests {
     /// post pekerjaan yang sudah ada.
     #[tokio::test]
     async fn checklist_gabungan_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute gabungan checklist satu baris: router produksi harus
+    /// berhasil dibangun dengan rute statis `/api/pekerjaan-checklist/gabungan`
+    /// di samping daftar, ekspor gabungan, dan history yang sudah ada.
+    #[tokio::test]
+    async fn pekerjaan_checklist_gabungan_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 
