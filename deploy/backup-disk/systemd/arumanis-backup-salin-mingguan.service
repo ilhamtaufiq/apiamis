@@ -1,0 +1,14 @@
+[Unit]
+Description=arumanis salin full mingguan terverifikasi ke backup1
+After=local-fs.target docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+Environment=TZ=Asia/Jakarta
+ExecStart=/usr/local/sbin/arumanis-backup-disk salin-mingguan
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=12h
+StandardOutput=journal
+StandardError=journal
