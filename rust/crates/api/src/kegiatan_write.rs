@@ -180,7 +180,7 @@ fn bidang_dari_body(body: &Value) -> Option<i64> {
     bidang_untuk(&kode, sub.as_deref()).map(|b| b.id())
 }
 
-async fn bidang_kegiatan_tersimpan(
+pub(crate) async fn bidang_kegiatan_tersimpan(
     pool: &sqlx::MySqlPool,
     id: u64,
 ) -> Result<Option<i64>, ApiError> {
@@ -198,7 +198,7 @@ async fn bidang_kegiatan_tersimpan(
 /// belum terpetakan bidangnya hanya boleh ditulis admin, kecuali body
 /// membuktikan bidangnya (kode SIPD) dan bidang itu milik user.
 /// Mengembalikan bidang_id yang harus disimpan bila terpetakan.
-async fn guard_tulis_kegiatan(
+pub(crate) async fn guard_tulis_kegiatan(
     pool: &sqlx::MySqlPool,
     user_id: u64,
     tersimpan: Option<i64>,
@@ -461,7 +461,64 @@ pub async fn update(
     respond(&state.pool, id).await
 }
 
-/// `DELETE /api/kegiatan/{id}`. `kegiatan_role` ikut terhapus lewat FK cascade.
+/// Jumlah data yang masih terhubung ke kegiatan: pekerjaan
+/// (`tbl_pekerjaan.kegiatan_id`, tanpa FK sehingga hapus akan mengyatimkan
+/// pekerjaan) dan pemetaan role (`kegiatan_role`, FK cascade sehingga hapus
+/// akan menghilangkan pemetaan diam-diam). Keduanya membuat hapus kegiatan
+/// ditolak; dipakai `destroy` di sini dan unsync SIPD
+/// (`sipd_sync_abaikan::store`).
+pub(crate) async fn hitung_relasi_kegiatan(
+    pool: &sqlx::MySqlPool,
+    id: u64,
+) -> Result<(i64, i64), ApiError> {
+    let pekerjaan: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM tbl_pekerjaan WHERE kegiatan_id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .map_err(internal)?;
+    let kegiatan_role: i64 =
+        sqlx::query_scalar("SELECT CAST(COUNT(*) AS SIGNED) FROM kegiatan_role WHERE kegiatan_id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .map_err(internal)?;
+    Ok((pekerjaan, kegiatan_role))
+}
+
+/// Pesan penolakan hapus kegiatan bila masih ada relasi, `None` bila bersih.
+pub(crate) fn pesan_tolak_hapus_kegiatan(pekerjaan: i64, kegiatan_role: i64) -> Option<String> {
+    let mut bagian = Vec::new();
+    if pekerjaan > 0 {
+        bagian.push(format!("{pekerjaan} pekerjaan"));
+    }
+    if kegiatan_role > 0 {
+        bagian.push(format!("{kegiatan_role} pemetaan role kegiatan"));
+    }
+    if bagian.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Kegiatan tidak dapat dihapus karena masih terhubung dengan {}. \
+         Pindahkan atau hapus data terhubung itu terlebih dahulu.",
+        bagian.join(" dan ")
+    ))
+}
+
+/// Tolak hapus kegiatan (422) bila masih ada pekerjaan/pemetaan role.
+pub(crate) async fn pastikan_kegiatan_bisa_dihapus(
+    pool: &sqlx::MySqlPool,
+    id: u64,
+) -> Result<(), ApiError> {
+    let (pekerjaan, kegiatan_role) = hitung_relasi_kegiatan(pool, id).await?;
+    match pesan_tolak_hapus_kegiatan(pekerjaan, kegiatan_role) {
+        Some(pesan) => Err(ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, pesan)),
+        None => Ok(()),
+    }
+}
+
+/// `DELETE /api/kegiatan/{id}`. Ditolak 422 bila masih ada pekerjaan atau
+/// pemetaan role terhubung, bukan error FK/yatim.
 pub async fn destroy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -474,6 +531,7 @@ pub async fn destroy(
         .ok_or_else(ApiError::not_found)?;
     let tersimpan = bidang_kegiatan_tersimpan(&state.pool, id).await?;
     guard_tulis_kegiatan(&state.pool, user.user_id, tersimpan, &json!({})).await?;
+    pastikan_kegiatan_bisa_dihapus(&state.pool, id).await?;
     let url = format!("{}/api/kegiatan/{id}", state.app_url.trim_end_matches('/'));
     let mut tx = state.pool.begin().await.map_err(internal)?;
     sqlx::query("DELETE FROM tbl_kegiatan WHERE id = ?")
@@ -531,4 +589,22 @@ pub async fn by_tahun(
         &base,
         "",
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pesan_tolak_hapus_hanya_bila_ada_relasi() {
+        assert_eq!(pesan_tolak_hapus_kegiatan(0, 0), None);
+        let hanya_pekerjaan = pesan_tolak_hapus_kegiatan(2, 0).unwrap();
+        assert!(hanya_pekerjaan.contains("2 pekerjaan"), "{hanya_pekerjaan}");
+        assert!(!hanya_pekerjaan.contains("pemetaan role"), "{hanya_pekerjaan}");
+        let keduanya = pesan_tolak_hapus_kegiatan(1, 3).unwrap();
+        assert!(
+            keduanya.contains("1 pekerjaan dan 3 pemetaan role kegiatan"),
+            "{keduanya}"
+        );
+    }
 }

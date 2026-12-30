@@ -143,6 +143,7 @@ pub mod analisa_tabel;
 pub mod signature_library;
 pub mod sipd_pekerjaan_links;
 pub mod sipd_penunjang_realisasi;
+pub mod sipd_sync_abaikan;
 pub mod route_permission;
 pub mod route_permissions;
 pub mod route_permissions_sync;
@@ -525,6 +526,14 @@ pub fn app(config: &Config, state: AppState) -> Router {
         .route(
             "/api/sipd-penunjang-realisasi/{id}",
             put(sipd_penunjang_realisasi::update).delete(sipd_penunjang_realisasi::destroy),
+        )
+        .route(
+            "/api/sipd-sync-abaikan",
+            get(sipd_sync_abaikan::index).post(sipd_sync_abaikan::store),
+        )
+        .route(
+            "/api/sipd-sync-abaikan/{id}",
+            delete(sipd_sync_abaikan::destroy),
         )
         .route(
             "/api/signature-libraries",
@@ -1844,6 +1853,14 @@ mod tests {
     /// perilaku endpoint diuji di tests/sipd_penunjang_realisasi_db.rs.
     #[tokio::test]
     async fn sipd_penunjang_realisasi_router_builds() {
+        let _router = app(&test_config(), test_state());
+    }
+
+    /// Registrasi rute unsync/abaikan SIPD: router produksi harus berhasil
+    /// dibangun dengan rute baru di samping rute SIPD lain. Perilaku endpoint
+    /// diuji di tests/sipd_sync_abaikan_db.rs.
+    #[tokio::test]
+    async fn sipd_sync_abaikan_router_builds() {
         let _router = app(&test_config(), test_state());
     }
 
