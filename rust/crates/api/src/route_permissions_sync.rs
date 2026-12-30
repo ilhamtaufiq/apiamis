@@ -420,6 +420,21 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/sipd-sync-abaikan",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/sipd-sync-abaikan",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/sipd-sync-abaikan/{id}",
+        methods: &["DELETE"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/kegiatan-role",
         methods: &["GET", "HEAD"],
         name: None,
@@ -2686,6 +2701,20 @@ mod tests {
         assert!(ada("api/sipd-penunjang-realisasi/ringkasan", "GET"));
         assert!(ada("api/sipd-penunjang-realisasi/{id}", "PUT"));
         assert!(ada("api/sipd-penunjang-realisasi/{id}", "DELETE"));
+    }
+
+    #[test]
+    fn table_contains_sipd_sync_abaikan_routes() {
+        // Tanpa entri ini, sync permission (clean) menghapus rule seed
+        // migrasi 0037 dan mutasi unsync/abaikan kembali fail-closed admin saja.
+        let ada = |uri: &str, method: &str| {
+            ROUTES
+                .iter()
+                .any(|r| r.uri == uri && r.methods.contains(&method))
+        };
+        assert!(ada("api/sipd-sync-abaikan", "GET"));
+        assert!(ada("api/sipd-sync-abaikan", "POST"));
+        assert!(ada("api/sipd-sync-abaikan/{id}", "DELETE"));
     }
 
     #[test]
