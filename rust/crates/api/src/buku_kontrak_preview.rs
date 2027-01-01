@@ -184,13 +184,20 @@ async fn selesaikan_tujuan(
     }
 }
 
-/// Berkas yang gagal ikut digabung, dilaporkan ke klien supaya user
-/// memutuskan di dialog preview; tidak diam-diam hilang.
+/// Peringatan per berkas, dilaporkan ke klien supaya user memutuskan
+/// di dialog preview; tidak diam-diam hilang. `ikut_tergabung`
+/// membedakan dua arti yang dulu tercampur di `warnings`: `false`
+/// berarti berkas tidak ikut tergabung (tidak ditemukan, format tak
+/// didukung, tidak bisa dibaca/dikonversi, PDF rusak, halaman di luar
+/// rentang), sedangkan `true` berarti berkas tetap tergabung apa
+/// adanya dan hanya deskew-nya yang dilewati (bertanda tangan
+/// digital, format gambar scan tak terdeteksi, dan sejenisnya).
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PeringatanBerkas {
     pub berkas_id: i64,
     pub nama: String,
     pub alasan: String,
+    pub ikut_tergabung: bool,
 }
 
 /// Validasi manifest murni (tanpa database): tidak kosong, tidak melebihi
@@ -448,14 +455,22 @@ fn gabungkan_pdf(
     let mut halaman_dideskew = 0usize;
 
     for mut satu in sumber {
+        // Indeks peringatan deskew berkas ini, bila ada. Deskew yang
+        // dilewati berarti berkas tetap digabung apa adanya, tetapi
+        // bila tahap gabung sesudahnya tetap gagal (PDF rusak, halaman
+        // di luar rentang), peringatan itu dibetulkan jadi tidak ikut
+        // tergabung supaya klien tidak salah membaca.
+        let mut indeks_peringatan_deskew: Option<usize> = None;
         if satu.deskew {
             let hasil_deskew = deskew_pdf(&satu.pdf, satu.halaman.as_deref());
             halaman_dideskew += hasil_deskew.halaman_dideskew;
             if let Some(alasan) = hasil_deskew.peringatan {
+                indeks_peringatan_deskew = Some(peringatan.len());
                 peringatan.push(PeringatanBerkas {
                     berkas_id: satu.berkas_id,
                     nama: satu.nama.clone(),
                     alasan,
+                    ikut_tergabung: true,
                 });
             }
             satu.pdf = hasil_deskew.pdf;
@@ -471,10 +486,14 @@ fn gabungkan_pdf(
         let mut doc = match Document::load_mem_with_options(&satu.pdf, opsi) {
             Ok(doc) => doc,
             Err(e) => {
+                if let Some(indeks) = indeks_peringatan_deskew {
+                    peringatan[indeks].ikut_tergabung = false;
+                }
                 peringatan.push(PeringatanBerkas {
                     berkas_id: satu.berkas_id,
                     nama: satu.nama.clone(),
                     alasan: format!("PDF tidak bisa dibaca (rusak atau terkunci): {e}"),
+                    ikut_tergabung: false,
                 });
                 continue;
             }
@@ -485,6 +504,9 @@ fn gabungkan_pdf(
             Some(daftar) => daftar.iter().map(|h| h + 1).collect(),
         };
         if terpilih.is_empty() || terpilih.iter().any(|h| !halaman_sumber.contains_key(h)) {
+            if let Some(indeks) = indeks_peringatan_deskew {
+                peringatan[indeks].ikut_tergabung = false;
+            }
             peringatan.push(PeringatanBerkas {
                 berkas_id: satu.berkas_id,
                 nama: satu.nama.clone(),
@@ -492,6 +514,7 @@ fn gabungkan_pdf(
                     "halaman terpilih di luar rentang (berkas punya {} halaman)",
                     halaman_sumber.len()
                 ),
+                ikut_tergabung: false,
             });
             continue;
         }
@@ -680,8 +703,10 @@ struct HasilGabungan {
 /// Pipeline bersama preview dan buat-simpan: validasi manifest dan lingkup
 /// berkas, baca file dari storage, konversi non-PDF, gabung lopdf, kompres
 /// preset `less`. Pada jalur kontrak setiap berkas wajib milik kontrak itu
-/// atau pekerjaan anggotanya; berkas kontrak lain jadi `warnings` dan
-/// tidak ikut tergabung. Hanya gagal bila tidak ada satu pun berkas yang
+/// atau pekerjaan anggotanya; berkas kontrak lain jadi `warnings`
+/// dengan `ikut_tergabung: false`, sedangkan deskew yang dilewati jadi
+/// `warnings` dengan `ikut_tergabung: true` (berkas tetap tergabung
+/// apa adanya). Hanya gagal bila tidak ada satu pun berkas yang
 /// berhasil digabung atau batas pipeline dilanggar.
 async fn gabung_dari_manifest(
     state: &AppState,
@@ -730,6 +755,7 @@ async fn gabung_dari_manifest(
                 } else {
                     "tidak ditemukan di berkas pekerjaan ini".into()
                 },
+                ikut_tergabung: false,
             }),
         }
     }
@@ -776,6 +802,7 @@ async fn gabung_dari_manifest(
             berkas_id: item.berkas_id,
             nama: nama.clone(),
             alasan,
+            ikut_tergabung: false,
         };
         let Some(ext) = ekstensi_efektif(&media_info.file_name, &media_info.mime_type) else {
             peringatan.push(gagal("format berkas belum didukung buku kontrak".into()));
@@ -988,7 +1015,9 @@ pub async fn preview(
 /// sebagai berkas shared kontrak jenis `Buku Kontrak` (menimpa shared
 /// lama kontrak yang sama), tanpa preview dan tanpa token. Hanya admin.
 /// Respons membawa berkas tersimpan beserta jumlah halaman, ukuran, dan
-/// `warnings` berkas yang gagal ikut digabung.
+/// `warnings` per berkas; field `ikut_tergabung` pada tiap peringatan
+/// membedakan berkas yang tidak ikut tergabung (`false`) dari berkas
+/// yang tetap tergabung apa adanya karena deskew dilewati (`true`).
 pub async fn buat_simpan(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1227,6 +1256,7 @@ mod tests {
         assert_eq!(dideskew, 0);
         assert_eq!(peringatan.len(), 1);
         assert_eq!(peringatan[0].berkas_id, 1);
+        assert!(!peringatan[0].ikut_tergabung);
         assert_eq!(lebar_halaman(&hasil), vec![100]);
     }
 
@@ -1246,6 +1276,7 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(peringatan.len(), 1);
         assert!(peringatan[0].alasan.contains("di luar rentang"));
+        assert!(!peringatan[0].ikut_tergabung);
     }
 
     #[test]
@@ -1270,6 +1301,60 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(dideskew, 0);
         assert!(peringatan.is_empty(), "{peringatan:?}");
+    }
+
+    #[test]
+    fn gabung_deskew_dilewati_bertanda_tangan_tetap_tergabung() {
+        // Berkas bertanda tangan digital: deskew dilewati, tetapi
+        // halamannya tetap masuk hasil gabungan dan peringatannya
+        // ditandai ikut_tergabung supaya klien tidak melabelinya
+        // "tidak tersimpan".
+        let (scan_miring, _) = crate::deskew_pdf::pdf_scan_contoh(2.0);
+        let mut doc = Document::load_mem(&scan_miring).unwrap();
+        doc.add_object(dictionary! {
+            "Type" => "Sig",
+            "Filter" => "Adobe.PPKLite",
+            "ByteRange" => vec![0.into(), 100.into(), 200.into(), 300.into()],
+        });
+        let mut bertanda = Vec::new();
+        doc.save_to(&mut bertanda).unwrap();
+
+        let mut sumber_bertanda = sumber(1, bertanda, None);
+        sumber_bertanda.deskew = true;
+        let (hasil, total, peringatan, dideskew) =
+            gabungkan_pdf(vec![sumber_bertanda, sumber(2, pdf_contoh(1, None), None)]).unwrap();
+        // Halaman berkas bertanda tangan tetap masuk: total 2 halaman.
+        assert_eq!(total, 2);
+        assert_eq!(dideskew, 0);
+        assert_eq!(peringatan.len(), 1, "{peringatan:?}");
+        assert_eq!(peringatan[0].berkas_id, 1);
+        assert!(peringatan[0].alasan.contains("bertanda tangan digital"));
+        assert!(peringatan[0].ikut_tergabung);
+        assert!(adalah_pdf(&hasil));
+    }
+
+    #[test]
+    fn gabung_deskew_dilewati_lalu_gagal_gabung_jadi_tidak_tergabung() {
+        // Deskew dilewati (bertanda tangan) tetapi halaman terpilih di
+        // luar rentang: berkas akhirnya tidak ikut tergabung, jadi
+        // kedua peringatannya harus ikut_tergabung false.
+        let (scan_miring, _) = crate::deskew_pdf::pdf_scan_contoh(2.0);
+        let mut doc = Document::load_mem(&scan_miring).unwrap();
+        doc.add_object(dictionary! {
+            "Type" => "Sig",
+            "Filter" => "Adobe.PPKLite",
+            "ByteRange" => vec![0.into(), 100.into(), 200.into(), 300.into()],
+        });
+        let mut bertanda = Vec::new();
+        doc.save_to(&mut bertanda).unwrap();
+
+        let mut sumber_bertanda = sumber(1, bertanda, Some(vec![5]));
+        sumber_bertanda.deskew = true;
+        let (_, total, peringatan, _) =
+            gabungkan_pdf(vec![sumber_bertanda, sumber(2, pdf_contoh(1, None), None)]).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(peringatan.len(), 2, "{peringatan:?}");
+        assert!(peringatan.iter().all(|p| !p.ikut_tergabung));
     }
 
     #[test]
@@ -1345,15 +1430,27 @@ mod tests {
         .unwrap();
         assert!(!deskew_aktif(preview_mati.deskew));
 
-        let warnings = serde_json::to_value(vec![PeringatanBerkas {
-            berkas_id: 7,
-            nama: "spk.pdf".into(),
-            alasan: "isi berkas bukan PDF".into(),
-        }])
+        let warnings = serde_json::to_value(vec![
+            PeringatanBerkas {
+                berkas_id: 7,
+                nama: "spk.pdf".into(),
+                alasan: "isi berkas bukan PDF".into(),
+                ikut_tergabung: false,
+            },
+            PeringatanBerkas {
+                berkas_id: 8,
+                nama: "nib.pdf".into(),
+                alasan: "bertanda tangan digital; deskew dilewati agar tanda tangan tetap valid, berkas tetap digabung apa adanya".into(),
+                ikut_tergabung: true,
+            },
+        ])
         .unwrap();
         assert_eq!(
             warnings,
-            json!([{ "berkas_id": 7, "nama": "spk.pdf", "alasan": "isi berkas bukan PDF" }])
+            json!([
+                { "berkas_id": 7, "nama": "spk.pdf", "alasan": "isi berkas bukan PDF", "ikut_tergabung": false },
+                { "berkas_id": 8, "nama": "nib.pdf", "alasan": "bertanda tangan digital; deskew dilewati agar tanda tangan tetap valid, berkas tetap digabung apa adanya", "ikut_tergabung": true },
+            ])
         );
     }
 
