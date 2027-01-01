@@ -30,8 +30,9 @@ use crate::{
     AppState,
 };
 
-/// Kode tipe dokumen yang dihitung sebagai addendum (sama dengan `ADDENDUM_TYPE_CODES`).
-const TYPE_CODES: [&str; 2] = ["add", "addendum"];
+/// Kode tipe dokumen yang dihitung sebagai addendum: Add pengadaan
+/// langsung, alias lama, dan Add-T tender/seleksi.
+const TYPE_CODES: [&str; 3] = ["add", "addendum", "add-t"];
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -57,7 +58,7 @@ fn fmt_date(d: Option<NaiveDate>) -> Value {
 /// ±7 query per kandidat tanpa paginasi. Urutan dan bentuk hasil sama.
 pub(crate) async fn gap_items(pool: &MySqlPool) -> Result<Vec<(i64, Value)>, ApiError> {
     let type_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT CAST(id AS SIGNED) FROM tbl_document_types WHERE LOWER(TRIM(code)) IN ('add', 'addendum') ORDER BY id",
+        "SELECT CAST(id AS SIGNED) FROM tbl_document_types WHERE LOWER(TRIM(code)) IN ('add', 'addendum', 'add-t') ORDER BY id",
     )
     .fetch_all(pool)
     .await

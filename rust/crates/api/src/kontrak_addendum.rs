@@ -70,6 +70,56 @@ fn label_of(key: &str) -> Option<&'static str> {
         .map(|(_, l)| *l)
 }
 
+/// Keluarga jenis nomor addendum: `add` pengadaan langsung (alias lama
+/// `addendum`) dan `add-t` tender/seleksi. Beda dari `jenis_addendum`
+/// (isi perubahan: teknis/biaya/waktu), ini jenis dokumen penomoran.
+fn normalisasi_jenis_nomor(kode: &str) -> Option<&'static str> {
+    match kode.trim().to_lowercase().as_str() {
+        "add" | "addendum" => Some("add"),
+        "add-t" => Some("add-t"),
+        _ => None,
+    }
+}
+
+/// Sinyal metode pengadaan kontrak induk untuk default jenis nomor
+/// addendum. Sumber andal: kode jenis nomor kontrak di ledger (SP,
+/// SPPBJ-T, SPMK-T = tender/seleksi; SPK-PL, SPPBJ-PL, SPMK-PL =
+/// pengadaan langsung) dan awalan kode klasifikasi pada teks nomor
+/// induk TA 2027 (`000.3.3/` tender/seleksi, `000.3.2/` pengadaan
+/// langsung). Tanpa sinyal, `None` dan pemanggil memakai `add`
+/// (perilaku lama untuk kontrak existing).
+fn sinyal_tender_induk(kode_ledger: &[String], nomor_induk: &[Option<&str>]) -> Option<bool> {
+    let mut pl = false;
+    for kode in kode_ledger {
+        match kode.trim().to_lowercase().as_str() {
+            "sp" | "sppbj-t" | "spmk-t" => return Some(true),
+            "spk" | "spk-pl" | "sppbj-pl" | "spmk-pl" => pl = true,
+            _ => {}
+        }
+    }
+    for nomor in nomor_induk.iter().flatten() {
+        let teks = nomor.trim();
+        if teks.starts_with("000.3.3/") {
+            return Some(true);
+        }
+        if teks.starts_with("000.3.2/") {
+            pl = true;
+        }
+    }
+    pl.then_some(false)
+}
+
+/// Jenis nomor addendum terpilih: pilihan eksplisit frontend adalah
+/// penentu akhir; tanpa pilihan, turunan kontrak induk; tanpa sinyal
+/// induk, `add` seperti perilaku lama.
+fn pilih_jenis_nomor(eksplisit: Option<&'static str>, tender_induk: Option<bool>) -> &'static str {
+    match eksplisit {
+        Some(kode) => kode,
+        None if tender_induk == Some(true) => "add-t",
+        None => "add",
+    }
+}
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
@@ -2180,6 +2230,23 @@ pub async fn generate_numbers(
             None
         }
     };
+    // Jenis nomor addendum eksplisit dari frontend (dropdown Add/Add-T)
+    // adalah penentu akhir; hanya keluarga addendum yang diterima.
+    let jenis_eksplisit = match body.get("jenis_kode").and_then(text_value) {
+        None => None,
+        Some(kode) => match normalisasi_jenis_nomor(&kode) {
+            Some(keluarga) => Some(keluarga),
+            None => {
+                foto::add(
+                    &mut errs,
+                    "jenis_kode",
+                    "Jenis nomor addendum harus Add (pengadaan langsung) atau Add-T (tender/seleksi)."
+                        .into(),
+                );
+                None
+            }
+        },
+    };
     if !errs.is_empty() {
         return Err(ApiError::validation("Data yang dikirim tidak valid.", errs));
     }
@@ -2187,24 +2254,65 @@ pub async fn generate_numbers(
         return Err(internal("validasi generate nomor tidak lengkap"));
     };
 
-    let addendum_type: Option<(i64, String, Option<String>)> = sqlx::query(
-        "SELECT CAST(id AS SIGNED), code, format_template FROM tbl_document_types WHERE LOWER(code) IN ('add', 'addendum') ORDER BY id LIMIT 1",
+    // Tanpa pilihan eksplisit, jenis diturunkan dari kontrak induk:
+    // kode jenis nomor kontrak di ledger, lalu awalan klasifikasi teks
+    // nomor induk. Kontrak existing tanpa sinyal tetap Add.
+    let tender_induk = if jenis_eksplisit.is_none() {
+        let kode_ledger: Vec<String> = sqlx::query_scalar(
+            "SELECT t.code FROM tbl_penomoran_ledger l \
+             JOIN tbl_document_types t ON t.id = l.type_id \
+             WHERE l.modul = 'kontrak' AND l.kontrak_id = ? AND l.status = 'aktif'",
+        )
+        .bind(k.id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(internal)?;
+        sinyal_tender_induk(
+            &kode_ledger,
+            &[k.spk.as_deref(), k.sppbj.as_deref(), k.spmk.as_deref()],
+        )
+    } else {
+        None
+    };
+    let keluarga = pilih_jenis_nomor(jenis_eksplisit, tender_induk);
+
+    let keluarga_types: Vec<(i64, String, Option<String>, Option<String>)> = sqlx::query(
+        "SELECT CAST(id AS SIGNED), code, format_template, name FROM tbl_document_types \
+         WHERE LOWER(TRIM(code)) IN ('add', 'addendum', 'add-t') ORDER BY id",
     )
-    .fetch_optional(&state.pool)
+    .fetch_all(&state.pool)
     .await
     .map_err(internal)?
+    .iter()
     .map(|r| -> Result<_, ApiError> {
         Ok((
             r.try_get(0).map_err(internal)?,
             r.try_get(1).map_err(internal)?,
             r.try_get(2).map_err(internal)?,
+            r.try_get(3).map_err(internal)?,
         ))
     })
-    .transpose()?;
-    let Some((type_id, code, format_template)) = addendum_type else {
-        return Err(unprocessable(
-            "Tipe dokumen Addendum (ADD) belum dikonfigurasi di Master Tipe Dokumen.",
-        ));
+    .collect::<Result<_, _>>()?;
+    let cari = |target: &str| {
+        keluarga_types
+            .iter()
+            .find(|(_, code, _, _)| normalisasi_jenis_nomor(code) == Some(target))
+            .cloned()
+    };
+    // Pilihan eksplisit Add-T yang tipenya belum ada adalah error jelas;
+    // turunan otomatis Add-T tanpa tipe Add-T jatuh kembali ke Add
+    // supaya kontrak tender lama tidak kehilangan jalur nomornya.
+    let addendum_type = match (keluarga, jenis_eksplisit) {
+        ("add-t", Some(_)) => cari("add-t"),
+        ("add-t", None) => cari("add-t").or_else(|| cari("add")),
+        _ => cari("add"),
+    };
+    let Some((type_id, code, format_template, jenis_nama)) = addendum_type else {
+        return Err(unprocessable(if keluarga == "add-t" {
+            "Tipe dokumen Addendum Tender/Seleksi (Add-T) belum dikonfigurasi di Master Tipe Dokumen."
+        } else {
+            "Tipe dokumen Addendum (ADD) belum dikonfigurasi di Master Tipe Dokumen."
+        }));
     };
 
     // Reservasi sungguhan satu pintu: tiap nomor mengambil urutan deret
@@ -2305,6 +2413,8 @@ pub async fn generate_numbers(
         "ledger_id": ledger_ids.first().copied(),
         "ledger_ids": ledger_ids,
         "kode_bidang": segmen_bidang,
+        "jenis_kode": code,
+        "jenis_nama": jenis_nama,
     }))
     .into_response())
 }
@@ -3002,12 +3112,32 @@ pub async fn process(
         return Err(internal("nomor addendum tidak tersedia setelah validasi"));
     };
 
+    // Tipe register lampiran mengikuti jenis nomor addendum ini sendiri
+    // (Add atau Add-T) dari ledger reservasi/catatan nomornya; addendum
+    // lama tanpa tipe di ledger jatuh kembali ke Add seperti sebelumnya.
     let addendum_type_id: Option<i64> = sqlx::query_scalar(
-        "SELECT CAST(id AS SIGNED) FROM tbl_document_types WHERE LOWER(code) IN ('add', 'addendum') ORDER BY id LIMIT 1",
+        "SELECT CAST(l.type_id AS SIGNED) FROM tbl_penomoran_ledger l \
+         JOIN tbl_document_types t ON t.id = l.type_id \
+         WHERE l.modul = 'addendum' AND l.kontrak_id = ? AND l.nomor = ? \
+         AND l.status = 'aktif' AND LOWER(TRIM(t.code)) IN ('add', 'addendum', 'add-t') \
+         ORDER BY (l.ref_id = ?) DESC, l.id LIMIT 1",
     )
+    .bind(row.kontrak_id)
+    .bind(&nomor_addendum)
+    .bind(id)
     .fetch_optional(&state.pool)
     .await
-    .map_err(internal)?;
+    .map_err(internal)?
+    .flatten();
+    let addendum_type_id: Option<i64> = match addendum_type_id {
+        Some(type_id) => Some(type_id),
+        None => sqlx::query_scalar(
+            "SELECT CAST(id AS SIGNED) FROM tbl_document_types WHERE LOWER(TRIM(code)) IN ('add', 'addendum') ORDER BY id LIMIT 1",
+        )
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal)?,
+    };
 
     let url = format!(
         "{}/api/kontrak-addendums/{id}",
@@ -3686,4 +3816,56 @@ pub async fn upload(
 
     let row = find_addendum(&state.pool, id).await?;
     Ok(Json(json!({ "data": resource(&state, &row, Include { items: true, ..Default::default() }, Some(&a)).await? })).into_response())
+}
+
+#[cfg(test)]
+mod tests_jenis_nomor {
+    use super::{normalisasi_jenis_nomor, pilih_jenis_nomor, sinyal_tender_induk};
+
+    #[test]
+    fn normalisasi_hanya_keluarga_addendum() {
+        assert_eq!(normalisasi_jenis_nomor("Add"), Some("add"));
+        assert_eq!(normalisasi_jenis_nomor(" addendum "), Some("add"));
+        assert_eq!(normalisasi_jenis_nomor("Add-T"), Some("add-t"));
+        assert_eq!(normalisasi_jenis_nomor("SP"), None);
+        assert_eq!(normalisasi_jenis_nomor("SPK-PL"), None);
+        assert_eq!(normalisasi_jenis_nomor(""), None);
+    }
+
+    #[test]
+    fn sinyal_dari_kode_ledger_induk() {
+        let tender = vec!["SP".to_string()];
+        assert_eq!(sinyal_tender_induk(&tender, &[None]), Some(true));
+        let tender_sppbj = vec!["SPPBJ-T".to_string(), "SPMK-T".to_string()];
+        assert_eq!(sinyal_tender_induk(&tender_sppbj, &[None]), Some(true));
+        let pl = vec!["SPK-PL".to_string(), "SPPBJ-PL".to_string()];
+        assert_eq!(sinyal_tender_induk(&pl, &[None]), Some(false));
+        assert_eq!(sinyal_tender_induk(&[], &[None, None]), None);
+    }
+
+    #[test]
+    fn sinyal_dari_teks_nomor_induk() {
+        assert_eq!(
+            sinyal_tender_induk(&[], &[Some("000.3.3/SP/PPK/DISPERKIM-AMS/1/2027")]),
+            Some(true)
+        );
+        assert_eq!(
+            sinyal_tender_induk(&[], &[Some("000.3.2/SPK/PPK/DISPERKIM-AMS/2/2027")]),
+            Some(false)
+        );
+        // Nomor lama tanpa awalan klasifikasi: tidak ada sinyal.
+        assert_eq!(
+            sinyal_tender_induk(&[], &[Some("602.4/SPK-ADD/PPK/DISPERKIM-AMS.488.1/2026")]),
+            None
+        );
+    }
+
+    #[test]
+    fn pilihan_eksplisit_menang_atas_turunan() {
+        assert_eq!(pilih_jenis_nomor(Some("add"), Some(true)), "add");
+        assert_eq!(pilih_jenis_nomor(Some("add-t"), Some(false)), "add-t");
+        assert_eq!(pilih_jenis_nomor(None, Some(true)), "add-t");
+        assert_eq!(pilih_jenis_nomor(None, Some(false)), "add");
+        assert_eq!(pilih_jenis_nomor(None, None), "add");
+    }
 }
