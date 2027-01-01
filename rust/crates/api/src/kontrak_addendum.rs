@@ -444,7 +444,7 @@ async fn cek_rantai_nilai(
 // Muat data dan resource
 // ---------------------------------------------------------------------------
 
-async fn find_addendum(pool: &MySqlPool, id: i64) -> Result<kontrak::AddendumRow, ApiError> {
+pub(crate) async fn find_addendum(pool: &MySqlPool, id: i64) -> Result<kontrak::AddendumRow, ApiError> {
     let sql = format!("{} WHERE id = ?", kontrak::SELECT_ADDENDUM);
     let row = sqlx::query(&sql)
         .bind(id)

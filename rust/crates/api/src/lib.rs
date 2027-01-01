@@ -63,6 +63,7 @@ pub mod kegiatan;
 pub mod kegiatan_role_write;
 pub mod kegiatan_write;
 pub mod kontrak;
+pub mod addendum_paket;
 pub mod kontrak_addendum;
 pub mod kontrak_document;
 pub mod laporan_masa_pemeliharaan;
@@ -74,6 +75,7 @@ pub mod deskew_pdf;
 pub mod buku_kontrak_preview;
 pub mod kontrak_document_data;
 pub mod ringkasan_overrides;
+pub mod xlsx_named;
 pub mod xlsx_template;
 pub mod kontrak_register_gap;
 pub mod kontrak_xlsx;
@@ -1236,6 +1238,14 @@ pub fn app(config: &Config, state: AppState) -> Router {
                 .put(kontrak_addendum::update)
                 .patch(kontrak_addendum::update)
                 .delete(kontrak_addendum::destroy),
+        )
+        .route(
+            "/api/kontrak-addendums/{id}/generate-paket/prefill",
+            get(addendum_paket::prefill),
+        )
+        .route(
+            "/api/kontrak-addendums/{id}/generate-paket",
+            post(addendum_paket::generate),
         )
         .route("/api/kontrak-addendums/{id}/submit", post(kontrak_addendum::submit))
         .route("/api/kontrak-addendums/{id}/process", post(kontrak_addendum::process))

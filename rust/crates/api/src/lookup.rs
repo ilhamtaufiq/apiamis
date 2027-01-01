@@ -485,6 +485,10 @@ mod tests {
         // Key yang hanya dibaca formulir admin tetap tertutup.
         for key in [
             "kontrak_nama_ppk",
+            // Tim peneliti paket addendum mengikuti pola kunci kontrak:
+            // diedit formulir Pengaturan admin, tidak dibuka ke non-admin.
+            "addendum_tim_peneliti_ketua",
+            "addendum_sk_tim_peneliti",
             "kontrak_nip_ppk",
             "bmd_pengelola_nip",
             "mail_username",

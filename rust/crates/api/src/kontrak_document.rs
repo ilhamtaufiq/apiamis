@@ -52,6 +52,7 @@ pub(crate) const NPHD_KEY: &str = "kontrak_template_nphd";
 pub(crate) const RINGKASAN_KEY: &str = "kontrak_template_ringkasan";
 pub(crate) const BMD_KEY: &str = "kontrak_template_bmd";
 pub(crate) const SUKET_KEY: &str = "kontrak_template_suket_desa";
+pub(crate) const ADDENDUM_PAKET_KEY: &str = "kontrak_template_addendum_paket";
 const STATUS_DISETUJUI: &str = "disetujui";
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -69,6 +70,7 @@ fn template_default(key: &str) -> Option<&'static str> {
         RINGKASAN_KEY => Some("ringkasan_kontrak_template.xlsx"),
         BMD_KEY => Some("surat_pernyataan_bmd_template.docx"),
         SUKET_KEY => Some("suket_desa_template.docx"),
+        ADDENDUM_PAKET_KEY => Some("addendum_paket_template.xlsx"),
         _ => None,
     }
 }
@@ -85,7 +87,7 @@ pub(crate) fn template_dir() -> PathBuf {
         })
 }
 
-fn env_or(key: &str, default: &str) -> String {
+pub(crate) fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
         .ok()
         .map(|v| v.trim().to_string())
@@ -190,7 +192,7 @@ async fn load_kegiatan(pool: &MySqlPool, id: i64) -> Result<Option<KegiatanDoc>,
     }))
 }
 
-async fn load_penyedia(pool: &MySqlPool, id: i64) -> Result<Option<PenyediaDoc>, ApiError> {
+pub(crate) async fn load_penyedia(pool: &MySqlPool, id: i64) -> Result<Option<PenyediaDoc>, ApiError> {
     let Some(row) = sqlx::query(
         "SELECT CAST(nama AS CHAR) AS nama, CAST(direktur AS CHAR) AS direktur, \
          CAST(alamat AS CHAR) AS alamat, CAST(bank AS CHAR) AS bank, CAST(norek AS CHAR) AS norek, \
@@ -1721,6 +1723,17 @@ mod tests {
                 "{nama}: tabel rincian masih melayang"
             );
         }
+    }
+
+    #[test]
+    fn addendum_paket_template_default_is_xlsx() {
+        assert_eq!(
+            template_default(ADDENDUM_PAKET_KEY),
+            Some("addendum_paket_template.xlsx")
+        );
+        assert!(template_dir()
+            .join("addendum_paket_template.xlsx")
+            .exists());
     }
 
     #[test]

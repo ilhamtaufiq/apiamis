@@ -95,6 +95,7 @@ const FILE_FIELDS: &[&str] = &[
     "kontrak_template_nphd",
     "kontrak_template_bmd",
     "kontrak_template_suket_desa",
+    "kontrak_template_addendum_paket",
 ];
 
 /// Setting teks di `AppSettingController@store`, dalam urutan penulisan Laravel.
@@ -133,6 +134,12 @@ const TEXT_KEYS: &[&str] = &[
     "kontrak_tanggal_dpa",
     "kontrak_cara_pembayaran",
     "kontrak_masa_pemeliharaan_hari",
+    "addendum_tim_peneliti_ketua",
+    "addendum_tim_peneliti_anggota_1",
+    "addendum_tim_peneliti_anggota_2",
+    "addendum_tim_peneliti_anggota_3",
+    "addendum_sk_tim_peneliti",
+    "addendum_tanggal_sk_tim_peneliti",
     "bmd_kasubag_nama",
     "bmd_kasubag_nip",
     "bmd_pengelola_nama",
@@ -228,6 +235,12 @@ const FILE_SPECS: &[FileSpec] = &[
         mimes: &["docx"],
         max_kb: 10240,
         kontrak: Some("docx"),
+    },
+    FileSpec {
+        key: "kontrak_template_addendum_paket",
+        mimes: &["xlsx"],
+        max_kb: 10240,
+        kontrak: Some("xlsx"),
     },
 ];
 
@@ -552,6 +565,26 @@ fn validate(input: &Input) -> Result<(), ApiError> {
     check_max_chars(&mut e, input, "kontrak_nama_pptk", 255);
     check_max_chars(&mut e, input, "kontrak_nip_pptk", 32);
     check_int(&mut e, input, "kontrak_masa_pemeliharaan_hari", 1, 3650);
+    for key in [
+        "addendum_tim_peneliti_ketua",
+        "addendum_tim_peneliti_anggota_1",
+        "addendum_tim_peneliti_anggota_2",
+        "addendum_tim_peneliti_anggota_3",
+        "addendum_sk_tim_peneliti",
+    ] {
+        check_max_chars(&mut e, input, key, 255);
+    }
+    check_max_chars(&mut e, input, "addendum_tanggal_sk_tim_peneliti", 10);
+    if let Some(v) = input.text("addendum_tanggal_sk_tim_peneliti") {
+        if chrono::NaiveDate::parse_from_str(&v, "%Y-%m-%d").is_err() {
+            add(
+                &mut e,
+                "addendum_tanggal_sk_tim_peneliti",
+                "The addendum tanggal sk tim peneliti field must be a valid date (YYYY-MM-DD)."
+                    .to_string(),
+            );
+        }
+    }
     check_max_chars(&mut e, input, "kontrak_skpd", 255);
     check_max_chars(&mut e, input, "bmd_kasubag_nama", 255);
     check_max_chars(&mut e, input, "bmd_kasubag_nip", 32);
@@ -983,6 +1016,13 @@ const KONTRAK_TEMPLATES: &[KontrakTemplate] = &[
         format: "docx",
     },
     KontrakTemplate {
+        key: "kontrak_template_addendum_paket",
+        label: "Paket Addendum (Excel)",
+        description: "Template Excel paket dokumen addendum (CCO, risalah, BA, adendum) dengan named ranges PARAMETER/CCO/NEGOSIASI.",
+        default_name: "addendum_paket_template.xlsx",
+        format: "xlsx",
+    },
+    KontrakTemplate {
         key: "kontrak_template_suket_desa",
         label: "Surat Keterangan Kepala Desa",
         description: "Surat keterangan kepala desa tentang keberadaan hasil pengadaan pekerjaan.",
@@ -1387,7 +1427,11 @@ mod tests {
     #[test]
     fn kontrak_templates_follow_laravel_definitions() {
         let keys: Vec<&str> = KONTRAK_TEMPLATES.iter().map(|t| t.key).collect();
-        assert_eq!(keys.len(), 8);
+        assert_eq!(keys.len(), 9);
+        let paket = kontrak_template("kontrak_template_addendum_paket").unwrap();
+        assert_eq!(paket.format, "xlsx");
+        assert_eq!(paket.default_name, "addendum_paket_template.xlsx");
+        assert!(FILE_FIELDS.contains(&"kontrak_template_addendum_paket"));
         let ringkasan = kontrak_template("kontrak_template_ringkasan").unwrap();
         assert_eq!(ringkasan.format, "xlsx");
         assert_eq!(ringkasan.default_name, "ringkasan_kontrak_template.xlsx");
@@ -1440,6 +1484,42 @@ mod tests {
             let err = validate(&input).unwrap_err();
             assert!(err.errors.unwrap().contains_key("mobile_apk_url"), "{bad}");
         }
+    }
+
+    #[test]
+    fn tim_peneliti_settings_are_written_and_validated() {
+        let mut input = Input::default();
+        for key in [
+            "addendum_tim_peneliti_ketua",
+            "addendum_tim_peneliti_anggota_1",
+            "addendum_tim_peneliti_anggota_2",
+            "addendum_tim_peneliti_anggota_3",
+            "addendum_sk_tim_peneliti",
+        ] {
+            input.fields.insert(key.into(), Some("Nilai".into()));
+        }
+        input.fields.insert(
+            "addendum_tanggal_sk_tim_peneliti".into(),
+            Some("2026-08-04".into()),
+        );
+        assert!(validate(&input).is_ok());
+        let written: Vec<&str> = text_settings(&input).iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(written.len(), 6);
+
+        // Tanggal SK harus YYYY-MM-DD valid; nama dibatasi 255 karakter.
+        let mut input = Input::default();
+        input.fields.insert(
+            "addendum_tanggal_sk_tim_peneliti".into(),
+            Some("04-08-2026".into()),
+        );
+        input.fields.insert(
+            "addendum_tim_peneliti_ketua".into(),
+            Some("x".repeat(256)),
+        );
+        let err = validate(&input).unwrap_err();
+        let errors = err.errors.unwrap();
+        assert!(errors.contains_key("addendum_tanggal_sk_tim_peneliti"));
+        assert!(errors.contains_key("addendum_tim_peneliti_ketua"));
     }
 
     #[test]
