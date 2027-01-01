@@ -1114,6 +1114,22 @@ mod tests {
     }
 
     #[test]
+    fn format_nomor_bmd_keu_sp() {
+        assert_eq!(
+            format_nomor(
+                Some("900/{sequence}/KEU-SP/DPKP/{tahun}"),
+                "BMD",
+                tgl("2027-01-15"),
+                2027,
+                1,
+                Some(42),
+                Some(9)
+            ),
+            "900/001/KEU-SP/DPKP/2027"
+        );
+    }
+
+    #[test]
     fn format_nomor_token_semua_modul() {
         assert_eq!(
             format_nomor(

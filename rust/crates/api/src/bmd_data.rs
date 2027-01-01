@@ -92,11 +92,13 @@ fn tanggal_wajib(value: Option<String>, field: &str) -> Result<NaiveDate, ApiErr
 }
 
 /// Membaca dan memvalidasi body `export-bmd`. Semua error memakai status 422.
+/// `nomor_surat` boleh kosong: nomor existing kontrak dipakai lagi, atau
+/// nomor baru diambil dari penomoran satu pintu jenis BMD oleh pemanggil.
 pub fn parse_form(body: &[u8]) -> Result<BmdForm, ApiError> {
     let raw: RawInput = serde_json::from_slice(body)
         .map_err(|_| invalid("Body permintaan harus berupa JSON yang valid."))?;
 
-    let nomor_surat = wajib(raw.nomor_surat, "nomor_surat")?;
+    let nomor_surat = non_empty(raw.nomor_surat.as_deref()).unwrap_or_default();
     if nomor_surat.chars().count() > NOMOR_SURAT_MAKS {
         return Err(invalid("nomor_surat maksimal 200 karakter."));
     }
@@ -260,7 +262,10 @@ pub fn build(ctx: &DocCtx, form: &BmdForm, pej: &BmdPejabat) -> Vec<(String, Str
 
     let values = [
         ("nomor_surat", form.nomor_surat.clone()),
-        ("tanggal_surat_terbilang", tanggal_terbilang(form.tanggal_surat)),
+        (
+            "tanggal_surat_terbilang",
+            tanggal_terbilang(form.tanggal_surat),
+        ),
         ("tanggal_surat", tanggal(form.tanggal_surat)),
         ("pengelola_nama", pej.pengelola_nama.clone()),
         ("pengelola_nip", pej.pengelola_nip.clone()),
@@ -292,7 +297,10 @@ pub fn build(ctx: &DocCtx, form: &BmdForm, pej: &BmdPejabat) -> Vec<(String, Str
             "tgl_nomor_kontrak",
             kontrak.tgl_spk.map(tanggal).unwrap_or_default(),
         ),
-        ("nomor_kontrak_add", nomor_kontrak_add(ctx.latest_approved())),
+        (
+            "nomor_kontrak_add",
+            nomor_kontrak_add(ctx.latest_approved()),
+        ),
         (
             "tanggal_kontrak",
             tanggal_kontrak(kontrak.tgl_spk, kontrak.tgl_selesai),
@@ -444,11 +452,17 @@ mod tests {
         assert_eq!(status("bukan json"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(status("[]"), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(
-            status(&body().replace("\"tanggal_surat\":\"2026-09-01\"", "\"tanggal_surat\":\"01/09/2026\"")),
+            status(&body().replace(
+                "\"tanggal_surat\":\"2026-09-01\"",
+                "\"tanggal_surat\":\"01/09/2026\""
+            )),
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
-            status(&body().replace("\"tanggal_perolehan\":\"2026-09-01\"", "\"tanggal_perolehan\":\"2026-13-01\"")),
+            status(&body().replace(
+                "\"tanggal_perolehan\":\"2026-09-01\"",
+                "\"tanggal_perolehan\":\"2026-13-01\""
+            )),
             StatusCode::UNPROCESSABLE_ENTITY
         );
         let nomor_panjang = "x".repeat(201);
@@ -461,10 +475,17 @@ mod tests {
     }
 
     #[test]
-    fn pesan_error_menyebut_field() {
-        let err = parse_form(body().replace("\"nomor_surat\":\"900/ /KEU-SP/DPKP/2026\"", "\"nomor_surat\":\"  \"").as_bytes())
-            .unwrap_err();
-        assert_eq!(err.message, "nomor_surat wajib diisi.");
+    fn nomor_surat_kosong_berarti_ambil_dari_penomoran() {
+        let form = parse_form(
+            body()
+                .replace(
+                    "\"nomor_surat\":\"900/ /KEU-SP/DPKP/2026\"",
+                    "\"nomor_surat\":\"  \"",
+                )
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(form.nomor_surat, "");
     }
 
     #[test]
@@ -517,7 +538,10 @@ mod tests {
     #[test]
     fn build_mengisi_semua_key_dengan_nama_barang_per_baris() {
         let values = build(&sample_with_pekerjaan(), &form(), &pejabat_lengkap());
-        assert_eq!(value(&values, "nama_barang"), "Pembangunan Jalan\nPembangunan Drainase");
+        assert_eq!(
+            value(&values, "nama_barang"),
+            "Pembangunan Jalan\nPembangunan Drainase"
+        );
         // Kode belanja dari kode sub kegiatan, kode rekening dari kode lengkap pekerjaan; keduanya berbeda.
         assert_eq!(value(&values, "kode_belanja"), "1.03.05.2.01.0044");
         assert_eq!(
@@ -530,7 +554,10 @@ mod tests {
         );
         assert_eq!(value(&values, "nomor_kontrak"), "SPK/1");
         assert_eq!(value(&values, "tgl_nomor_kontrak"), "10 Januari 2026");
-        assert_eq!(value(&values, "tanggal_kontrak"), "10 Januari s/d 11 April 2026");
+        assert_eq!(
+            value(&values, "tanggal_kontrak"),
+            "10 Januari s/d 11 April 2026"
+        );
         assert_eq!(value(&values, "tanggal_perolehan"), "01/09/2026");
         assert_eq!(value(&values, "nilai"), "Rp.  1.000.000");
         assert_eq!(value(&values, "nama_penyedia"), "CV Maju/ Budi");
@@ -609,10 +636,16 @@ mod tests {
         let re = Regex::new(r"\{([^{}]*)\}").unwrap();
         for cap in re.captures_iter(&raw) {
             let key = &cap[1];
-            assert!(values.iter().any(|(k, _)| k == key), "placeholder tak dikenal: {key}");
+            assert!(
+                values.iter().any(|(k, _)| k == key),
+                "placeholder tak dikenal: {key}"
+            );
         }
         for (key, _) in values.iter().filter(|(key, _)| key != "kode_rekening") {
-            assert!(raw.contains(&format!("{{{key}}}")), "key tidak ada di template: {key}");
+            assert!(
+                raw.contains(&format!("{{{key}}}")),
+                "key tidak ada di template: {key}"
+            );
         }
 
         let filled = docx_template::fill(&template, &values).unwrap();
@@ -623,9 +656,16 @@ mod tests {
             .unwrap()
             .read_to_string(&mut xml)
             .unwrap();
-        assert!(!xml.contains('{') && !xml.contains('}'), "placeholder tersisa");
-        assert!(xml.contains("Pembangunan Jalan</w:t><w:br/><w:t xml:space=\"preserve\">Pembangunan Drainase"));
-        assert!(xml.contains("Hari Selasa Tanggal Satu Bulan September Tahun Dua Ribu Dua Puluh Enam"));
+        assert!(
+            !xml.contains('{') && !xml.contains('}'),
+            "placeholder tersisa"
+        );
+        assert!(xml.contains(
+            "Pembangunan Jalan</w:t><w:br/><w:t xml:space=\"preserve\">Pembangunan Drainase"
+        ));
+        assert!(
+            xml.contains("Hari Selasa Tanggal Satu Bulan September Tahun Dua Ribu Dua Puluh Enam")
+        );
         assert!(xml.contains("Rp.  1.000.000"));
     }
 }
