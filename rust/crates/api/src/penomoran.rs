@@ -53,7 +53,7 @@ use crate::{
     AppState,
 };
 
-const TEMPLATE_DEFAULT: &str = "{sequence}/{code}-AMIS/{month}/{year}";
+const TEMPLATE_DEFAULT: &str = "{nomor_urut_surat}/{code}-AMIS/{bulan}/{tahun}";
 const PER_PAGE_DEFAULT: u32 = 20;
 const PER_PAGE_MAX: u32 = 100;
 const MAX_ALASAN_BATAL: usize = 500;
@@ -127,10 +127,13 @@ pub(crate) async fn tahun_anggaran_aktif(conn: &mut MySqlConnection) -> Result<i
     )
 }
 
-/// Format nomor dari template tipe, token sama untuk semua modul:
-/// `{sequence}` (3 digit), `{nomor_urut_surat}`, `{code}`, `{year}`/`{tahun}`
-/// (tahun anggaran aktif, bukan tahun tanggal), `{month}` (romawi dari
-/// tanggal dokumen), `{day}`, `{kontrak_id}`, `{id_pekerjaan}`.
+/// Format nomor dari template tipe, token sama untuk semua modul. Token
+/// yang dianjurkan bahasa Indonesia: `{nomor_urut_surat}` (tanpa nol di
+/// depan), `{bulan}` (romawi dari tanggal dokumen), `{tahun}` (tahun
+/// anggaran aktif, bukan tahun tanggal). Alias lama tetap didukung untuk
+/// kompatibilitas template existing: `{sequence}` (3 digit), `{month}`
+/// (= `{bulan}`), `{year}` (= `{tahun}`), plus `{code}`, `{day}`,
+/// `{kontrak_id}`, `{id_pekerjaan}`.
 pub(crate) fn format_nomor(
     template: Option<&str>,
     code: &str,
@@ -154,6 +157,7 @@ pub(crate) fn format_nomor(
         .replace("{year}", &tahun)
         .replace("{tahun}", &tahun)
         .replace("{month}", ROMAWI[(tanggal.month() - 1) as usize])
+        .replace("{bulan}", ROMAWI[(tanggal.month() - 1) as usize])
         .replace("{day}", &format!("{:02}", tanggal.day()))
         .replace(
             "{kontrak_id}",
@@ -655,11 +659,15 @@ pub async fn index(
 
     // Riwayat ganti tahun anggaran dari audit `app_settings` yang sudah ada:
     // siapa, kapan, dari tahun berapa ke berapa. Nilai lama/baru hanya
-    // diambil bila berbentuk tahun yang masuk akal.
+    // diambil bila berbentuk tahun yang masuk akal. Kolom JSON di-CAST ke
+    // CHAR seperti audit_logs.rs: decode JSON MySQL langsung ke String
+    // gagal dan .ok() di bawah menelan errornya, sehingga baris riwayat
+    // tersaring keluar dan tabelnya tampil kosong.
     let riwayat_rows = sqlx::query(
         "SELECT CAST(a.user_id AS SIGNED) AS user_id, u.name AS user_name, \
          DATE_FORMAT(a.created_at, '%Y-%m-%d %H:%i:%s') AS created_at, \
-         a.old_values, a.new_values \
+         CAST(a.old_values AS CHAR) AS old_values, \
+         CAST(a.new_values AS CHAR) AS new_values \
          FROM tbl_audit_logs a \
          JOIN app_settings s ON s.`key` = 'tahun_anggaran' AND a.auditable_id = s.id \
          LEFT JOIN users u ON u.id = a.user_id \
@@ -1145,7 +1153,41 @@ mod tests {
         );
         assert_eq!(
             format_nomor(None, "SRT", tgl("2026-01-10"), 2026, 41, None, None),
-            "041/SRT-AMIS/I/2026"
+            "41/SRT-AMIS/I/2026"
+        );
+        // Alias bahasa Indonesia: {bulan} sama persis dengan {month}, dan
+        // template campuran Indonesia bekerja tanpa nol di depan.
+        assert_eq!(
+            format_nomor(
+                Some("600.1.16.3/{nomor_urut_surat}/AMS/{bulan}/{tahun}"),
+                "AM",
+                tgl("2027-01-15"),
+                2027,
+                1,
+                None,
+                None
+            ),
+            "600.1.16.3/1/AMS/I/2027"
+        );
+        assert_eq!(
+            format_nomor(
+                Some("{nomor_urut_surat}/{bulan}/{tahun}"),
+                "X",
+                tgl("2026-12-09"),
+                2026,
+                12,
+                None,
+                None
+            ),
+            format_nomor(
+                Some("{nomor_urut_surat}/{month}/{year}"),
+                "X",
+                tgl("2026-12-09"),
+                2026,
+                12,
+                None,
+                None
+            )
         );
         assert_eq!(
             format_nomor(

@@ -41,7 +41,7 @@ use crate::{
     AppState,
 };
 
-const TEMPLATE_DEFAULT: &str = "{sequence}/{code}-AMIS/{month}/{year}";
+const TEMPLATE_DEFAULT: &str = "{nomor_urut_surat}/{code}-AMIS/{bulan}/{tahun}";
 const PER_PAGE_DEFAULT: u32 = 20;
 const PER_PAGE_MAX: u32 = 100;
 const MAX_PERIHAL: usize = 500;
@@ -51,8 +51,11 @@ const MAX_KETERANGAN: usize = 5000;
 /// Tipe deret nomor urut bersama. Sama dengan `SEQ_TYPE` di `document_registers` dan `berita_acara`.
 const SEQ_TYPE: &str = "berita-acara";
 
-/// Format nomor dengan token: `{sequence}` (3 digit), `{nomor_urut_surat}`, `{code}`,
-/// `{year}`/`{tahun}` (tahun anggaran aktif), `{month}` (romawi dari tanggal), `{day}`.
+/// Format nomor dengan token. Yang dianjurkan bahasa Indonesia:
+/// `{nomor_urut_surat}` (tanpa nol di depan), `{bulan}` (romawi dari
+/// tanggal), `{tahun}` (tahun anggaran aktif). Alias lama tetap didukung:
+/// `{sequence}` (3 digit), `{month}` (= `{bulan}`), `{year}` (= `{tahun}`),
+/// plus `{code}` dan `{day}`.
 pub fn format_nomor(
     template: &str,
     code: &str,
@@ -69,6 +72,7 @@ pub fn format_nomor(
         .replace("{year}", &tahun)
         .replace("{tahun}", &tahun)
         .replace("{month}", ROMAWI[tanggal.month0() as usize])
+        .replace("{bulan}", ROMAWI[tanggal.month0() as usize])
         .replace("{day}", &format!("{:02}", tanggal.day()))
 }
 
@@ -760,12 +764,14 @@ mod tests {
         let t = "{sequence}/{code}-AMIS/{month}/{year}";
         assert_eq!(format_nomor(t, "SRT", tgl("2026-05-03"), 2026, 7), "007/SRT-AMIS/V/2026");
         assert_eq!(format_nomor("{nomor_urut_surat}-{day}-{tahun}", "X", tgl("2026-12-09"), 2027, 12), "12-09-2027");
+        // Alias bahasa Indonesia {bulan} sama persis dengan {month}.
+        assert_eq!(format_nomor("{nomor_urut_surat}/{code}-AMIS/{bulan}/{tahun}", "SRT", tgl("2026-05-03"), 2026, 7), "7/SRT-AMIS/V/2026");
     }
 
     #[test]
     fn pratinjau_memakai_template_bawaan_bila_kosong() {
-        assert_eq!(pratinjau(None, "SRT", tgl("2026-01-10"), 2026, 41), "042/SRT-AMIS/I/2026");
-        assert_eq!(pratinjau(Some("  "), "SRT", tgl("2026-01-10"), 2027, 0), "001/SRT-AMIS/I/2027");
+        assert_eq!(pratinjau(None, "SRT", tgl("2026-01-10"), 2026, 41), "42/SRT-AMIS/I/2026");
+        assert_eq!(pratinjau(Some("  "), "SRT", tgl("2026-01-10"), 2027, 0), "1/SRT-AMIS/I/2027");
         assert_eq!(pratinjau(Some("{code}-{sequence}"), "BAST", tgl("2026-02-01"), 2026, 9), "BAST-010");
     }
 
