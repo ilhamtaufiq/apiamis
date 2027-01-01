@@ -1151,6 +1151,11 @@ async fn render_ringkasan(
         .map_err(|m| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, m))?;
     let template_bytes = tokio::fs::read(&template).await.map_err(internal)?;
     let filled = xlsx_template::fill(&template_bytes, &values).map_err(internal)?;
+    // Semua lembar hasil generate diatur tercetak muat selebar satu
+    // halaman: template (default maupun custom) dapat berisi lembar
+    // tabel lebar seperti lampiran negosiasi yang kolom kanannya
+    // terpotong ke halaman berikutnya tanpa fit-to-page.
+    let filled = xlsx_template::cetak_satu_halaman_lebar(filled).map_err(internal)?;
     // Ringkasan kontrak adalah laporan Excel dari template: pasang footer
     // cetak disclaimer pada semua lembar tanpa mengubah isi sel template,
     // yang tata letaknya dapat disesuaikan pengguna.
