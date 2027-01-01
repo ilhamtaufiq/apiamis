@@ -1210,6 +1210,16 @@ const ROUTES: &[RouteEntry] = &[
         name: None,
     },
     RouteEntry {
+        uri: "api/kontrak-addendums/{kontrakAddendum}/generate-paket/prefill",
+        methods: &["GET", "HEAD"],
+        name: None,
+    },
+    RouteEntry {
+        uri: "api/kontrak-addendums/{kontrakAddendum}/generate-paket",
+        methods: &["POST"],
+        name: None,
+    },
+    RouteEntry {
         uri: "api/kontrak/import",
         methods: &["POST"],
         name: None,
@@ -2701,6 +2711,25 @@ mod tests {
         assert!(ada("api/sipd-penunjang-realisasi/ringkasan", "GET"));
         assert!(ada("api/sipd-penunjang-realisasi/{id}", "PUT"));
         assert!(ada("api/sipd-penunjang-realisasi/{id}", "DELETE"));
+    }
+
+    #[test]
+    fn table_contains_addendum_paket_routes() {
+        // Tanpa entri ini, sync permission (clean) menghapus rule seed
+        // migrasi 0038 dan generate paket kembali fail-closed admin saja.
+        let ada = |uri: &str, method: &str| {
+            ROUTES
+                .iter()
+                .any(|r| r.uri == uri && r.methods.contains(&method))
+        };
+        assert!(ada(
+            "api/kontrak-addendums/{kontrakAddendum}/generate-paket/prefill",
+            "GET"
+        ));
+        assert!(ada(
+            "api/kontrak-addendums/{kontrakAddendum}/generate-paket",
+            "POST"
+        ));
     }
 
     #[test]
