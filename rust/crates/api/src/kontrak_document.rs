@@ -26,14 +26,16 @@ use sqlx::{MySqlPool, Row};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{
-    bmd_data, disclaimer::dengan_footer_cetak, docx_template, kontrak, ringkasan_overrides,
-    suket_data, xlsx_template,
+    berkas, bmd_data,
+    disclaimer::dengan_footer_cetak,
+    docx_template, kontrak,
     kontrak::{KontrakRow, SELECT_ADDENDUM},
     kontrak_document_data::{
         self as data, DocCtx, DocSettings, KegiatanDoc, Overrides, PekerjaanDoc,
         PekerjaanKontrakDoc, PenyediaDoc, RawDocSettings, RegisterDoc,
     },
-    berkas, kontrak_register_gap, mailer, media, onlyoffice, penomoran, require_auth, AppState,
+    kontrak_register_gap, mailer, media, onlyoffice, penomoran, require_auth, ringkasan_overrides,
+    suket_data, xlsx_template, AppState,
 };
 
 const APP_SETTING_MODEL: &str = "App\\Models\\AppSetting";
@@ -1106,7 +1108,10 @@ fn ringkasan_overrides(body: &Bytes) -> Result<Overrides, ApiError> {
         json!({})
     } else {
         serde_json::from_slice(body).map_err(|_| {
-            ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "Body permintaan harus berupa JSON.")
+            ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Body permintaan harus berupa JSON.",
+            )
         })?
     };
     if !input.is_object() {
@@ -1137,7 +1142,9 @@ async fn render_ringkasan(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
     if !is_xlsx {
-        return Err(internal("Template ringkasan kontrak harus berformat .xlsx."));
+        return Err(internal(
+            "Template ringkasan kontrak harus berformat .xlsx.",
+        ));
     }
     let settings = load_settings(pool).await?;
     let values = data::build(ctx, &settings, overrides)
@@ -1246,8 +1253,132 @@ async fn catat_nomor_ekspor(
     }
 }
 
+/// Tentukan nomor surat BMD sebelum render, supaya dokumen tidak pernah
+/// tercetak dengan nomor kosong:
+/// - isian manual dipakai apa adanya dan tercatat di ledger (nomor
+///   eksternal/lama tetap boleh);
+/// - kosong dan kontrak sudah punya nomor BMD aktif: nomor lama dipakai
+///   lagi, tidak ada nomor baru dan data existing tidak diubah;
+/// - kosong dan belum ada: ambil nomor otomatis jenis berkode `BMD` dari
+///   penomoran satu pintu (deret bersama tahun anggaran aktif) dalam satu
+///   transaksi, tercatat di ledger terhubung kontrak/pekerjaan. Jenis BMD
+///   dikelola dari UI Jenis Dokumen; bila belum ada atau templatenya tanpa
+///   token urutan, gagal 422 dengan pesan jelas, bukan nomor kosong.
+/// Baris kontrak dikunci selama transaksi supaya dua ekspor bersamaan untuk
+/// kontrak yang sama tidak menerbitkan dua nomor.
+async fn tentukan_nomor_bmd(
+    state: &AppState,
+    user_id: u64,
+    kontrak: &KontrakRow,
+    form: &bmd_data::BmdForm,
+) -> Result<String, ApiError> {
+    if !form.nomor_surat.trim().is_empty() {
+        catat_nomor_ekspor(
+            state,
+            user_id,
+            kontrak,
+            "bmd",
+            &form.nomor_surat,
+            form.tanggal_surat,
+            "Surat pernyataan BMD",
+        )
+        .await?;
+        return Ok(form.nomor_surat.trim().to_string());
+    }
+
+    let mut tx = state.pool.begin().await.map_err(internal)?;
+    sqlx::query("SELECT id FROM tbl_kontrak WHERE id = ? FOR UPDATE")
+        .bind(kontrak.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(internal)?;
+
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT nomor FROM tbl_penomoran_ledger \
+         WHERE modul = 'bmd' AND kontrak_id = ? AND status = 'aktif' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(kontrak.id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?;
+    if let Some(nomor) = existing {
+        tx.commit().await.map_err(internal)?;
+        return Ok(nomor);
+    }
+
+    let tipe = sqlx::query(
+        "SELECT CAST(id AS SIGNED) AS id, code, format_template \
+         FROM tbl_document_types WHERE code = 'BMD' LIMIT 1",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(internal)?;
+    let Some(tipe) = tipe else {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Jenis dokumen BMD belum ada di Penomoran. Tambahkan jenis berkode BMD \
+             dengan format 900/{sequence}/KEU-SP/DPKP/{tahun} di tab Jenis Dokumen, \
+             atau isi nomor surat secara manual.",
+        ));
+    };
+    let type_id: i64 = tipe.try_get("id").map_err(internal)?;
+    let code: String = tipe.try_get("code").map_err(internal)?;
+    let format_template: Option<String> = tipe.try_get("format_template").map_err(internal)?;
+    if !penomoran::template_punya_urutan(format_template.as_deref()) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Format jenis dokumen BMD harus memuat token {sequence}, \
+             contoh 900/{sequence}/KEU-SP/DPKP/{tahun}.",
+        ));
+    }
+
+    let tahun = penomoran::tahun_anggaran_aktif(&mut tx)
+        .await
+        .map_err(internal)?;
+    let sequence = penomoran::ambil_urutan_tx(&mut tx, tahun)
+        .await
+        .map_err(internal)?;
+    let nomor = penomoran::format_nomor(
+        format_template.as_deref(),
+        &code,
+        form.tanggal_surat,
+        tahun,
+        sequence,
+        Some(kontrak.id),
+        kontrak.id_pekerjaan,
+    );
+    let catatan = penomoran::Catatan {
+        tahun_anggaran: tahun,
+        sequence_number: Some(sequence),
+        nomor: nomor.clone(),
+        type_id: Some(type_id),
+        modul: "bmd",
+        pekerjaan_id: kontrak.id_pekerjaan,
+        kontrak_id: Some(kontrak.id),
+        ref_id: Some(kontrak.id),
+        ref_type: None,
+        perihal: Some("Surat pernyataan BMD".to_string()),
+        tanggal_dokumen: Some(form.tanggal_surat),
+        created_by: Some(user_id),
+    };
+    match penomoran::catat_tx(&mut tx, &catatan).await {
+        Ok(_) => {}
+        Err(penomoran::CatatError::Duplikat(n)) => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Nomor {n} sudah tercatat aktif pada tahun yang sama."),
+            ));
+        }
+        Err(penomoran::CatatError::Db(e)) => return Err(internal(e)),
+    }
+    tx.commit().await.map_err(internal)?;
+    Ok(nomor)
+}
+
 /// `POST /api/kontrak/{id}/export-bmd`: unduh surat pernyataan pencatatan BMD (.docx).
-/// Body: `nomor_surat`, `tanggal_surat`, `tanggal_perolehan`. Data pejabat dari pengaturan `bmd_*`.
+/// Body: `nomor_surat` (boleh kosong, lihat `tentukan_nomor_bmd`),
+/// `tanggal_surat`, `tanggal_perolehan`. Data pejabat dari pengaturan `bmd_*`.
 pub async fn export_bmd(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1256,20 +1387,11 @@ pub async fn export_bmd(
 ) -> Result<Response, ApiError> {
     let user = require_auth(&state, &headers).await?;
     let kontrak = find_kontrak(&state.pool, parse_id(&id)?).await?;
-    let form = bmd_data::parse_form(&body)?;
+    let mut form = bmd_data::parse_form(&body)?;
     let ctx = load_ctx(&state.pool, kontrak.clone()).await?;
     let pejabat = load_bmd_pejabat(&state.pool).await?;
+    form.nomor_surat = tentukan_nomor_bmd(&state, user.user_id, &kontrak, &form).await?;
     let (bytes, name) = render_bmd(&state.pool, &ctx, &form, &pejabat).await?;
-    catat_nomor_ekspor(
-        &state,
-        user.user_id,
-        &kontrak,
-        "bmd",
-        &form.nomor_surat,
-        form.tanggal_surat,
-        "Surat pernyataan BMD",
-    )
-    .await?;
     Ok(file_response(bytes, &name, DOCX_MIME))
 }
 
@@ -1537,7 +1659,10 @@ mod tests {
 
     #[test]
     fn suket_template_default_is_docx() {
-        assert_eq!(template_default(SUKET_KEY), Some("suket_desa_template.docx"));
+        assert_eq!(
+            template_default(SUKET_KEY),
+            Some("suket_desa_template.docx")
+        );
         assert!(template_dir().join("suket_desa_template.docx").exists());
     }
 
@@ -1547,7 +1672,9 @@ mod tests {
             template_default(RINGKASAN_KEY),
             Some("ringkasan_kontrak_template.xlsx")
         );
-        assert!(template_dir().join("ringkasan_kontrak_template.xlsx").exists());
+        assert!(template_dir()
+            .join("ringkasan_kontrak_template.xlsx")
+            .exists());
     }
 
     /// Template cover default: masa memakai angka murni (`{masa}` sudah
